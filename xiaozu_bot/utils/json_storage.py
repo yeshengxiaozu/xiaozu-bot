@@ -305,30 +305,40 @@ class JsonRedis:
             return -1
 
     def hget(self, name: str, key: str) -> Any | None:
-        """Return a field from a hash, or ``None`` when it is unavailable."""
+        """Return a field from a hash, or ``None`` when it is unavailable.
+
+        A ``{_val, _exp}`` wrapper is an expiring value, not a hash, so the
+        internal fields of a wrapper are never exposed here.
+        """
         with self.lock:
             self._clean_expired()
-            hash_map = self.data.get(name)
-            if isinstance(hash_map, dict):
-                if _is_expired(hash_map, time.time()):
-                    # An expired wrapper may linger until the next sweep.
-                    return None
-                return hash_map.get(key)
-            return None
+            return self._as_hash(name).get(key)
 
     def hset(self, name: str, key: str, value: Any) -> None:
-        """Set a field in a hash, creating the hash when needed."""
+        """Set a field in a hash, creating the hash when needed.
+
+        An expiring value wrapper at ``name`` is not a hash: the whole
+        wrapper is dropped and replaced by a fresh hash. Like Redis, writing a
+        hash field over a string discards that string (and its TTL).
+        """
         with self.lock:
-            if name not in self.data or not isinstance(self.data.get(name), dict):
-                self.data[name] = {}
-            self.data[name][key] = value
+            hash_map = self.data.get(name)
+            if not isinstance(hash_map, dict) or "_exp" in hash_map:
+                if isinstance(hash_map, dict):
+                    logger.debug(
+                        f"[JsonRedis] hset({name!r}) 丢弃了该键上的过期包装"
+                        f"（旧值与过期时间），改建为哈希表"
+                    )
+                hash_map = {}
+                self.data[name] = hash_map
+            hash_map[key] = value
             self._save()
 
     def _as_hash(self, name: str) -> dict[str, Any]:
         """Return a hash while excluding the internal expiring-value wrapper.
 
         Wrappers are hidden whether or not their ``_exp`` has passed, so
-        ``hkeys`` / ``hexists`` stay correct between sweeps.
+        hash reads stay consistent between sweeps.
         """
         value = self.data.get(name)
         if isinstance(value, dict) and "_exp" not in value:

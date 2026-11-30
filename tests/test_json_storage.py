@@ -576,14 +576,17 @@ class TestHash:
     def test_field_named_exp_in_the_future_breaks_get(
         self, json_redis: JsonRedis, fake_clock: _FakeClock
     ) -> None:
-        """**看着不对**：`_exp` 字段值在未来的话，表不会被删，但一系列 API 互相打架。"""
+        """**看着不对**：`_exp` 字段值在未来的话，表不会被删，但哈希 API 和 get 打架。
+
+        哈希 API 一致地把它当成"过期壳"排掉，get 却当成壳去取 `_val`，
+        于是同一个键在 hget / hkeys 里不存在、在 get 里直接 KeyError。
+        """
         json_redis.hset("h", "_exp", fake_clock.now + 10_000)
 
         # 键还在
         assert json_redis.exists("h") is True
-        # hget 不走 _as_hash，直接把字段给了
-        assert json_redis.hget("h", "_exp") == fake_clock.now + 10_000
-        # 但 hkeys / hexists 走 _as_hash，把它当成"过期壳"排掉了
+        # 哈希 API 一律只看有没有 _exp，把它当成"过期壳"排掉
+        assert json_redis.hget("h", "_exp") is None
         assert json_redis.hkeys("h") == []
         assert json_redis.hexists("h", "_exp") is False
         # get 更惨：当成过期壳去取 _val，直接 KeyError
@@ -610,43 +613,61 @@ class TestHash:
             with pytest.raises(TypeError):
                 call()
 
-    def test_hash_apis_on_an_expiring_scalar_key(
+    def test_hash_apis_ignore_an_expiring_scalar_key(
         self, json_redis: JsonRedis, fake_clock: _FakeClock
     ) -> None:
-        """带 ex 的普通键在哈希 API 下的表现：hkeys/hexists 认得出来，hget 认不出来。
+        """带 ex 的普通键不是哈希表：hget / hkeys / hexists 一律返回空。
 
-        _as_hash 明确把 {_val,_exp} 排掉了，所以 hkeys/hexists 返回空；
-        但 hget 根本没调 _as_hash，于是能把内部字段 `_val` / `_exp` 直接读出来。
-        **看着不对**，不过没有调用方会对同一个键混用两套 API。
+        判定只看有没有 `_exp`，所以包装壳里的 `_val` / `_exp` 不会从哈希
+        API 漏给调用方；get / keys 这两套标量 API 的行为照旧。
         """
         json_redis.set("k", "v", ex=60)
 
+        assert json_redis.get("k") == "v"
+        assert json_redis.keys() == ["k"]
+        assert json_redis.hget("k", "_val") is None
+        assert json_redis.hget("k", "_exp") is None
         assert json_redis.hkeys("k") == []
         assert json_redis.hexists("k", "_val") is False
-        # 内部实现细节从 hget 漏出来了
-        assert json_redis.hget("k", "_val") == "v"
-        assert json_redis.hget("k", "_exp") == fake_clock.now + 60
+        # 删字段也不会碰到壳本身
+        assert json_redis.hdel("k", "_val") == 0
+        assert _read_raw(json_redis.file_path)["k"] == {
+            "_val": "v",
+            "_exp": fake_clock.now + 60,
+        }
 
-    def test_hset_on_an_expiring_key_pollutes_the_wrapper(
-        self, json_redis: JsonRedis, fake_clock: _FakeClock
+    def test_hset_on_an_expiring_key_replaces_the_wrapper(
+        self,
+        json_redis: JsonRedis,
+        fake_clock: _FakeClock,
+        recording_logger: _RecordingLogger,
     ) -> None:
-        """**看着不对**：对带 ex 的键 hset，字段会被塞进过期壳里，而不是把壳换掉。
+        """对带 ex 的键 hset：整个壳被换成新哈希表，旧值和它的 TTL 一起没了。
 
-        hset 只判了 isinstance(dict)，过期壳也是 dict，于是留下一个
-        {_val, _exp, 业务字段} 的四不像：get 还能用，hkeys 说没有字段，
-        hget 又说有 —— 三个 API 各说各话。
+        和 redis 里 HSET 覆盖一个 string 键的效果一致，不会再留下
+        {_val, _exp, 业务字段} 这种四不像。丢弃旧值这件事记一条 debug 日志。
         """
         json_redis.set("k", "v", ex=60)
 
         json_redis.hset("k", "f", "x")
 
-        assert json_redis.get("k") == "v"
+        assert json_redis.get("k") == {"f": "x"}
         assert json_redis.hget("k", "f") == "x"
-        assert json_redis.hkeys("k") == []
-        assert json_redis.hexists("k", "f") is False
-        # 过期时间也还在，到点整条（连同业务字段）一起没
+        assert json_redis.hkeys("k") == ["f"]
+        assert json_redis.hexists("k", "f") is True
+        # 壳里的内部字段随壳一起没了
+        assert json_redis.hget("k", "_val") is None
+        assert json_redis.ttl("k") == -1
+        # 磁盘上也是新表，没有 _val / _exp
+        assert _read_raw(json_redis.file_path)["k"] == {"f": "x"}
+        # 旧过期时间不会再删掉新表
         fake_clock.advance(60)
-        assert json_redis.exists("k") is False
+        assert json_redis.get("k") == {"f": "x"}
+        assert json_redis.exists("k") is True
+        assert any(
+            level == "debug" and "k" in message
+            for level, message in recording_logger.records
+        )
 
 
 # ===========================================================================

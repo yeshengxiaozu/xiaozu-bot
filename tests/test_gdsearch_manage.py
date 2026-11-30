@@ -344,7 +344,7 @@ class TestGdsearchStatus:
             "lw: 7",
             "hds: 3",
             "aredl 2、arepl 4",
-            "榜单最后修改时间（四者最早）：",
+            "榜单最后修改时间（已存在的里面最早）：",
             "AREDL 最后修改时间（两者最早）：",
         ):
             assert token in text, token

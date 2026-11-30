@@ -30,7 +30,7 @@ from ..services.search import _clear_all_sessions
 SESSION_TIMEOUT = 120
 
 USAGE = """用法：*gdratings <关卡名或id> [-s <排序>] [-asc|-desc] [-v]
-  -s <排序>  排序依据：tier / enj / date / progress / attempts
+  -s <排序>  排序依据：tier / enj / date / progress / attempts / rr(refreshrate)
   -asc / -desc 正序/倒序（覆盖默认），两个只能选一个
   -v         只看通关的人
   每个开关只能写一次

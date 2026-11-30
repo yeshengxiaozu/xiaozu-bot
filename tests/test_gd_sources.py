@@ -4019,3 +4019,198 @@ class TestAredlSnapshotWrite:
         assert [level.name for level in aredlapi.get_aredl_levels()] == ["fresh"]
         assert not (aredl_workdir / "aredl_levels.json").exists()
 
+
+# ==========================================================================
+# aredlapi 启动期读缓存
+# ==========================================================================
+def _clear_aredl_globals() -> None:
+    """Empty every aredlapi table so a test starts from a known state."""
+    aredlapi.aredllevels.clear()
+    aredlapi.arepllevels.clear()
+    aredlapi.aredl_dict.clear()
+    aredlapi.aredl_position_dict.clear()
+    aredlapi.aredl_solo_dict.clear()
+    aredlapi.aredl_two_player_dict.clear()
+    aredlapi.aredl_max_position = 0
+
+
+@pytest.fixture
+def aredl_state() -> Any:
+    """Snapshot aredlapi's module globals and hand them back after the test.
+
+    load_from_cache_only() republishes these tables in place and the rest of
+    the plugin holds the same references, so a test that reaches the publish
+    path must not leave its own rows behind for the next test.
+    """
+    saved_aredl = list(aredlapi.aredllevels)
+    saved_arepl = list(aredlapi.arepllevels)
+    saved_dict = dict(aredlapi.aredl_dict)
+    saved_positions = dict(aredlapi.aredl_position_dict)
+    saved_solo = dict(aredlapi.aredl_solo_dict)
+    saved_two_player = dict(aredlapi.aredl_two_player_dict)
+    saved_max = aredlapi.aredl_max_position
+    try:
+        yield
+    finally:
+        aredlapi.aredllevels[:] = saved_aredl
+        aredlapi.arepllevels[:] = saved_arepl
+        aredlapi.aredl_dict.clear()
+        aredlapi.aredl_dict.update(saved_dict)
+        aredlapi.aredl_position_dict.clear()
+        aredlapi.aredl_position_dict.update(saved_positions)
+        aredlapi.aredl_solo_dict.clear()
+        aredlapi.aredl_solo_dict.update(saved_solo)
+        aredlapi.aredl_two_player_dict.clear()
+        aredlapi.aredl_two_player_dict.update(saved_two_player)
+        aredlapi.aredl_max_position = saved_max
+
+
+class TestAredlStartupCache:
+    """load_from_cache_only() runs at import time, so a bad cache must not raise.
+
+    It used to fail in two ways that both escaped the except clause of the old
+    body: a top-level json value that is not an object made .get() raise
+    AttributeError, and a single row missing one of the 14 keys made the list
+    comprehension raise KeyError. Either one aborted the import of
+    gdlevelsearch and took every GD command with it.
+    """
+
+    def test_a_readable_cache_loads_every_row_even_when_stale(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """Freshness is the background reload's business, not the startup path's."""
+        _write_aredl_cache(
+            aredl_workdir / "aredl_levels.json",
+            [
+                aredl_dict_payload(level_id=100, position=1),
+                aredl_dict_payload(level_id=200, position=2),
+            ],
+            age_seconds=99 * 3600,
+        )
+        _write_aredl_cache(
+            aredl_workdir / "arepl_levels.json",
+            [aredl_dict_payload(level_id=300)],
+            age_seconds=99 * 3600,
+        )
+        _clear_aredl_globals()
+
+        aredlapi.load_from_cache_only()
+
+        assert [lv.level_id for lv in aredlapi.aredllevels] == [100, 200]
+        assert [lv.level_id for lv in aredlapi.arepllevels] == [300]
+        assert set(aredlapi.aredl_dict) == {100, 200, 300}
+        assert aredlapi.Aredl.getmaxposition() == 2
+        assert stub_requests.calls == []
+
+    def test_a_toplevel_list_degrades_to_an_empty_chart(
+        self, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """json.load(f).get() on a list raised AttributeError outside the try."""
+        for name in ("aredl_levels.json", "arepl_levels.json"):
+            (aredl_workdir / name).write_text(
+                json.dumps([aredl_dict_payload(level_id=100)]), encoding="utf-8"
+            )
+        _clear_aredl_globals()
+
+        aredlapi.load_from_cache_only()
+
+        assert aredlapi.aredllevels == []
+        assert aredlapi.arepllevels == []
+        assert aredlapi.aredl_dict == {}
+        assert aredlapi.Aredl.getmaxposition() == 0
+
+    def test_a_toplevel_list_only_costs_its_own_source(
+        self, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """The other snapshot is still readable and must still be loaded."""
+        (aredl_workdir / "aredl_levels.json").write_text(
+            json.dumps([aredl_dict_payload(level_id=100)]), encoding="utf-8"
+        )
+        _write_aredl_cache(
+            aredl_workdir / "arepl_levels.json",
+            [aredl_dict_payload(level_id=300)],
+            age_seconds=0,
+        )
+        _clear_aredl_globals()
+
+        aredlapi.load_from_cache_only()
+
+        assert aredlapi.aredllevels == []
+        assert [lv.level_id for lv in aredlapi.arepllevels] == [300]
+        assert set(aredlapi.aredl_dict) == {300}
+
+    def test_a_row_missing_a_field_is_skipped_not_fatal(
+        self, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """One unparsable row used to take the whole list -- and the import -- down."""
+        broken = aredl_dict_payload(level_id=100)
+        del broken["points"]
+        _write_aredl_cache(
+            aredl_workdir / "aredl_levels.json",
+            [broken, aredl_dict_payload(level_id=200)],
+            age_seconds=0,
+        )
+        _write_aredl_cache(aredl_workdir / "arepl_levels.json", [], age_seconds=0)
+        _clear_aredl_globals()
+
+        aredlapi.load_from_cache_only()
+
+        assert [lv.level_id for lv in aredlapi.aredllevels] == [200]
+        assert set(aredlapi.aredl_dict) == {200}
+
+    @pytest.mark.parametrize(
+        "content",
+        [None, "{oops", b"\xff\xfe\x00\x80"],
+        ids=["missing-file", "truncated-json", "not-utf8"],
+    )
+    def test_an_unreadable_cache_is_skipped_without_raising(
+        self, content: Any, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """Missing, truncated and non-UTF-8 caches all degrade to a warning.
+
+        The rows already in memory have to survive: a file that cannot be read
+        says nothing about whether the chart is empty, and the background
+        refresh will replace it anyway.
+        """
+        sentinel = aredlapi.AREDLLevel(aredl_dict_payload(level_id=42))
+        aredlapi.aredllevels[:] = [sentinel]
+        aredlapi.arepllevels[:] = []
+        aredlapi.aredl_dict.clear()
+        aredlapi.aredl_dict[42] = sentinel
+        aredlapi.aredl_max_position = 1
+
+        for name in ("aredl_levels.json", "arepl_levels.json"):
+            path = aredl_workdir / name
+            if content is None:
+                continue
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
+
+        aredlapi.load_from_cache_only()
+
+        assert aredlapi.aredllevels == [sentinel]
+        assert aredlapi.aredl_dict == {42: sentinel}
+        assert aredlapi.Aredl.getmaxposition() == 1
+
+    def test_a_non_numeric_timestamp_only_makes_the_cache_stale(
+        self, aredl_workdir: Path, aredl_state: Any
+    ) -> None:
+        """time.time() - "2026-01-01" raised TypeError, again at import time."""
+        (aredl_workdir / "aredl_levels.json").write_text(
+            json.dumps(
+                {
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "levels": [aredl_dict_payload(level_id=100)],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _write_aredl_cache(aredl_workdir / "arepl_levels.json", [], age_seconds=0)
+        _clear_aredl_globals()
+
+        aredlapi.load_from_cache_only()
+
+        assert [lv.level_id for lv in aredlapi.aredllevels] == [100]
+

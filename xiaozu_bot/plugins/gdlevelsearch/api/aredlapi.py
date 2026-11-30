@@ -150,25 +150,41 @@ def _fetch_arepl() -> tuple[list[AREDLLevel], list[int]]:
     return _fetch_levels("https://api.aredl.net/v2/api/arepl/levels")
 
 
-def _load_cached_levels(path: Path) -> tuple[list[AREDLLevel], bool]:
-    """Load a cache and report whether its timestamp is still fresh."""
+def _load_cached_levels(path: Path) -> tuple[list[AREDLLevel], bool, bool]:
+    """Load a cache and report (levels, fresh, readable).
+
+    readable is False only when the file is absent or cannot be parsed at all.
+    The startup path needs that bit separately from fresh: an unreadable file
+    must keep whatever is already in memory, while a readable file without
+    usable rows does mean the chart is empty. Freshness only ever drives the
+    background refresh.
+    """
     if not path.exists():
-        return [], False
+        return [], False, False
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
+        # ValueError also covers JSONDecodeError and UnicodeDecodeError: this
+        # runs at import time, so a half-written or non-UTF-8 snapshot must
+        # degrade to "no cache" instead of breaking the plugin load.
         logger.exception(f"[aredlapi] 缓存读不了，当过期处理: {path}")
-        return [], False
+        return [], False, False
     if not isinstance(data, dict):
         logger.warning(f"[aredlapi] 缓存顶层不是对象，当过期处理: {path}")
-        return [], False
+        return [], False, True
     levels, _skipped, malformed = _parse_rows(data.get("levels", []))
     timestamp = data.get("timestamp")
     # A cache that lost rows to parsing is not "fresh": refetch rather than
-    # serving a silently shrunken chart from disk.
-    fresh = bool(timestamp and time.time() - timestamp < 24 * 3600) and not malformed
-    return levels, fresh
+    # serving a silently shrunken chart from disk. A hand-edited snapshot can
+    # carry a non-numeric timestamp; that only makes it stale, it must not
+    # raise TypeError out of the import-time path.
+    fresh = (
+        isinstance(timestamp, int | float)
+        and time.time() - timestamp < 24 * 3600
+        and not malformed
+    )
+    return levels, fresh, True
 
 
 def _retain_previous(
@@ -212,7 +228,7 @@ def _load_levels(
     filename: str, label: str, fetcher: Callable[[], tuple[list[AREDLLevel], list[int]]]
 ) -> list[AREDLLevel]:
     path = WORK_FOLDER / filename
-    cached_levels, fresh = _load_cached_levels(path)
+    cached_levels, fresh, _readable = _load_cached_levels(path)
     if fresh:
         logger.info(f"successly load {len(cached_levels)} levels from {filename}")
         return cached_levels
@@ -328,8 +344,12 @@ def reload(allow_network: bool = True) -> None:
         new_aredl = get_aredl_levels()
         new_arepl = get_arepl_levels()
     else:
-        new_aredl, _ = _load_cached_levels(WORK_FOLDER / "aredl_levels.json")
-        new_arepl, _ = _load_cached_levels(WORK_FOLDER / "arepl_levels.json")
+        new_aredl, _fresh, _readable = _load_cached_levels(
+            WORK_FOLDER / "aredl_levels.json"
+        )
+        new_arepl, _fresh, _readable = _load_cached_levels(
+            WORK_FOLDER / "arepl_levels.json"
+        )
         # An empty read is not evidence that the chart is empty; keep memory.
         if not new_aredl:
             new_aredl = list(aredllevels)
@@ -345,23 +365,28 @@ def reload(allow_network: bool = True) -> None:
 
 
 def load_from_cache_only() -> None:
-    """只读本地缓存，绝不联网。
+    """Load the on-disk snapshots without ever touching the network.
 
-    启动阶段用这个：缓存新鲜就直接有数据，不新鲜就先空着，
-    等 startup 钩子在后台把 reload() 跑完再补上。
+    This runs at import time, so it must never raise: a missing, corrupt or
+    wrongly shaped cache only costs the chart until the background refresh
+    started by the startup hook replaces it. A readable snapshot is used as-is
+    even when its timestamp is old -- freshness only decides whether reload()
+    refetches, never whether the startup path may read the file.
     """
-    try:
-        with Path.open(WORK_FOLDER / "aredl_levels.json", encoding="utf-8") as f:
-            aredl_data = json.load(f).get("levels", [])
-        with Path.open(WORK_FOLDER / "arepl_levels.json", encoding="utf-8") as f:
-            arepl_data = json.load(f).get("levels", [])
-    except (OSError, json.JSONDecodeError):
+    aredl_levels, _fresh_aredl, aredl_readable = _load_cached_levels(
+        WORK_FOLDER / "aredl_levels.json"
+    )
+    arepl_levels, _fresh_arepl, arepl_readable = _load_cached_levels(
+        WORK_FOLDER / "arepl_levels.json"
+    )
+    # An unreadable file is not evidence that the chart is empty: keep the
+    # current tables and let the background refresh fill them in. At import
+    # time they are both empty, so this is just "start without data".
+    if not (aredl_readable and arepl_readable):
         logger.warning("[aredlapi] 启动时没读到可用缓存，等后台刷新")
         return
 
-    aredl_data_levels = [AREDLLevel(d) for d in aredl_data]
-    arepl_data_levels = [AREDLLevel(d) for d in arepl_data]
-    _publish(aredl_data_levels, arepl_data_levels)
+    _publish(aredl_levels, arepl_levels)
     logger.info(f"[aredlapi] 启动时从缓存载入 {len(aredl_dict)} 条关卡")
 
 

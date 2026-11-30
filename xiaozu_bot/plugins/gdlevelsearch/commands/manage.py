@@ -461,7 +461,8 @@ def _collect_status() -> str:
         f"待手动匹配关卡：{len(unmatched)}",
         f"metadata 缓存：{len(cache)} 条（最近更新 {_fmt_time(_file_mtime(METADATA_CACHE_PATH))}）",
         "榜单关卡数：" + "、".join(counts),
-        f"榜单最后修改时间（四者最早）：{_fmt_time(min(mtimes) if mtimes else None)}",
+        # 只有存在的文件才进 mtimes，缺一份时这句就是"剩下的里面最早"
+        f"榜单最后修改时间（已存在的里面最早）：{_fmt_time(min(mtimes) if mtimes else None)}",
         f"AREDL 关卡数：aredl {_file_count(aredl_path)}、arepl {_file_count(arepl_path)}",
         f"AREDL 最后修改时间（两者最早）：{_fmt_time(min(aredl_mtimes) if aredl_mtimes else None)}",
     ]

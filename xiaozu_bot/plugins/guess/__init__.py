@@ -191,6 +191,55 @@ OPEN_QUESTION_MESSAGE = "请先输入*guess_giveup结束目前的题目！"
 _starting: set[str] = set()
 
 
+class _SessionLock:
+    """One session's mutex plus a user count so idle entries can be dropped."""
+
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+# Serializes "read the answer, judge it, redraw/send, clear" against "start a
+# new question" within one session. Both paths rewrite PICTURES_DIR/<session>.png
+# and the three answer fields, so interleaving them can pair one question's
+# answer with another question's picture. Per session on purpose: a send_image
+# can take seconds, and a global lock would freeze every other group.
+# Reference counted so the registry does not keep a lock per group forever.
+_session_locks: dict[str, _SessionLock] = {}
+
+
+async def _lock_session(session_id: str) -> _SessionLock:
+    """Serialize one session's question state; returns the entry to release."""
+    entry = _session_locks.get(session_id)
+    if entry is None:
+        entry = _SessionLock()
+        _session_locks[session_id] = entry
+    # No await between the lookup above and this increment, so the event loop
+    # cannot start another waiter in between and drop the entry under it.
+    entry.users += 1
+    try:
+        await entry.lock.acquire()
+    except BaseException:
+        _forget_session_lock(session_id, entry)
+        raise
+    return entry
+
+
+def _forget_session_lock(session_id: str, entry: _SessionLock) -> None:
+    """Drop one user; the entry goes away when no holder or waiter is left."""
+    entry.users -= 1
+    # Only the last user removes the entry: a waiter keeps users above zero.
+    if entry.users == 0 and _session_locks.get(session_id) is entry:
+        del _session_locks[session_id]
+
+
+def _release_session_lock(session_id: str, entry: _SessionLock) -> None:
+    entry.lock.release()
+    _forget_session_lock(session_id, entry)
+
+
 def get_variance(image) -> tuple[float, float, float]:
     # 原来是 image.getdata() 逐像素手算 E[x²]-E[x]²。Pillow 12 把 getdata()
     # 标成了废弃（Pillow 14 移除），而 pytest 那边配了
@@ -391,6 +440,33 @@ def _discard_picture_backup(backup: Path | None) -> None:
         logger.exception("guess: 删除图片备份失败")
 
 
+def _cleanup_stale_backups() -> int:
+    """Delete orphan *.prev snapshots left behind by a run that died mid-start.
+
+    A .prev file only exists between the copy in _snapshot_picture and the
+    discard/restore of that same start, so once the process starts no
+    snapshot can belong to a question that is still in use. Every one of
+    them is an orphan. PICTURES_DIR is read through the module global on
+    purpose: tests repoint it and call this function directly.
+    """
+    removed = 0
+    try:
+        orphans = list(PICTURES_DIR.glob("*.prev"))
+    except OSError:
+        logger.exception("guess: 扫描残留图片备份失败")
+        return 0
+    for path in orphans:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            logger.exception("guess: 清理残留图片备份失败")
+    return removed
+
+
+_cleanup_stale_backups()
+
+
 async def guessstart(
     bot: Bot,
     crop_size: tuple[int, int],
@@ -489,8 +565,15 @@ def _guess_start_handler(matcher: Matcher, size: tuple[int, int]):
             await matcher.finish(OPEN_QUESTION_MESSAGE, at_sender=True)
         _starting.add(session_id)
         try:
-            await can_start(matcher, event)
-            await guessstart(bot, size, matcher, event)
+            # The session lock also spans can_start: a giveup/guess that was
+            # already running must finish before this round decides that no
+            # question is open.
+            lock = await _lock_session(session_id)
+            try:
+                await can_start(matcher, event)
+                await guessstart(bot, size, matcher, event)
+            finally:
+                _release_session_lock(session_id, lock)
         finally:
             _starting.discard(session_id)
         await matcher.finish()
@@ -511,53 +594,60 @@ async def handle_guess_giveup(
     bot: Bot, event: Event
 ) -> None:
     session_id = getid(event)
-    if r.ttl(f"{COOLDOWN_PREFIX}{session_id}") > 0:
-        if is_qq(bot):
-            await bot.send(event, "不急嘛……让其他人再猜猜？")
-        else:
-            await react(bot, event, "424")
-        await guess_giveup.finish()
+    # Same lock as *guess_start: answer, position and the cropped picture are
+    # rewritten as one set, so a start must not slip in between the read and
+    # the redraw/send below.
+    lock = await _lock_session(session_id)
+    try:
+        if r.ttl(f"{COOLDOWN_PREFIX}{session_id}") > 0:
+            if is_qq(bot):
+                await bot.send(event, "不急嘛……让其他人再猜猜？")
+            else:
+                await react(bot, event, "424")
+            await guess_giveup.finish()
 
-    answer = r.hget(ANSWER_KEY, session_id)
-    if answer is None or answer == NOTHING_ANSWER:
-        if is_qq(bot):
-            await send_with_keyboard(
-                bot,
-                event,
-                "现在没有在进行的题目！",
+        answer = r.hget(ANSWER_KEY, session_id)
+        if answer is None or answer == NOTHING_ANSWER:
+            if is_qq(bot):
+                await send_with_keyboard(
+                    bot,
+                    event,
+                    "现在没有在进行的题目！",
+                    keyboard=PLAY_AGAIN_KEYBOARD,
+                )
+            else:
+                await react(bot, event, "10068")
+            await guess_giveup.finish()
+
+        original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
+        position = _safe_hget(ANSWER_POSITION_KEY, session_id)
+        _clear_session(session_id)
+        if original_path is None:
+            logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
+            await guess_giveup.finish(
+                f"你放弃了！答案是：{answer}。",
+                at_sender=True,
                 keyboard=PLAY_AGAIN_KEYBOARD,
             )
-        else:
-            await react(bot, event, "10068")
-        await guess_giveup.finish()
+        cropped_path = PICTURES_DIR / f"{session_id}.png"
+        await asyncio.to_thread(
+            _draw_answer_box,
+            Path(original_path),
+            position,
+            cropped_path,
+        )
 
-    original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
-    position = _safe_hget(ANSWER_POSITION_KEY, session_id)
-    _clear_session(session_id)
-    if original_path is None:
-        logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
-        await guess_giveup.finish(
-            f"你放弃了！答案是：{answer}。",
+        await send_image(
+            bot,
+            event,
+            cropped_path,
+            before=f"你放弃了！答案是：{answer}。",
             at_sender=True,
             keyboard=PLAY_AGAIN_KEYBOARD,
         )
-    cropped_path = PICTURES_DIR / f"{session_id}.png"
-    await asyncio.to_thread(
-        _draw_answer_box,
-        Path(original_path),
-        position,
-        cropped_path,
-    )
-
-    await send_image(
-        bot,
-        event,
-        cropped_path,
-        before=f"你放弃了！答案是：{answer}。",
-        at_sender=True,
-        keyboard=PLAY_AGAIN_KEYBOARD,
-    )
-    await guess_giveup.finish()
+        await guess_giveup.finish()
+    finally:
+        _release_session_lock(session_id, lock)
 
 
 @guess.handle()
@@ -568,69 +658,76 @@ async def handle_guess(
 ) -> None:
     session_id = getid(event)
     guess_input = formalize(str(arg))
-    answer = r.hget(ANSWER_KEY, session_id)
-    if answer is None or answer == NOTHING_ANSWER:
-        if is_qq(bot):
+    # Held across the judgement, the redraw and the send: clearing the answer
+    # before the picture is rewritten leaves a window where *guess_start could
+    # pair its new question with the old answer.
+    lock = await _lock_session(session_id)
+    try:
+        answer = r.hget(ANSWER_KEY, session_id)
+        if answer is None or answer == NOTHING_ANSWER:
+            if is_qq(bot):
+                await send_with_keyboard(
+                    bot,
+                    event,
+                    "现在没有在进行的题目！",
+                    keyboard=PLAY_AGAIN_KEYBOARD,
+                )
+            else:
+                await react(bot, event, "10068")
+            await guess.finish()
+
+        if guess_input in accepted.get(answer, set()):
+            guess_input = answer
+
+        r.incr(TOTAL_TRIES_KEY)
+
+        if guess_input != answer:
+            await react(bot, event, "424")
+            if random.randint(1, 10) <= 1:
+                cropped_path = PICTURES_DIR / f"{session_id}.png"
+                await send_image(
+                    bot,
+                    event,
+                    cropped_path,
+                    before="你的猜测是错误的！你的题目是",
+                    at_sender=True,
+                    keyboard=RETRY_OR_GIVEUP_KEYBOARD,
+                )
+                await guess.finish()
             await send_with_keyboard(
                 bot,
                 event,
-                "现在没有在进行的题目！",
-                keyboard=PLAY_AGAIN_KEYBOARD,
-            )
-        else:
-            await react(bot, event, "10068")
-        await guess.finish()
-
-    if guess_input in accepted.get(answer, set()):
-        guess_input = answer
-
-    r.incr(TOTAL_TRIES_KEY)
-
-    if guess_input != answer:
-        await react(bot, event, "424")
-        if random.randint(1, 10) <= 1:
-            cropped_path = PICTURES_DIR / f"{session_id}.png"
-            await send_image(
-                bot,
-                event,
-                cropped_path,
-                before="你的猜测是错误的！你的题目是",
-                at_sender=True,
+                "你的猜测是错误的！",
                 keyboard=RETRY_OR_GIVEUP_KEYBOARD,
             )
             await guess.finish()
-        await send_with_keyboard(
+
+        original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
+        position = _safe_hget(ANSWER_POSITION_KEY, session_id)
+        _clear_session(session_id)
+        cropped_path = PICTURES_DIR / f"{session_id}.png"
+        if original_path is None:
+            logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
+        else:
+            await asyncio.to_thread(
+                _draw_answer_box,
+                Path(original_path),
+                position,
+                cropped_path,
+            )
+
+        r.incr(TOTAL_RIGHT_KEY)
+        await send_image(
             bot,
             event,
-            "你的猜测是错误的！",
-            keyboard=RETRY_OR_GIVEUP_KEYBOARD,
+            cropped_path,
+            before=f"你猜对了！答案是：{answer}。",
+            at_sender=True,
+            keyboard=PLAY_AGAIN_KEYBOARD,
         )
         await guess.finish()
-
-    original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
-    position = _safe_hget(ANSWER_POSITION_KEY, session_id)
-    _clear_session(session_id)
-    cropped_path = PICTURES_DIR / f"{session_id}.png"
-    if original_path is None:
-        logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
-    else:
-        await asyncio.to_thread(
-            _draw_answer_box,
-            Path(original_path),
-            position,
-            cropped_path,
-        )
-
-    r.incr(TOTAL_RIGHT_KEY)
-    await send_image(
-        bot,
-        event,
-        cropped_path,
-        before=f"你猜对了！答案是：{answer}。",
-        at_sender=True,
-        keyboard=PLAY_AGAIN_KEYBOARD,
-    )
-    await guess.finish()
+    finally:
+        _release_session_lock(session_id, lock)
 
 
 @guess_count.handle()

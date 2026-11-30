@@ -1521,6 +1521,36 @@ class TestAiContext:
             {"role": "assistant", "content": "回答"},
         ]
 
+    async def test_history_stores_exactly_what_was_sent(
+        self,
+        ai_context,
+        fake_bot,
+        make_group_event,
+        stub_httpx,
+        make_httpx_response,
+    ):
+        """上下文只记录真正发出去的内容：发送前会去掉 emoji，存进去的也得是去完的那份。
+
+        以前 history.append 用的是模型原文，下一轮会把群里从没出现过的 emoji 版
+        回放给模型 —— 上下文与真实对话不一致，模型还会以为自己发过表情。
+        """
+        stub_httpx.post(
+            API_ENDPOINT, make_httpx_response(200, json=chat_response("你好😀世界"))
+        )
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
+
+        assert sent_texts(fake_bot) == ["你好世界"]
+        assert ai_context[AI_GROUP_SESSION][-1] == {
+            "role": "assistant",
+            "content": "你好世界",
+        }
+
+        # 下一轮真正回放的也是这一条，emoji 不该从上下文里复活。
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="再问一句")
+        replayed = [m["content"] for m in request_payload(stub_httpx)["messages"]]
+        assert "你好世界" in replayed
+        assert all("😀" not in text for text in replayed)
+
     async def test_history_is_replayed_on_the_next_call(
         self, ai_context, fake_bot, make_group_event, ok
     ):
@@ -2235,6 +2265,28 @@ class TestGuessCropAndSave:
         assert out.exists()
 
 
+class TestGuessPictureBackups:
+    """出题中途的 .prev 备份：进程崩在复制与删除之间会留下孤儿文件"""
+
+    def test_stale_backups_are_removed_but_questions_survive(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(guess, "PICTURES_DIR", tmp_path)
+        orphan = tmp_path / "g1.png.prev"
+        orphan.write_bytes(b"backup")
+        question = tmp_path / "g1.png"
+        question.write_bytes(b"question")
+
+        assert guess._cleanup_stale_backups() == 1
+        assert not orphan.exists()
+        assert question.exists(), "清理只该动 .prev，不能把题图删了"
+
+    def test_missing_directory_is_not_an_error(self, tmp_path, monkeypatch):
+        """目录还没建（干净检出）时清理是空操作，不能把 import 打挂"""
+        monkeypatch.setattr(guess, "PICTURES_DIR", tmp_path / "nope")
+        assert guess._cleanup_stale_backups() == 0
+
+
 # ==========================================================================
 # guess —— 指令
 # ==========================================================================
@@ -2256,7 +2308,14 @@ def guess_env(patch_storage, monkeypatch, tmp_path):
         [{"file_path": "Fake/Level", "answer": "假图 Fake Level", "alias": ["假图"]}],
     )
     half_and_half(data_dir / "Fake" / "Level" / "shot.png")
-    return store, data_dir, pictures_dir
+    # 会话锁和出题占位都是模块级的：断言失败留下的残留不能漏给下一条用例。
+    guess._session_locks.clear()
+    guess._starting.clear()
+    try:
+        yield store, data_dir, pictures_dir
+    finally:
+        guess._session_locks.clear()
+        guess._starting.clear()
 
 
 class TestGuessCanStart:
@@ -2858,6 +2917,94 @@ class TestGuessGiveUp:
         assert await run_handler(guess.guess_giveup, fake_bot, event) is True
         assert emoji_likes(fake_bot) == [(32, "424")]
         assert store.hget(guess.ANSWER_KEY, session) == "假图 Fake Level"
+
+
+class TestGuessConcurrency:
+    """出题与认输/答题共用同一份答案和 {session}.png，必须按会话串行"""
+
+    async def test_giveup_and_start_do_not_interleave(
+        self, guess_env, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """认输还卡在发图时，同一会话的出题必须等着。
+
+        出题会把 PICTURES_DIR/<session>.png 换成新题的裁图，而认输是先读答案、
+        再把框好的原图写到同一个路径。两条并发时认输可能把新题的图当成旧题的
+        答案图发出去；反过来答题也会用旧答案配新图。锁失效时这条用例会在
+        下面「认输还没收尾」处红。
+        """
+        store, data_dir, pictures_dir = guess_env
+        session = "g" + str(DEFAULT_GROUP_ID)
+
+        # 一道正在进行的旧题：题图、全尺寸原图、三个字段都在。
+        old_original = half_and_half(tmp_path / "old-original.png")
+        pictures_dir.mkdir(parents=True, exist_ok=True)
+        (pictures_dir / f"{session}.png").write_bytes(b"old question picture")
+        store.hset(guess.ANSWER_KEY, session, "旧题 Old")
+        store.hset(guess.ANSWER_ORI_KEY, session, str(old_original))
+        store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
+
+        # 下一道题：裁出来是 64x64 纯红，旧题原图是 200x200，两者一眼能分。
+        new_source = two_tone(data_dir / "New" / "shot.png", (255, 0, 0), (0, 255, 0))
+
+        async def pick(_matcher):
+            return {"file_path": "New", "answer": "新题 New", "alias": []}, new_source
+
+        monkeypatch.setattr(guess, "_pick_random_shot", pick)
+        monkeypatch.setattr(random, "randint", lambda a, b: 0)
+
+        giveup_sending = asyncio.Event()
+        release_giveup = asyncio.Event()
+        sent: list[tuple[str, tuple[int, int], bytes, str]] = []
+
+        async def fake_send(_bot, _event, path, **kwargs):
+            # 认输带 before=，出题带 after=，按这个区分两次发送。
+            kind = "giveup" if "before" in kwargs else "start"
+            if kind == "giveup":
+                giveup_sending.set()
+                await release_giveup.wait()
+            with Image.open(path) as image:
+                image.load()
+                sent.append(
+                    (
+                        kind,
+                        image.size,
+                        image.tobytes(),
+                        str(kwargs.get("before") or kwargs.get("after") or ""),
+                    )
+                )
+
+        monkeypatch.setattr(guess, "send_image", fake_send)
+
+        giveup = asyncio.create_task(
+            run_handler(guess.guess_giveup, fake_bot, make_group_event())
+        )
+        await asyncio.wait_for(giveup_sending.wait(), 5)
+
+        start = asyncio.create_task(
+            run_handler(guess.guess_start_ultra, fake_bot, make_group_event())
+        )
+        # 认输还在锁里的时候，出题不该跑完。没有按会话锁时它会在这一秒内
+        # 把同一个 session.png 换成新裁图。
+        _done, pending = await asyncio.wait({start}, timeout=1)
+        blocked = start in pending
+        release_giveup.set()
+        results = await asyncio.wait_for(asyncio.gather(giveup, start), 10)
+
+        assert blocked, "认输还没收尾，出题就已经跑完了"
+        assert results == [True, True]
+        assert [item[0] for item in sent] == ["giveup", "start"]
+        giveup_size, giveup_bytes, giveup_caption = sent[0][1:]
+        start_size, start_bytes = sent[1][1:3]
+        assert giveup_size == (200, 200), "认输发的应该是旧题原图"
+        assert start_size == (64, 64), "出题发的应该是新题裁图"
+        assert giveup_bytes != start_bytes
+        assert "旧题 Old" in giveup_caption
+
+        # 最后收敛到新题：答案、题图、备份目录三者一致。
+        assert store.hget(guess.ANSWER_KEY, session) == "新题 New"
+        assert image_size(pictures_dir / f"{session}.png") == (64, 64)
+        assert list(pictures_dir.glob("*.prev")) == []
+        assert guess._session_locks == {}
 
 
 class TestGuessMisc:
