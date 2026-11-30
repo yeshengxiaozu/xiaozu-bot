@@ -444,6 +444,7 @@ python scripts/run_updater.py tpl
 | `utils/json_storage.py` | `incr` 不看过期时间、写完还丢掉 TTL | 过期键从 `amount` 重新开始且无 TTL；未过期的键保留原截止时间 |
 | `updater/paths.py` | 条数无法计算的文件（坏 JSON / 类型不对 / `nong_index.json` 这种映射）不触发任何保护，照常 `os.replace` | 读不出条数就拒绝发布该文件；映射表也按 key 数参与 50% 缩水保护 |
 | `commands/manage.py` | 手工补 id 后 `publish()` 不带 `allowed`，把共享 staging 里别的任务留下的文件一起推上线 | 只发布本轮 `getmetadata` 写过的文件；拿不到 `processed` 就这一次不发布 |
+| `commands/manage.py` | 清单显示全局序号（第 2 页从 11 起），操作分支却只收 1..10 再叠页偏移 | 统一按全局序号解析，并校验它落在当前页里 |
 | `api/gddl_store.py` | 离线快照匹配器忽略 `minSubmissionCount`，*dailydemon 可能选中提交数不足的关卡并缓存一天 | 快照没有提交数字段，带这个条件的查询直接返回「回答不了」，不再给出没验证过的候选 |
 | `say/__init__.py` | `wait_for` 超时后推理线程还在跑，信号量立刻释放（下一句并行），那份迟到音频没人删 | 名额跟着推理线程走（线程结束才 release），被放弃的结果由 worker 自己删文件；等待时长仍是 `TTS_TIMEOUT` |
 | `commands/fullsearch.py` | 请求重试耗尽和「服务器回 -1」都返回空页，翻页会话把它缓存成最后一页 | `raise_on_request_error=True` 区分两者：失败页不缓存、不写 `last_page`，提示「服务暂时不可用」 |
