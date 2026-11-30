@@ -326,10 +326,11 @@ async def handle_ai(
             await ai_cmd.finish("无法解析 API 返回")
 
         # ===== 发送回复 =====
-        # Strip emoji before writing to the history: an emoji-only reply is
-        # replaced by the message below, so the turn was never really
-        # answered. Recording it made the next request replay an exchange the
-        # group never saw.
+        # final_reply is what the group actually sees. It is also what goes
+        # into the history below: recording the raw model output would replay
+        # emoji the group never received on the next turn. An emoji-only reply
+        # becomes empty here, so the turn was never answered and is not
+        # recorded at all.
         final_reply = remove_emoji(reply).strip()
         if not final_reply:
             await ai_cmd.finish("回复为空")
@@ -338,7 +339,7 @@ async def handle_ai(
         # 委托给 thinking 模型的分支（SYSTEM_PROMPT 第 10 条）已移除：它基本都会
         # 先撞超时，留着只是一份永远不会执行的死代码加一个 while 骨架。
         history.append({"role": "user", "content": user_input})
-        history.append({"role": "assistant", "content": reply})
+        history.append({"role": "assistant", "content": final_reply})
 
         # 裁剪（严格按轮）
         if len(history) > MAX_TURNS * 2:

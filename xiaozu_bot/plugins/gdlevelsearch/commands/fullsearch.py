@@ -276,7 +276,8 @@ def start_session(text: str) -> tuple[FullSearchSession | None, str]:
 gdfullsearch = on_command("gdfullsearch")
 
 # 按 session_id 存（群里是 group_xxx_yyy，私聊是 private_yyy）。
-# commands/search.py 的 search_cache 只按 user_id，同一个人在两个群里搜会串，新的不继承这毛病。
+# commands/search.py 的 search_cache 按"会话 + 用户"分键（get_user_context_id），
+# 两者都不会让同一个人在两个群里的搜索互相串台。
 fullsearch_sessions: dict[str, FullSearchSession] = {}
 fullsearch_timeouts: dict[str, asyncio.Task] = {}
 
