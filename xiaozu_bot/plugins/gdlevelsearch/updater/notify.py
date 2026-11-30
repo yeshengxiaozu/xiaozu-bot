@@ -3,12 +3,25 @@
 import traceback
 
 from nonebot import get_bot, logger
+from nonebot.adapters.qq import Bot as QQBot
 
 from xiaozu_bot.utils.adapter_compat import send_private
 
-ADMIN_ID = "F64625024CCE65B4A389808F50896488"  # 改成你的 QQ
-
 _last_error_key = None
+
+
+def _private_target(admin: str, *, qq: bool) -> str:
+    """把 SUPERUSERS 里的账号翻译成 send_private 认的私聊目标。
+
+    QQ 适配器只认 `qq:c2c:` / `qq:dms:` 前缀，裸 openid 会直接抛
+    AdapterFeatureUnsupported。原来 ADMIN_ID 就是一串裸 openid，所以每次
+    「上报」都在这里失败、只剩一行异常日志 —— 这就是一直没收到私聊的原因。
+    """
+    if ":" in admin:
+        return admin
+    if qq:
+        return f"qq:c2c:{admin}"
+    return admin
 
 
 def _error_key(err: Exception) -> str:
@@ -74,11 +87,21 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
         logger.error(f"[NOTIFY] 没有可用的 bot，错误报告只能写进日志：\n{msg}")
         return
 
-    try:
-        await send_private(bot, ADMIN_ID, msg)
+    # 收件人就是 SUPERUSERS —— 不再单维护一个 ADMIN_ID。
+    # 可能有多个人（另一个适配器/小号），逐个试，第一个成功就够。
+    admins = [str(admin) for admin in bot.config.superusers]
+    if not admins:
+        logger.error(f"[NOTIFY] 没有配置 SUPERUSERS，错误报告只能写进日志：\n{msg}")
+        return
 
-        logger.info("[NOTIFY] error sent to admin")
-
-    except Exception:
-        # ⚠️ 防止"连通知系统也炸"
-        logger.exception(f"[NOTIFY] 发送失败，错误报告只能写进日志：\n{msg}")
+    for admin in admins:
+        try:
+            await send_private(
+                bot, _private_target(admin, qq=isinstance(bot, QQBot)), msg
+            )
+        except Exception:
+            # ⚠️ 防止"连通知系统也炸"：这个人发不出去就换下一个，最后写日志
+            logger.exception(f"[NOTIFY] 发给 {admin} 失败，错误报告写进日志：\n{msg}")
+            continue
+        logger.info(f"[NOTIFY] error sent to {admin}")
+        return

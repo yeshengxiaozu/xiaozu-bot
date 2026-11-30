@@ -77,9 +77,10 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "getmetadata": (),
 }
 
-# The GDDL background task stages this file outside the main pipeline. Keep
-# publishing it whenever present so the partial-publication change cannot
-# break the existing GDDL snapshot path.
+# The GDDL snapshot is written straight to data/ by its own background job
+# (see jobs/gddl.py), so it is not part of this pipeline's dependency graph.
+# A staged copy is still published when present, which keeps snapshots left by
+# an older version moving forward instead of being stranded in staging.
 UNOWNED_FILES = ("gddl_levels.json",)
 
 LAST_RUN_FILENAME = ".updater_last_run.json"

@@ -108,7 +108,9 @@ def resolve_level(target: str) -> tuple[int | None, str | None, str]:
 
     返回 (level_id, 关卡名, 出错时的提示)。
     """
-    if len(target) > MIN_ID_LEN and target.isdigit():
+    # MIN_ID_LEN 是"最少几位算 ID"，所以是 >=：GD 有 4 位数的合法 ID
+    # （1000-9999），写成 > 会把它们当关卡名去搜。
+    if len(target) >= MIN_ID_LEN and target.isdigit():
         level_id = int(target)
         level = Gddl.getlevelbyid(level_id)
         name = level.Name if level else None

@@ -2,7 +2,6 @@
 
 try:
     from ...api import gddl_store
-    from ..paths import staged
 except ImportError:  # standalone scripts/run_updater.py mode
     import sys
     from importlib import import_module
@@ -13,9 +12,18 @@ except ImportError:  # standalone scripts/run_updater.py mode
         if str(import_dir) not in sys.path:
             sys.path.insert(0, str(import_dir))
     gddl_store = import_module("gddl_store")
-    staged = import_module("updater.paths").staged
 
 
 def fetch() -> None:
-    if not gddl_store.refresh(staged("gddl_levels.json"), reload_after=False):
+    """Refresh the published GDDL snapshot (data/gddl_levels.json).
+
+    The snapshot is written straight to data/ instead of data/.staging/:
+    the main pipeline publishes about 15 minutes before this ~20 minute scan
+    finishes, and nothing publishes afterwards, so a staged file would simply
+    be deleted by the next run's clear_staging(). GDDL is one independent
+    snapshot that already merges old rows for failed pages, so it does not
+    need the batch-publish protocol. Reloading the indexes here keeps search
+    in step with the file that was just written.
+    """
+    if not gddl_store.refresh():
         raise RuntimeError("GDDL snapshot refresh failed")

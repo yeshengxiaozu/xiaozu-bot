@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -29,6 +30,12 @@ by_id: dict[int, dict[str, Any]] = {}
 _by_name: dict[str, list[dict[str, Any]]] = {}
 fetched_at: str | None = None
 
+# Readers run on search/render worker threads while the updater reloads the
+# snapshot on its own thread. Rebuilding "clear then refill" in place would let
+# a reader observe an empty or half-filled table, so every read and the whole
+# swap below happen under this lock.
+_lock = threading.RLock()
+
 
 @dataclass(frozen=True)
 class FetchResult:
@@ -41,13 +48,16 @@ class FetchResult:
 
 def get_by_id(level_id: str | int) -> dict[str, Any] | None:
     try:
-        return by_id.get(int(level_id))
+        key = int(level_id)
     except (TypeError, ValueError):
         return None
+    with _lock:
+        return by_id.get(key)
 
 
 def get_by_name(name: str) -> list[dict[str, Any]]:
-    return list(_by_name.get(name.strip().lower(), ()))
+    with _lock:
+        return list(_by_name.get(name.strip().lower(), ()))
 
 
 def _number(value: Any) -> float | None:
@@ -87,6 +97,12 @@ def _matches(level: dict[str, Any], filters: dict[str, Any]) -> bool:
     return True
 
 
+def _snapshot() -> list[dict[str, Any]]:
+    """Copy the level list so a concurrent reload cannot truncate iteration."""
+    with _lock:
+        return list(levels)
+
+
 def search_levels(
     page: int = 0,
     limit: int = 1,
@@ -112,7 +128,7 @@ def search_levels(
     if any(key not in supported and value is not None for key, value in filters.items()):
         return None
 
-    result = [level for level in levels if _matches(level, filters)]
+    result = [level for level in _snapshot() if _matches(level, filters)]
     direction = (sort_direction or "asc").lower()
     if not result:
         return None
@@ -135,23 +151,36 @@ def search_levels(
 
 
 def _rebuild_indexes(new_levels: list[dict[str, Any]], stamp: str | None) -> None:
-    """Replace all lookup indexes from one validated snapshot."""
+    """Replace all lookup indexes from one validated snapshot.
+
+    The new tables are built completely before the shared names are touched;
+    the in-place swap then happens under ``_lock`` so no reader ever sees an
+    empty or partially filled index. The swap must stay in place because other
+    modules hold references to these containers.
+    """
     global fetched_at
-    levels.clear()
-    by_id.clear()
-    _by_name.clear()
+    fresh_levels: list[dict[str, Any]] = []
+    fresh_by_id: dict[int, dict[str, Any]] = {}
+    fresh_by_name: dict[str, list[dict[str, Any]]] = {}
     for level in new_levels:
         try:
             level_id = int(level["id"])
         except (KeyError, TypeError, ValueError):
             continue
         level["id"] = level_id
-        levels.append(level)
-        by_id[level_id] = level
+        fresh_levels.append(level)
+        fresh_by_id[level_id] = level
         name = str(level.get("name") or "").strip().lower()
         if name:
-            _by_name.setdefault(name, []).append(level)
-    fetched_at = stamp
+            fresh_by_name.setdefault(name, []).append(level)
+
+    with _lock:
+        levels[:] = fresh_levels
+        by_id.clear()
+        by_id.update(fresh_by_id)
+        _by_name.clear()
+        _by_name.update(fresh_by_name)
+        fetched_at = stamp
 
 
 def reload(path: Path | None = None) -> None:
@@ -173,7 +202,9 @@ def reload(path: Path | None = None) -> None:
     if not usable_levels:
         return
     _rebuild_indexes(usable_levels, payload.get("fetchedAt"))
-    logger.info(f"[gddl_store] loaded {len(levels)} levels ({fetched_at})")
+    with _lock:
+        count, stamp = len(levels), fetched_at
+    logger.info(f"[gddl_store] loaded {count} levels ({stamp})")
 
 
 def _merge_old_data_for_failed_pages(
@@ -183,9 +214,11 @@ def _merge_old_data_for_failed_pages(
 ) -> tuple[list[dict[str, Any]], int]:
     """Merge old records only for IDs not returned by the successful scan.
 
-    Failed page numbers are hints for which old IDs may be retained. Remote
-    data always wins for an ID, so page-boundary shifts cannot overwrite a
-    newer snapshot record with stale data.
+    Remote data always wins for an ID, so page-boundary shifts cannot overwrite
+    a newer snapshot record with stale data. Any old ID the scan did not return
+    is kept: pagination is ordered by rank, not by ID range, so
+    ``id // PAGE_SIZE`` does not tell which page a record belonged to and would
+    drop most of the old data whenever a page failed.
     """
     if not failed_pages:
         return new_levels, 0
@@ -204,7 +237,7 @@ def _merge_old_data_for_failed_pages(
         if not _valid_id(level):
             continue
         level_id = int(level["id"])
-        if level_id in merged or level_id // PAGE_SIZE not in failed_pages:
+        if level_id in merged:
             continue
         merged[level_id] = level
         retained += 1

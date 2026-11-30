@@ -11,11 +11,11 @@ from nonebot import logger, on_command
 from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
+from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
 from xiaozu_bot.utils.adapter_compat import (
     get_group_id,
-    get_user_id,
     is_group_event,
     react,
     send_audio,
@@ -207,13 +207,16 @@ async def handle_function(
     event: Event,
     arg: Message = CommandArg(),
 ):
-    if is_group_event(event) and get_group_id(event) == "569801410":
+    # 与 ai.PROHIBITED_GROUP / joy 里的是同一个群（QQ group_openid）。
+    if is_group_event(event) and get_group_id(event) == "81E7771CC0429DD4FE726EC2B0234D0E":
         await react(bot, event, "424")
         await say.finish()
     text = arg.extract_plain_text().strip()
     if len(text) == 0:
         await say.finish("你得在say后面加点东西……")
-    if len(text) > 500 and get_user_id(event) != "3251605531":
+    # 主人号不再写死成 QQ 号：QQ 适配器下 get_user_id() 是 openid，
+    # 数字串对不上，主人自己反而会被 500 字限制拦住。
+    if len(text) > 500 and not await SUPERUSER(bot, event):
         await react(bot, event, "424")
         await say.finish("请善待小小卒！")
     # 准备参数
@@ -229,7 +232,7 @@ async def handle_function(
     event: Event,
     arg: Message = CommandArg(),
 ):
-    if event.get_user_id() not in ["3251605531", "2638056139"]:
+    if not await SUPERUSER(bot, event):
         await react(bot, event, "424")
         return
     # 把指令参数转换成文本和指令参数分开

@@ -66,7 +66,7 @@ async def handle_gdicon(bot: Bot, event: Event, arg: Message = CommandArg()) -> 
             await gdicon.finish("一个图标都没取到，本地图集可能缺资源")
         sheet = await asyncio.to_thread(icons.compose_sheet, user, items)
         buffer = BytesIO()
-        sheet.save(buffer, format="PNG")
+        await asyncio.to_thread(sheet.save, buffer, format="PNG")
         await send_image(bot, event, buffer)
         if got < len(items):
             await gdicon.finish(f"（有 {len(items) - got} 个没取到，显示成问号了）")
@@ -83,7 +83,7 @@ async def handle_gdicon(bot: Bot, event: Event, arg: Message = CommandArg()) -> 
         await gdicon.finish(f"{user.user_name} 的 {form.label} 图标没取到，本地图集里可能没有这个图标")
 
     buffer = BytesIO()
-    icon.save(buffer, format="PNG")
+    await asyncio.to_thread(icon.save, buffer, format="PNG")
     await send_image(
         bot,
         event,

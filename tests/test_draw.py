@@ -1382,3 +1382,66 @@ class TestLevelPassthrough:
         await draw._fetch_all_data(123)
 
         assert asked == [123]
+
+
+class TestNongIndexReload:
+    """NONG 歌名索引每天被 updater 重写，bot 不能一直用启动时那份。"""
+
+    def test_reload_picks_up_the_new_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "nong_index.json"
+        path.write_text('{"1": {"name": "old"}}', encoding="utf-8")
+        monkeypatch.setattr(draw, "NONG_PATH", path)
+
+        draw.reload_nong_index()
+        assert draw.nong_index == {"1": {"name": "old"}}
+
+        path.write_text('{"1": {"name": "new"}}', encoding="utf-8")
+        draw.reload_nong_index()
+        assert draw.nong_index == {"1": {"name": "new"}}
+
+    def test_missing_file_keeps_the_previous_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """文件暂时读不到时不能把已加载的索引清空。"""
+        monkeypatch.setattr(draw, "NONG_PATH", tmp_path / "absent.json")
+        monkeypatch.setattr(draw, "nong_index", {"9": {"name": "kept"}})
+
+        draw.reload_nong_index()
+
+        assert draw.nong_index == {"9": {"name": "kept"}}
+
+
+class TestLayoutFallbacks:
+    """排版层最容易被「资源文件缺了」打中，而且失败方式是用户什么都收不到。"""
+
+    def test_background_without_left_bg_still_returns_a_canvas(
+        self, tmp_path: Path
+    ) -> None:
+        data = draw.LevelRenderData(left_bg_path=tmp_path / "missing_bg.png")
+
+        img = draw._draw_background(data)
+
+        assert img.size == (draw.CANVAS_W, draw.CANVAS_H)
+
+    def test_card_without_icon_still_draws(self, tmp_path: Path) -> None:
+        """图标打开失败时 break 出去，不能把整张图带崩。"""
+        data = draw.LevelRenderData(
+            tier_icon_path=tmp_path / "missing_icon.png",
+            skill_icons=[],
+            title_text="GDDL",
+        )
+        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+
+        img = draw._draw_card(canvas, data)
+
+        assert img.size == canvas.size
+
+    def test_sidebar_with_long_text_stops_at_the_bottom(self) -> None:
+        data = draw.LevelRenderData(detail_text="\n".join(f"line {i}" for i in range(200)))
+        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+
+        img = draw._draw_sidebar(canvas, data)
+
+        assert img.size == canvas.size

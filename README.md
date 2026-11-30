@@ -37,7 +37,9 @@ python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 ## 跑起来
 
 ```bash
-nb run --reload
+python bot.py
+# 想用 nb-cli 的热重载，先 pip install nb-cli，再：
+# nb run --reload
 ```
 
 ## 常用命令

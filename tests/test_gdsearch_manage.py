@@ -280,7 +280,12 @@ class TestGdsearchManageReload:
     ) -> None:
         """清单是空的时候也要能重载 —— 那才是最需要重载的时刻"""
         calls: list[str] = []
-        monkeypatch.setattr(manage, "reload_all", lambda: calls.append("reload"))
+
+        def fake_reload_all(*, offline: bool = False) -> None:
+            assert offline is True, "manage reload must not touch the network"
+            calls.append("reload")
+
+        monkeypatch.setattr(manage, "reload_all", fake_reload_all)
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage"), arg="reload"
@@ -297,7 +302,12 @@ class TestGdsearchManageReload:
         """有待匹配项时，reload 优先于渲染清单"""
         _write_unmatched(manage_paths, _sample_entries())
         calls: list[str] = []
-        monkeypatch.setattr(manage, "reload_all", lambda: calls.append("reload"))
+
+        def fake_reload_all(*, offline: bool = False) -> None:
+            assert offline is True
+            calls.append("reload")
+
+        monkeypatch.setattr(manage, "reload_all", fake_reload_all)
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 重载"),
@@ -310,7 +320,7 @@ class TestGdsearchManageReload:
     async def test_reload_failure_is_reported_not_raised(
         self, fake_bot: FakeBot, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def boom() -> None:
+        def boom(**kwargs: object) -> None:
             raise RuntimeError("缓存文件坏了")
 
         monkeypatch.setattr(manage, "reload_all", boom)
