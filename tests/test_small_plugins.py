@@ -824,8 +824,17 @@ class TestZhuaShow:
     }
 
     @pytest.fixture(autouse=True)
-    def fake_library(self, monkeypatch):
+    def fake_library(self, monkeypatch, tmp_path):
+        """描述和磁盘都要换掉。
+
+        `*show` 的候选以磁盘上的 `_available_files()` 为准，描述只是可选文案
+        （BOT-04）。只替换 descriptions 的话，干净检出里 `zhua/data` 没有图片，
+        候选就是空的 —— 本机有真图库能过，CI 里直接 IndexError。
+        """
         monkeypatch.setattr(zhua, "descriptions", self.FAKE_LIB)
+        monkeypatch.setattr(zhua, "DATA_DIR", tmp_path)
+        for name in self.FAKE_LIB:
+            (tmp_path / name).touch()
 
     async def test_no_argument(self, fake_bot, make_group_event):
         """没给名字时回一条提示、不发图"""
