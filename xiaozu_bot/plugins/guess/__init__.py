@@ -1,5 +1,6 @@
 import asyncio
 import random
+import shutil
 from pathlib import Path
 
 from nonebot import logger, on_command
@@ -352,6 +353,44 @@ def _clear_session(session_id: str) -> None:
     r.hdel(ANSWER_POSITION_KEY, session_id)
 
 
+def _snapshot_picture(picture_path: Path) -> Path | None:
+    """Copy the current question picture aside before a new crop overwrites it.
+
+    A failed send rolls the answer back, so the picture has to come back with
+    it; otherwise the session keeps the old answer next to the new picture.
+    """
+    if not picture_path.exists():
+        return None
+    backup = picture_path.with_name(picture_path.name + ".prev")
+    try:
+        shutil.copyfile(picture_path, backup)
+    except OSError:
+        logger.exception("guess: 备份上一题的图片失败")
+        return None
+    return backup
+
+
+def _restore_picture(picture_path: Path, backup: Path | None) -> None:
+    """Put the previous picture back, or drop the new one if there was none."""
+    try:
+        if backup is None:
+            picture_path.unlink(missing_ok=True)
+        else:
+            backup.replace(picture_path)
+    except OSError:
+        logger.exception("guess: 恢复上一题的图片失败")
+
+
+def _discard_picture_backup(backup: Path | None) -> None:
+    """The picture went out, so the snapshot of the previous one is obsolete."""
+    if backup is None:
+        return
+    try:
+        backup.unlink(missing_ok=True)
+    except OSError:
+        logger.exception("guess: 删除图片备份失败")
+
+
 async def guessstart(
     bot: Bot,
     crop_size: tuple[int, int],
@@ -363,14 +402,6 @@ async def guessstart(
 
     map_info, image_path = await _pick_random_shot(matcher)
     answer = map_info["answer"]
-
-    # 裁图 + 去噪判定是纯 CPU 活：一张 256x256 就是六万多像素，
-    # 每次都要过一遍直方图，最多还要重试 20 次。
-    # 放在事件循环里跑会让整个 bot 卡住，丢线程池。
-    cropped_path = PICTURES_DIR / f"{session_id}.png"
-    left, top, right, bottom = await asyncio.to_thread(
-        _crop_and_save, image_path, crop_width, crop_height, cropped_path
-    )
 
     # Whatever was registered before this round has to come back if the image
     # never reaches the group: a send failure would otherwise leave a question
@@ -386,16 +417,32 @@ async def guessstart(
         ANSWER_ORI_KEY: r.hget(ANSWER_ORI_KEY, session_id),
     }
 
-    r.set(cooldown_key, answer, ex=45)
-    r.hset(ANSWER_KEY, session_id, answer)
-    r.hset(
-        ANSWER_POSITION_KEY,
-        session_id,
-        f"{left} {top} {right} {bottom}",
-    )
-    r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
-
+    # 裁图 + 去噪判定是纯 CPU 活：一张 256x256 就是六万多像素，
+    # 每次都要过一遍直方图，最多还要重试 20 次。
+    # 放在事件循环里跑会让整个 bot 卡住，丢线程池。
+    cropped_path = PICTURES_DIR / f"{session_id}.png"
+    # The new crop overwrites the previous question's picture. Keep a copy so a
+    # failed send can restore the pair (answer, picture) as a whole.
+    picture_backup = _snapshot_picture(cropped_path)
     try:
+        left, top, right, bottom = await asyncio.to_thread(
+            _crop_and_save, image_path, crop_width, crop_height, cropped_path
+        )
+        # can_start() only blocks a new question in groups, so a private chat may
+        # replace one. Drop the old registration before writing the new one so a
+        # later failure can never mix fields of the two questions; the snapshot
+        # above restores it when the picture does not go out.
+        if previous[ANSWER_KEY] is not None:
+            _clear_session(session_id)
+        r.set(cooldown_key, answer, ex=45)
+        r.hset(ANSWER_KEY, session_id, answer)
+        r.hset(
+            ANSWER_POSITION_KEY,
+            session_id,
+            f"{left} {top} {right} {bottom}",
+        )
+        r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
+
         await send_image(
             bot,
             event,
@@ -406,7 +453,9 @@ async def guessstart(
         )
     except BaseException:
         _restore_guess_state(session_id, previous)
+        _restore_picture(cropped_path, picture_backup)
         raise
+    _discard_picture_backup(picture_backup)
 
 
 def _restore_guess_state(session_id: str, previous: dict) -> None:

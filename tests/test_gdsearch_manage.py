@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +25,21 @@ from xiaozu_bot.plugins.gdlevelsearch.updater import paths, runner
 
 
 @pytest.fixture(autouse=True)
-def _clean_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """每个用例独立的会话状态与上一次更新状态。"""
+async def _clean_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    """每个用例独立的会话状态、后台任务表与上一次更新状态。"""
     monkeypatch.setattr(manage, "manage_sessions", {})
+    monkeypatch.setattr(manage, "rebuild_tasks", set())
+    monkeypatch.setattr(manage, "_pending_sessions", set())
+    # 模块级的 asyncio.Lock 在第一次真正等待时绑定事件循环，而 pytest-asyncio
+    # 每个用例一个新 loop；换一把新的，免得「在别的用例的 loop 上等锁」抛
+    # RuntimeError（那样测出来的是测试环境，不是被测行为）。
+    monkeypatch.setattr(runner, "_lock", asyncio.Lock())
     monkeypatch.setattr(runner, "load_last_run", lambda: None)
+    yield
+    # 用例中途失败时可能还留着等锁的后台任务，先取消掉再让 loop 关。
+    for task in list(manage.rebuild_tasks):
+        task.cancel()
+    await asyncio.gather(*list(manage.rebuild_tasks), return_exceptions=True)
 
 
 @pytest.fixture(autouse=True)
@@ -76,6 +89,16 @@ def _sample_entries() -> list[dict]:
     ]
 
 
+async def _drain_rebuilds() -> None:
+    """等 handler 排下的后台重建任务跑完。
+
+    补 id 现在先回一句「正在重建」，清单/缓存/发布都在后台任务里；不等它，
+    断言只能看到那条确认，看不到结果。
+    """
+    while pending := list(manage.rebuild_tasks):
+        await asyncio.gather(*pending)
+
+
 class TestGdsearchManage:
     async def test_empty_args_shows_first_page_and_starts_session(
         self, fake_bot: FakeBot, make_group_event: Any, manage_paths: Path
@@ -103,6 +126,9 @@ class TestGdsearchManage:
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 1 123456"),
             arg="1 123456",
         )
+        # 请求路径只回一条确认，落地在后台任务里
+        assert len(sent_texts(fake_bot)) == 1
+        await _drain_rebuilds()
         text = sent_texts(fake_bot)[-1]
         assert "已记录：Alpha by alice -> 123456" in text
         assert "剩余 2 条" in text
@@ -151,6 +177,7 @@ class TestGdsearchManage:
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 1 123456"),
             arg="1 123456",
         )
+        await _drain_rebuilds()
 
         data = paths.DATA_DIR
         assert (data / "nlw_levels.json").exists()
@@ -167,6 +194,7 @@ class TestGdsearchManage:
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 1 7"), arg="1 7"
         )
+        await _drain_rebuilds()
         text = sent_texts(fake_bot)[-1]
         assert "没有剩余待匹配关卡了" in text
         assert manage.manage_sessions == {}
@@ -198,7 +226,9 @@ class TestGdsearchManage:
             for i in range(1, 12)
         ]
         _write_unmatched(manage_paths, entries)
-        monkeypatch.setattr(manage.getmetadata, "main", lambda sources=None: {"processed": []})
+        monkeypatch.setattr(
+            manage.getmetadata, "main", lambda sources=None, **kwargs: {"processed": []}
+        )
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage n"), arg="n"
@@ -209,6 +239,7 @@ class TestGdsearchManage:
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 11 777"),
             arg="11 777",
         )
+        await _drain_rebuilds()
 
         assert "已记录：L11 by c -> 777" in sent_texts(fake_bot)[-1]
         cache = _read(manage_paths / "metadata.json")
@@ -261,6 +292,7 @@ class TestGdsearchManage:
         )
         assert manage.manage_sessions != {}
         await run_handler(gdsearchmanage_select, fake_bot, make_group_event("1 42"))
+        await _drain_rebuilds()
         assert "已记录：Alpha by alice -> 42" in sent_texts(fake_bot)[-1]
         cache = _read(manage_paths / "metadata.json")
         assert cache == [{"name": "Alpha", "creator": "alice", "id": 42}]
@@ -425,6 +457,145 @@ class TestGdsearchManageReload:
 
         assert result is True
         assert "重载失败" in sent_texts(fake_bot)[-1]
+
+
+# ==========================================================================
+# 后台重建：不能在请求路径上等更新器的锁
+# ==========================================================================
+class TestManualRebuildRunsInBackground:
+    """定时更新整轮持着 runner._lock，手工补 id 不能排在 handler 里等它。
+
+    以前 handler 整段持锁跑 getmetadata/publish/reload_all：更新跑着的那十几
+    分钟里这条命令一直不返回；会话的 expires_at 又只在渲染清单时刷新，等锁
+    超过 10 分钟后管理员下一条消息就被 matcher 直接忽略了。
+    """
+
+    @staticmethod
+    def _stub_rebuild(
+        monkeypatch: pytest.MonkeyPatch, started: list[str] | None = None
+    ) -> list[str]:
+        calls = started if started is not None else []
+
+        def fake_main(sources=None, **kwargs) -> dict:
+            calls.append("getmetadata")
+            return {"processed": []}
+
+        monkeypatch.setattr(manage.getmetadata, "main", fake_main)
+        monkeypatch.setattr(manage, "reload_all", lambda offline=False: None)
+        return calls
+
+    async def test_handler_returns_while_the_updater_holds_the_lock(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_unmatched(manage_paths, _sample_entries())
+        started = self._stub_rebuild(monkeypatch)
+
+        await runner._lock.acquire()
+        try:
+            returned = await asyncio.wait_for(
+                run_handler(
+                    gdsearchmanage,
+                    fake_bot,
+                    make_group_event("*gdsearch_manage 1 123456"),
+                    arg="1 123456",
+                ),
+                timeout=2,
+            )
+            # 锁还在「定时更新」手里：handler 已经返回，重建一步都没开始
+            assert returned is True
+            assert started == []
+            assert len(sent_texts(fake_bot)) == 1
+        finally:
+            runner._lock.release()
+
+        # 锁放开之后后台任务才开始重建，并补发结果
+        await _drain_rebuilds()
+        assert started == ["getmetadata"]
+        texts = sent_texts(fake_bot)
+        assert len(texts) == 2, "确认 + 结果各一条"
+        assert "123456" in texts[-1]
+        assert "剩余 2 条" in texts[-1]
+
+    async def test_session_is_renewed_on_submit(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_unmatched(manage_paths, _sample_entries())
+        self._stub_rebuild(monkeypatch)
+        event = make_group_event("*gdsearch_manage")
+        await run_handler(gdsearchmanage, fake_bot, event, arg="")
+        session_id = event.get_session_id()
+
+        # 只剩 1 秒有效：处理输入不续期的话，提交完会话就过期了
+        manage.manage_sessions[session_id]["expires_at"] = time.time() + 1
+        await run_handler(gdsearchmanage, fake_bot, event, arg="1 123456")
+
+        expires_at = manage.manage_sessions[session_id]["expires_at"]
+        assert expires_at > time.time() + manage.SESSION_SECONDS - 5, "提交时必须续期"
+
+        await _drain_rebuilds()
+        assert manage.has_manage_session(event) is True
+
+    async def test_pending_rebuild_keeps_the_session_alive(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """重建排在锁上时，会话不能按 SESSION_SECONDS 悄悄过期。"""
+        _write_unmatched(manage_paths, _sample_entries())
+        self._stub_rebuild(monkeypatch)
+        event = make_group_event("*gdsearch_manage")
+        await run_handler(gdsearchmanage, fake_bot, event, arg="")
+        session_id = event.get_session_id()
+
+        await runner._lock.acquire()
+        try:
+            await run_handler(gdsearchmanage, fake_bot, event, arg="1 123456")
+            # 模拟等了远超 SESSION_SECONDS 的时间，时间戳早就跑没了
+            manage.manage_sessions[session_id]["expires_at"] = time.time() - 1
+            assert manage.has_manage_session(event) is True
+        finally:
+            runner._lock.release()
+
+        await _drain_rebuilds()
+        assert manage.has_manage_session(event) is True
+        assert "剩余 2 条" in sent_texts(fake_bot)[-1]
+
+    async def test_failed_rebuild_is_reported_and_session_kept(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_unmatched(manage_paths, _sample_entries())
+
+        def boom(sources=None, **kwargs) -> dict:
+            raise RuntimeError("staging 写不进去")
+
+        monkeypatch.setattr(manage.getmetadata, "main", boom)
+        event = make_group_event("*gdsearch_manage")
+        await run_handler(gdsearchmanage, fake_bot, event, arg="1 123456")
+        await _drain_rebuilds()
+
+        texts = sent_texts(fake_bot)
+        assert len(texts) == 2, "失败也必须有一条回执"
+        assert "123456" in texts[-1]
+        assert "剩余 2 条" in texts[-1]
+        assert "失败" in texts[-1]
+        # 清单与缓存已经改好，失败的只是重建；会话要留着让管理员继续
+        assert manage.has_manage_session(event) is True
+        cache = _read(manage_paths / "metadata.json")
+        assert cache == [{"name": "Alpha", "creator": "alice", "id": 123456}]
 
 
 class TestManagePermission:

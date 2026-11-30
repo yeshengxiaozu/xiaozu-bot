@@ -370,7 +370,9 @@ class LevelRenderData:
     diff_icon_path: Path = field(
         default_factory=lambda: RES_DIR / "diffIcon/diffIcon_0.png"
     )
-    featured_fx_path: Path = field(default_factory=Path)
+    # None means "no featured effect". A default of Path() would be ".", which
+    # is truthy and makes Image.open(".") raise -- absence, not a file.
+    featured_fx_path: Path | None = None
     line1: str = ""
     line2: str = ""
     tier_icon_path: Path = field(default_factory=lambda: RES_DIR / "tiers/tier_0.png")
@@ -514,7 +516,7 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
     diff_x = panel[2] - PANEL_PAD - diff_w
     diff_y = panel[1] + PANEL_PAD + title_h + DIFF_Y_EXTRA
 
-    if data.featured_fx_path:
+    if data.featured_fx_path is not None:
         try:
             fx_img = Image.open(data.featured_fx_path).convert("RGBA").resize(diff_target_size, Image.Resampling.LANCZOS)
             img.paste(fx_img, (diff_x, diff_y), fx_img)
@@ -683,7 +685,9 @@ def _draw_card(img: Image.Image, data: LevelRenderData) -> Image.Image:
             new_w = max(1, int(w * new_h / h))
             icons.append(icon.resize((new_w, new_h), Image.Resampling.LANCZOS))
         except (FileNotFoundError, OSError, ZeroDivisionError):
-            break
+            # One missing icon must not hide the ones behind it: the paths are
+            # independent resources (tier face, each skillset tag).
+            continue
 
     title_font = _load_font(data.pusab_font_path, TITLE_FONT_SIZE)
     card_line_font = _load_font(data.pusab_font_path, CARD_LINE_FONT_SIZE)
@@ -914,7 +918,11 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
                 length = int(length) - 1
         if length is not None and length != 5 and 0 <= length < 5:
             length_text = f"({['Tiny', 'Short', 'Medium', 'Long', 'XL'][length]})"
-    id_line = f"Level ID: {data.level_id} {length_text}"
+    # Negative ids are synthetic handles for official levels (see
+    # gdapi.OFFICIAL_LEVELS); "Level ID: -4" reads like corrupt data.
+    id_label = "官方关" if data.level_id < 0 else f"Level ID: {data.level_id}"
+    # join instead of an f-string so the optional length leaves no trailing space
+    id_line = " ".join(part for part in (id_label, length_text) if part)
 
     # advanced info (rank, tier)
     rank_parts = []
@@ -1003,8 +1011,17 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
     try:
         if gdlevel is not None:
             if getattr(gdlevel, "is_demon", False):
-                demon_difficulty = "3001245"[getattr(gdlevel, "demon_difficulty", 0)]
-                diff_icon_path = RES_DIR / f"diffIcon/diffIcon_1{demon_difficulty}.png"
+                # Field 43 is optional: hand-built records (the official ones
+                # in gdapi) and some old responses leave it None. Indexing the
+                # map with None raised, and the except below swallowed it into
+                # the plain star icon; a demon keeps the generic demon face.
+                demon_index = getattr(gdlevel, "demon_difficulty", None)
+                if isinstance(demon_index, int) and 0 <= demon_index <= 6:
+                    # GD sends 0, 3..6; the map folds them onto the six faces.
+                    icon_index = "3001245"[demon_index]
+                    diff_icon_path = RES_DIR / f"diffIcon/diffIcon_1{icon_index}.png"
+                else:
+                    diff_icon_path = RES_DIR / "diffIcon/diffIcon_10.png"
             else:
                 stars = max(0, min(9, int(getattr(gdlevel, "stars", 0) or 0)))
                 diff_icon_path = RES_DIR / f"diffIcon/diffIcon_{stars}.png"
@@ -1018,7 +1035,9 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
         pass
 
     rarity = gdlevel.rarity if gdlevel is not None else gddl_meta.Rarity if gddl_meta is not None else 0
-    featured_fx = RES_DIR / f"diffIcon/featured_{rarity}.png" if rarity else Path()
+    # None, not Path(): the latter is "." and passed the old truthiness check,
+    # so every rarity-0 card opened a directory and logged a traceback.
+    featured_fx = RES_DIR / f"diffIcon/featured_{rarity}.png" if rarity else None
 
     # to do: change everything below to 2 main branch for classic and
     # and figure out how to compose gddl info and plat info at the same pic (another card?)

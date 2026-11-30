@@ -4,6 +4,10 @@
 「确定失败」（查无此关 / 多条候选）时写入；这里负责展示清单、手动补 id
 （写回 metadata.json 缓存，下次 getmetadata 运行时自动应用到榜单）。
 
+补 id 之后要重跑 getmetadata 并发布，这一步可能撞上定时更新（它整轮持锁，
+通常好几分钟）。所以它被丢进后台任务，handler 立刻回一条「正在重建」；
+结果（成功/失败）由后台任务自己补发。
+
 两个命令都是管理员专用，公开的 *gdsearchhelp 里不列用法，只留
 「*gdsearch_manage help 查看管理命令帮助」一个入口。
 """
@@ -11,9 +15,11 @@
 import asyncio
 import json
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from nonebot import logger, on_command, on_message
+from nonebot.adapters import Bot
 from nonebot.internal.adapter import Event, Message
 from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
@@ -52,6 +58,7 @@ REASON_LABELS = {
 USAGE = """*gdsearch_manage —— 手动给自动匹配失败的关卡补 id（管理员）
   不写参数：显示待匹配清单（每页 10 条，带序号）
   输入「序号 关卡id」：把 id 写进 metadata 缓存并从未匹配清单移除
+  （榜单在后台重建，完成后会再发一条结果）
   n / p：翻页；结束：退出会话
   reload / 重载：只重读磁盘上的本地缓存，不抓网络（读坏了就保留旧数据）
 *gdsearch_status —— 查看待匹配数量、metadata 缓存、数据源状态
@@ -59,6 +66,14 @@ USAGE = """*gdsearch_manage —— 手动给自动匹配失败的关卡补 id（
 
 # session_id -> {"page": int, "expires_at": float}
 manage_sessions: dict[str, dict] = {}
+
+# 手动补 id 后的重建任务。必须自己留引用：asyncio 只持弱引用，一个正排
+# 在更新器锁上的任务随时可能被 GC 掉（等待时间以分钟计）。
+rebuild_tasks: set[asyncio.Task] = set()
+
+# 还有重建任务在排队/运行中的会话。它们不能按 SESSION_SECONDS 过期：定时
+# 更新持锁的时间可能比这还长，管理员会在等结果的过程中被静默踢出会话。
+_pending_sessions: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +116,10 @@ def _session_active(session_id: str) -> bool:
     entry = manage_sessions.get(session_id)
     if entry is None:
         return False
+    if session_id in _pending_sessions:
+        # Waiting on the updater lock must not silently expire the session:
+        # the admin is about to get a result message and may keep going.
+        return True
     if time.time() > entry["expires_at"]:
         manage_sessions.pop(session_id, None)
         return False
@@ -168,7 +187,90 @@ def _processed_files(result: object) -> set[str]:
     return set()
 
 
-async def _process_input(event: Event, text: str) -> str | None:
+def _start_rebuild(
+    bot: Bot, event: Event, entry: dict, level_id: int, page: int
+) -> None:
+    """把一次手工补 id 的后续工作丢进后台，别让 handler 等更新器的锁。"""
+    session_id = event.get_session_id()
+    # 提交时先续期并标记 pending：任务可能要在锁上排十几分钟，等待期间
+    # 会话不能被过期掉，否则管理员下一条消息直接落进 matcher 的空档。
+    _touch_session(session_id, page)
+    _pending_sessions.add(session_id)
+    task = asyncio.create_task(
+        _rebuild_after_manual_id(bot, event, session_id, entry, level_id, page)
+    )
+    rebuild_tasks.add(task)
+    task.add_done_callback(rebuild_tasks.discard)
+    logger.info(
+        f"[gdsearch_manage] 已排队重建：{entry.get('name')} -> {level_id}（后台）"
+    )
+
+
+async def _rebuild_after_manual_id(
+    bot: Bot,
+    event: Event,
+    session_id: str,
+    entry: dict,
+    level_id: int,
+    page: int,
+) -> None:
+    """改清单 + 重跑 getmetadata + 发布 + 重载，然后把结果回给管理员。
+
+    整段都在 runner._lock 里：定时更新正在写同一份 staging 时插进去，会把
+    还没被它确认的文件当成自己的输出去发布。锁在整个更新期间持有，所以
+    这一步只能放在后台任务里，绝不能在 handler 里等。
+    """
+    prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"
+    recorded = False
+    rebuilt = False
+    remaining: list[dict] = []
+    async with runner._lock:
+        try:
+            _apply_manual_id(entry, level_id)
+            remaining = [
+                e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
+            ]
+            save_unmatched(remaining)
+            recorded = True
+            # from_published：只读正式快照。流水线之外的这次调用不该把
+            # staging 里上一次失败留下的中间产物当成输入绕道发布。
+            result = await asyncio.to_thread(getmetadata.main, from_published=True)
+            processed = _processed_files(result)
+            # publish() must be told which files this run rewrote: with no
+            # allowed set it pushes every file in the shared staging dir.
+            await asyncio.to_thread(publish, processed)
+            # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
+            # 还是 import 时读进来的旧榜单。
+            await asyncio.to_thread(reload_all, offline=True)
+            rebuilt = True
+        except Exception:
+            logger.exception("[gdsearch_manage] 后台重建榜单失败")
+
+    _pending_sessions.discard(session_id)
+    if recorded and not remaining:
+        _drop_session(session_id)
+    elif session_id in manage_sessions:
+        # 等待期间 expires_at 已经跑掉了，这里补一次：结果消息发出去之后
+        # 管理员还得能接着操作。显式退出（不在 manage_sessions 里）不复活。
+        _touch_session(session_id, manage_sessions[session_id].get("page", page))
+
+    if not recorded:
+        reply = "补 id 失败，详情见日志（清单没有改动）"
+    else:
+        reply = prefix + (
+            f"（剩余 {len(remaining)} 条）"
+            if remaining
+            else "（没有剩余待匹配关卡了）"
+        )
+        if not rebuilt:
+            reply += "，但重建榜单失败，详情见日志"
+
+    # 事件可能已经失效（消息撤回、bot 重连）；回执发不出去不该把任务炸掉。
+    with suppress(Exception):
+        await bot.send(event, reply)
+
+
+async def _process_input(event: Event, text: str, bot: Bot) -> str | None:
     """处理一次管理输入；返回要发的文本，None 表示看不懂（调用方决定怎么回）。"""
     session_id = event.get_session_id()
 
@@ -195,7 +297,18 @@ async def _process_input(event: Event, text: str) -> str | None:
         return "没有待手动匹配的关卡"
 
     parts = text.split()
-    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+    # ascii + length guard: int() accepts full-width digits and raises on
+    # characters that isdigit() allows (superscripts), and Python 3.11+ refuses
+    # integers longer than 4300 digits. A stray input must not crash the handler.
+    if (
+        len(parts) == 2
+        and parts[0].isascii()
+        and parts[0].isdigit()
+        and parts[1].isascii()
+        and parts[1].isdigit()
+        and len(parts[0]) <= 6
+        and len(parts[1]) <= 12
+    ):
         index = int(parts[0])
         level_id = int(parts[1])
         if level_id < 0:
@@ -209,36 +322,12 @@ async def _process_input(event: Event, text: str) -> str | None:
         if index < start + 1 or index > last_on_page:
             return "序号超出范围"
         entry = entries[index - 1]
-        prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"
 
-        # 整个「改清单 + 补 metadata + 发布 + 重载」走更新器那把锁：定时更新
-        # 正在写同一份 staging 时插进去，会把还没被它确认的文件当成自己的
-        # 输出去发布。锁在整个更新期间持有，所以这里可能要等到更新跑完。
-        async with runner._lock:
-            _apply_manual_id(entry, level_id)
-            remaining = [
-                e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
-            ]
-            save_unmatched(remaining)
-            try:
-                # from_published：只读正式快照。流水线之外的这次调用不该把
-                # staging 里上一次失败留下的中间产物当成输入绕道发布。
-                result = await asyncio.to_thread(
-                    getmetadata.main, from_published=True
-                )
-                processed = _processed_files(result)
-                # publish() must be told which files this run rewrote: with no
-                # allowed set it pushes every file in the shared staging dir.
-                await asyncio.to_thread(publish, processed)
-                # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
-                # 还是 import 时读进来的旧榜单。
-                await asyncio.to_thread(reload_all, offline=True)
-            except Exception:
-                logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
-        if remaining:
-            return f"{prefix}（剩余 {len(remaining)} 条）"
-        _drop_session(session_id)
-        return f"{prefix}（没有剩余待匹配关卡了）"
+        # 不能在请求路径上等 runner._lock：定时更新整轮持锁（十几分钟），
+        # 等下去 handler 一直不返回，管理员这边看着像 bot 死了。丢后台，
+        # 立刻回一句；成功/失败的结果由任务自己补发。
+        _start_rebuild(bot, event, entry, level_id, page)
+        return "已记录，正在后台重建榜单……（完成后会再发一条结果）"
 
     if text in NEXT_WORDS or text in PREV_WORDS:
         page = manage_sessions.get(session_id, {}).get("page", 1)
@@ -255,23 +344,27 @@ async def _process_input(event: Event, text: str) -> str | None:
 # 命令
 # ---------------------------------------------------------------------------
 gdsearchmanage = on_command("gdsearch_manage", permission=SUPERUSER, priority=1, block=True)
-gdsearchmanage_select = on_message(Rule(has_manage_session), priority=100, block=False)
+# priority 1 (not 100): lower numbers run first, and a session selector that
+# runs after every on_command can be swallowed by any block=True matcher.
+gdsearchmanage_select = on_message(Rule(has_manage_session), priority=1, block=False)
 
 
 @gdsearchmanage.handle()
-async def handle_gdsearchmanage(event: Event, arg: Message = CommandArg()) -> None:
+async def handle_gdsearchmanage(
+    bot: Bot, event: Event, arg: Message = CommandArg()
+) -> None:
     text = arg.extract_plain_text().strip()
-    msg = await _process_input(event, text)
+    msg = await _process_input(event, text, bot)
     if msg is None:
         msg = USAGE
     await gdsearchmanage.finish(msg)
 
 
 @gdsearchmanage_select.handle()
-async def handle_gdsearchmanage_select(event: Event) -> None:
+async def handle_gdsearchmanage_select(bot: Bot, event: Event) -> None:
     """会话期间的后续输入：序号 id / 翻页词直接处理，其他消息不吞。"""
     text = event.get_message().extract_plain_text().strip()
-    msg = await _process_input(event, text)
+    msg = await _process_input(event, text, bot)
     await gdsearchmanage_select.finish(msg)
 
 

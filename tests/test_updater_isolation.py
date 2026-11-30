@@ -223,6 +223,168 @@ class TestPublishRefusesToWipeGoodData:
         assert len(json.loads((data / "nlw_levels.json").read_text())["levels"]) == 1000
 
 
+@pytest.fixture
+def temp_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """Point DATA_DIR/STAGING_DIR at tmp_path so nothing touches the repo."""
+    data = tmp_path / "data"
+    staging = data / ".staging"
+    staging.mkdir(parents=True)
+    monkeypatch.setattr(paths, "DATA_DIR", data)
+    monkeypatch.setattr(paths, "STAGING_DIR", staging)
+    return data, staging
+
+
+def _write_levels(path: Path, n: int) -> None:
+    """Write a readable snapshot holding n level objects."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"levels": [{"name": f"lv{i}"} for i in range(n)]}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+class TestPublishDoesNotFreezeTheLoop:
+    """publish() reads whole snapshots, so it must not run on the event loop."""
+
+    async def test_发布跑在工作线程上(
+        self, temp_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: it used to be a direct call from run_all_async().
+
+        Counting a 6-10 MB snapshot pair takes seconds, and the whole bot --
+        every command of every plugin -- stayed frozen for that long.
+        """
+        import asyncio
+        import threading
+
+        from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+
+        main_thread = threading.get_ident()
+        observed: list[tuple[int, bool]] = []
+        real_publish = runner.publish
+
+        def spy(allowed: Any) -> list[str]:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                in_loop = False
+            else:
+                in_loop = True
+            observed.append((threading.get_ident(), in_loop))
+            return real_publish(allowed)
+
+        def job_nlw() -> None:
+            _write_levels(paths.staged("nlw_levels.json"), 3)
+
+        monkeypatch.setattr(runner, "JOBS", {"nlw": job_nlw})
+        monkeypatch.setattr(runner, "DEPS", {})
+        monkeypatch.setattr(runner, "OUTPUTS", {"nlw": ("nlw_levels.json",)})
+        # The module-level lock is bound to the loop that used it first, and
+        # pytest starts a new loop per test.
+        monkeypatch.setattr(runner, "_lock", asyncio.Lock())
+        monkeypatch.setattr(runner, "publish", spy)
+
+        result = await runner.run_all_async()
+
+        assert result["published"] == ["nlw_levels.json"]
+        assert len(observed) == 1
+        thread_id, in_loop = observed[0]
+        assert thread_id != main_thread, "publish() still blocks the event loop"
+        assert in_loop is False
+
+
+class TestPublishedCountCache:
+    """The live snapshot's count is memoized; the staged one is always parsed."""
+
+    @staticmethod
+    def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        """Record every real parse while keeping _entry_count's behaviour."""
+        parsed: list[Path] = []
+        real = paths._entry_count
+
+        def counting(path: Path) -> "int | None":
+            parsed.append(Path(path))
+            return real(path)
+
+        monkeypatch.setattr(paths, "_entry_count", counting)
+        return parsed
+
+    def test_同一份旧快照只解析一次(
+        self, temp_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        data, staging = temp_dirs
+        _write_levels(data / "nlw_levels.json", 1000)
+        _write_levels(staging / "nlw_levels.json", 1)  # far below MIN_KEEP_RATIO
+        parsed = self._count_parses(monkeypatch)
+
+        assert paths.publish() == []
+        assert paths.publish() == []
+
+        # The live file did not change, so the second run must reuse its count.
+        assert parsed.count(data / "nlw_levels.json") == 1
+        # Staged files were just written; their count proves they are readable.
+        assert parsed.count(staging / "nlw_levels.json") == 2
+
+    def test_旧快照被改写后重新解析(
+        self, temp_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        data, staging = temp_dirs
+        _write_levels(data / "nlw_levels.json", 1000)
+        _write_levels(staging / "nlw_levels.json", 1)
+        parsed = self._count_parses(monkeypatch)
+
+        assert paths.publish() == []
+        _write_levels(data / "nlw_levels.json", 100)  # new size -> new cache key
+        assert paths.publish() == []
+
+        assert parsed.count(data / "nlw_levels.json") == 2
+
+    def test_读不出条数的旧文件不进缓存(
+        self, temp_dirs: tuple[Path, Path]
+    ) -> None:
+        data, _ = temp_dirs
+        broken = data / "nlw_levels.json"
+        broken.write_text('{"levels": [{"name": "half', encoding="utf-8")
+        before = len(paths._count_cache)
+
+        assert paths._published_entry_count(broken) is None
+        assert paths._published_entry_count(broken) is None
+
+        assert len(paths._count_cache) == before, "a failed parse must be retried"
+
+    def test_缓存有上限(self, temp_dirs: tuple[Path, Path]) -> None:
+        data, _ = temp_dirs
+        limit = paths._COUNT_CACHE_LIMIT
+        for index in range(limit + 4):
+            path = data / f"snapshot_{index}.json"
+            _write_levels(path, 3)
+            assert paths._published_entry_count(path) == 3
+
+        assert len(paths._count_cache) <= limit
+
+    def test_三种形状与读不出的数据(
+        self, temp_dirs: tuple[Path, Path]
+    ) -> None:
+        data, _ = temp_dirs
+        (data / "bare_list.json").write_text(
+            json.dumps([{"id": i} for i in range(3)]), encoding="utf-8"
+        )
+        (data / "levels.json").write_text(
+            json.dumps({"levels": [{"id": i} for i in range(4)]}), encoding="utf-8"
+        )
+        (data / "flat_map.json").write_text(
+            json.dumps({str(i): {"id": i} for i in range(2)}), encoding="utf-8"
+        )
+
+        assert paths._published_entry_count(data / "bare_list.json") == 3
+        assert paths._published_entry_count(data / "levels.json") == 4
+        assert paths._published_entry_count(data / "flat_map.json") == 2
+
+        # Rows must be objects: a parse accident stays uncountable.
+        (data / "strings.json").write_text('["a", "b"]', encoding="utf-8")
+        (data / "scalars.json").write_text('{"1": 1}', encoding="utf-8")
+        assert paths._published_entry_count(data / "strings.json") is None
+        assert paths._published_entry_count(data / "scalars.json") is None
+
+
 class TestBotWorksWithBrokenData:
     """数据文件缺失/损坏时，命令要能给出提示，而不是把 handler 炸掉。"""
 

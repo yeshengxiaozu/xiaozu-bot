@@ -80,8 +80,15 @@ def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
         desc = descriptions[i] if i < len(descriptions) else ''
         video = videos[i] if i < len(videos) else None
 
-        if not lvl:
-            break
+        # get_column_values turns an empty name cell into "": a spacer row, a
+        # cleared row or a formula that has not filled in yet. Skipping is safe;
+        # breaking here used to drop every level below the first gap, and the
+        # 50% floor in publish() cannot notice a table that lost 40% of its
+        # rows. Whitespace-only cells are the same kind of gap, and keeping
+        # them would emit an entry with an empty name. Only the sentinel rows
+        # below really end the list.
+        if not lvl.strip():
+            continue
 
         if lvl.startswith('| '):
             last_tier = lvl[2:].replace(' Tier', '').strip()

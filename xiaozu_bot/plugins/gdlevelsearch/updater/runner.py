@@ -273,7 +273,9 @@ async def run_all_async() -> dict:
                     )
 
         allowed = _publishable_files(status, metadata_files, metadata_result)
-        results["published"] = publish(allowed)
+        # publish() parses up to two snapshots per file and moves them on disk;
+        # that is seconds of blocking I/O and must stay off the event loop.
+        results["published"] = await asyncio.to_thread(publish, allowed)
         # A closure that succeeded but whose file the publisher refused (short
         # snapshot, unreadable staged file, failed replace) is a failure of
         # this run: it must show up in *gdsearch_status instead of only in a

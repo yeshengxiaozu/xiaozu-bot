@@ -8,9 +8,6 @@
    直接下游，互不相关的分支照常发布**（idl 连累 aredl 那类故障）；
 3. `jobs/*` —— 把"纯转换（原始表格列 -> 规整记录）"和"抓取"拆开，
    只测纯转换那一半，一个网络请求都不发。
-
-几处 ⚠️ 开头的用例锁的是**当前实际行为**而不是正确行为，具体见各自的
-docstring —— 那几个地方源码有 bug，按约定这里只记录不修。
 """
 
 from __future__ import annotations
@@ -2328,8 +2325,7 @@ _ALL_SHEETS = [
     pytest.param(lw, _lw_cols, _bar_header, {"enjoyment"}, id="lw"),
 ]
 
-# 有 checkpoints 列、有 FRUITY 改名表、空关卡名会 break 的那三张
-# （lw 三样都不一样，见 TestLwBuild）
+# 有 checkpoints 列、有 FRUITY 改名表的那三张（lw 两样都没有，见 TestLwBuild）
 _FRUITY_SHEETS = [
     pytest.param(nlw, _nlw_cols, _bar_header, id="nlw"),
     pytest.param(ids, _ids_cols, _arrow_header, id="ids"),
@@ -2376,12 +2372,21 @@ class TestSheetBuildersCommon:
         assert mod.build_level_list(make_cols([])) == []
 
     @pytest.mark.parametrize(("mod", "make_cols", "header"), _FRUITY_SHEETS)
-    def test_空关卡名直接停_且存档点空值落成_None(
+    def test_中间的空关卡名跳过而不中断_且存档点空值落成_None(
         self, mod: Any, make_cols: Any, header: Any
     ) -> None:
-        """这三张表都是 `if not lvl: break`；lw 不是，见 TestLwBuild 里那两条"""
-        stop = make_cols([header("A"), "Alpha", "", "Beta"])
-        assert [e["name"] for e in mod.build_level_list(stop)] == ["Alpha"]
+        """空名字行只是分隔行或没回填的公式，不能把后面整段关卡一起丢掉。
+
+        get_column_values 把空单元格映射成 ""，以前 `if not lvl: break` 让
+        表格中间任何一行空名字截断整张表，而 publish() 的 50% 下限拦不住
+        "丢 40%"。只剩空白的格子还会被当成一条关卡（nlw/lw 会把它 strip 成
+        空名字）。sheetIndex 仍然记原始行号，跳过的空行照样占号。
+        """
+        gap = make_cols([header("A"), "Alpha", "", "  ", "Beta"])
+        assert [(e["name"], e["sheetIndex"]) for e in mod.build_level_list(gap)] == [
+            ("Alpha", 1),
+            ("Beta", 4),
+        ]
 
         filled = make_cols([header("A"), "Alpha"], checkpoints=[None, "  3  "])
         assert mod.build_level_list(filled)[0]["checkpoints"] == "3"
@@ -2487,6 +2492,56 @@ class TestSheetBuildersCommon:
     ) -> None:
         cols = make_cols([_arrow_header(raw_tier), "Alpha", "Beta"])
         assert [e["tier"] for e in mod.build_level_list(cols)] == ["Legacy", "Legacy"]
+
+    # 审阅意见怀疑 hds 的 "Demoted"/"Promoted" 和 ids 的 rerates 会把
+    # last_tier 改成 Legacy 之后再也不复位。表里每个档位都以 `↓ X ↓` 表头
+    # 开头，这一步在读到下一关之前就把 last_tier 覆盖掉了，所以实际只覆盖
+    # 当前档位；生产快照也对得上（hds 的 147 条 Legacy = Graveyard 63 +
+    # Plegacy 84，ids 的 68 条 = rerates 整段，两段下面都还是正常档位）。
+    # 这条用例把"下一个表头就复位"钉住，避免以后改成整表生效。
+    @pytest.mark.parametrize(
+        ("mod", "make_cols", "rows", "expected"),
+        [
+            pytest.param(
+                hds,
+                _hds_cols,
+                [
+                    _arrow_header("A"), "Alpha",
+                    _arrow_header("Graveyard"), "Demoted", "Beta", "Promoted", "Gamma",
+                    _arrow_header("B"), "Delta",
+                ],
+                [
+                    ("Alpha", "A"),
+                    ("Beta", "Legacy"),
+                    ("Gamma", "Legacy"),
+                    ("Delta", "B"),
+                ],
+                id="hds",
+            ),
+            pytest.param(
+                ids,
+                _ids_cols,
+                [
+                    _arrow_header("A"), "Alpha",
+                    _arrow_header("Hard Demon/Extreme Demon Rerates"), "Beta", "Gamma",
+                    _arrow_header("B"), "Delta",
+                ],
+                [
+                    ("Alpha", "A"),
+                    ("Beta", "Legacy"),
+                    ("Gamma", "Legacy"),
+                    ("Delta", "B"),
+                ],
+                id="ids",
+            ),
+        ],
+    )
+    def test_Legacy_只覆盖当前档位_下一个表头就复位(
+        self, mod: Any, make_cols: Any, rows: list[str], expected: list[tuple]
+    ) -> None:
+        # 段内的 Demoted/Promoted 标记行不产出条目，档位里的关卡照常保留
+        entries = mod.build_level_list(make_cols(rows))
+        assert [(e["name"], e["tier"]) for e in entries] == expected
 
 
 class TestNlwBuild:
@@ -2597,8 +2652,8 @@ class TestHdsColumns:
 
 
 class TestLwBuild:
-    """lw 独有的分支 —— 它和另外三张差得最多：没有 FRUITY 改名表、没有
-    checkpoints 列，空行的处理也是另一套（下面最后两条）。"""
+    """lw 独有的分支 —— 它和另外三张差得最多：没有 FRUITY 改名表，
+    也没有 checkpoints 列。"""
 
 
     def test_区间名整行也能当分档表头(self) -> None:
@@ -2626,22 +2681,22 @@ class TestLwBuild:
         cols = _lw_cols([_bar_header("Easy"), "Alpha"], creators=["", "Meloo Meroo"])
         assert lw.build_level_list(cols)[0]["creator"] == "Meloo Meroo"
 
-    def test_第五十一行之后的空行才会中断(self) -> None:
+    def test_空行一律跳过_既不截断也不产出空名字条目(self) -> None:
+        """lw 以前是 `i > 50 and not lvl` 才中断。
+
+        50 行内的空行会落成一条 name == "" 的记录，第 51 行之后的空行照样把
+        后面的关卡截掉。现在四张表一致：空行只跳过，真正的结束只由哨兵行
+        决定（见 TestSheetBuildersCommon）。
+        """
         names = [_bar_header("Easy")] + [f"Lv{i}" for i in range(1, 52)] + ["", "After"]
         entries = lw.build_level_list(_lw_cols(names))
-        assert len(entries) == 51
-        assert entries[-1]["name"] == "Lv51"
-        assert "After" not in [e["name"] for e in entries]
+        assert [e["name"] for e in entries] == [
+            f"Lv{i}" for i in range(1, 52)
+        ] + ["After"]
 
-    def test_前五十行里的空行会产出一条空名字记录(self) -> None:
-        """⚠️ 生产问题存档：i <= 50 的空行不会被 break 也不会被 continue 掉，
-
-        最后落成一条 name == "" 的记录。别的表（nlw/ids/hds）都是 `if not lvl: break`。
-        这里锁的是当前实际行为，不是期望行为。
-        """
+        # 旧规则里 i <= 50 的那段空行，也不再产出空名字记录
         cols = _lw_cols(["| Easy Tier", "Alpha", "", "Beta"])
-        entries = lw.build_level_list(cols)
-        assert [e["name"] for e in entries] == ["Alpha", "", "Beta"]
+        assert [e["name"] for e in lw.build_level_list(cols)] == ["Alpha", "Beta"]
 
 
 # ==========================================================================

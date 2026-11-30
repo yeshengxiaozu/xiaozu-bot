@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import itertools
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -104,6 +105,23 @@ def parse_args(text: str) -> RatingsQuery:
 MIN_ID_LEN = 4
 
 
+def _positive_int(text: str) -> int | None:
+    """Parse a positive integer, or None when the text is not one.
+
+    isdigit() is true for characters int() rejects ("²"), and CPython refuses
+    string-to-int conversion past a few thousand digits, so the conversion is
+    guarded instead of assuming isdigit() implies success. Full-width digits
+    stay accepted, as int() has always accepted them.
+    """
+    if not text.isdigit():
+        return None
+    try:
+        number = int(text)
+    except ValueError:
+        return None
+    return number if number > 0 else None
+
+
 def _match_by_name(candidates: list, target: str) -> list:
     """按名字挑候选：先要完全同名的，没有才退回模糊结果。"""
     normalized = target.strip().lower()
@@ -136,15 +154,14 @@ def resolve_level(target: str) -> tuple[int | None, str | None, str]:
     MIN_ID_LEN 只是"名字也没找到时，还愿不愿意拿这串数字当 ID 用"的门槛。
     """
     if target.lower().startswith("id:"):
-        number = target[3:].strip()
-        if not number.isdigit() or int(number) <= 0:
+        level_id = _positive_int(target[3:].strip())
+        if level_id is None:
             return None, None, "请在 id: 后面写一个正整数，例如 id:123456"
-        level_id = int(number)
         level = Gddl.getlevelbyid(level_id)
         return level_id, level.Name if level else None, ""
 
     named: list | None = None
-    numeric_id = int(target) if target.isdigit() and int(target) > 0 else None
+    numeric_id = _positive_int(target)
     if numeric_id is not None:
         level = Gddl.getlevelbyid(numeric_id)
         named = Gddl.getlevelsbyname(target)
@@ -295,8 +312,32 @@ gdratings = on_command("gdratings")
 ratings_sessions: dict[str, RatingsSession] = {}
 ratings_timeouts: dict[str, asyncio.Task] = {}
 
+# Two *gdratings messages from the same session run concurrently (on_command
+# does not block events). A slow lookup used to publish over the newer session
+# when it returned, replacing the newer timeout task with one nobody could
+# cancel. Same scheme as commands/search.py: every claim on a slot gets a
+# generation, and only the newest claim may publish.
+_session_generations: dict[str, int] = {}
+_generation_seq = itertools.count(1)
+
+
+def _begin_session(session_id: str) -> int:
+    """Claim the next generation of session_id and return it."""
+    generation = next(_generation_seq)
+    _session_generations[session_id] = generation
+    return generation
+
+
+def _is_latest_session(session_id: str, generation: int) -> bool:
+    """True while generation is still the newest claim on the key."""
+    return _session_generations.get(session_id) == generation
+
 
 def _drop_ratings(session_id: str) -> None:
+    # Supersede the slot before dropping it so a handler still in flight cannot
+    # republish a session the user already finished. Popping (not bumping) also
+    # keeps the registry from growing per key.
+    _session_generations.pop(session_id, None)
     ratings_sessions.pop(session_id, None)
     task = ratings_timeouts.pop(session_id, None)
     if task:
@@ -307,24 +348,33 @@ def has_ratings(event: Event) -> bool:
     return event.get_session_id() in ratings_sessions
 
 
-gdratingsselect = on_message(Rule(has_ratings), priority=100, block=False)
+# priority=1: NoneBot runs lower numbers first, and a selector behind every
+# other matcher is intercepted by any block=True matcher on the same message.
+# Still block=False so ordinary group chat is not swallowed.
+gdratingsselect = on_message(Rule(has_ratings), priority=1, block=False)
 
 
 async def clear_ratings(bot: Bot, event: Event, session_id: str) -> None:
     await asyncio.sleep(SESSION_TIMEOUT)
-    if session_id in ratings_sessions:
-        ratings_sessions.pop(session_id, None)
-        ratings_timeouts.pop(session_id, None)
-        await bot.send(event, "评分列表超时，已结束")
+    # Only the task still registered for this slot may clear it. A newer
+    # session may own the slot by now; popping unconditionally used to delete
+    # the live session and send a stray timeout for the old one.
+    if ratings_timeouts.get(session_id) is not asyncio.current_task():
+        return
+    ratings_sessions.pop(session_id, None)
+    ratings_timeouts.pop(session_id, None)
+    _session_generations.pop(session_id, None)
+    await bot.send(event, "评分列表超时，已结束")
 
 
 def _arm_ratings_timeout(bot: Bot, event: Event, session_id: str) -> None:
     old = ratings_timeouts.pop(session_id, None)
     if old:
         old.cancel()
-    ratings_timeouts[session_id] = asyncio.create_task(
-        clear_ratings(bot, event, session_id)
-    )
+    # Create first, publish second: clear_ratings only acts while it is the
+    # task stored here, so the slot never points at a cancelled predecessor.
+    task = asyncio.create_task(clear_ratings(bot, event, session_id))
+    ratings_timeouts[session_id] = task
 
 
 @gdratings.handle()
@@ -332,8 +382,11 @@ async def handle_gdratings(
     bot: Bot, event: Event, arg: Message = CommandArg()
 ) -> None:
     """看某关卡在 GDDL 上每个人给的 tier / enjoyment"""
-    _clear_all_sessions(event)
     session_id = event.get_session_id()
+    _clear_all_sessions(event)
+    # Claim a generation before the first await: a slower earlier handler that
+    # returns later must not publish over this one.
+    generation = _begin_session(session_id)
 
     try:
         session, err = await asyncio.to_thread(
@@ -341,9 +394,12 @@ async def handle_gdratings(
         )
     except ArgError as e:
         await gdratings.finish(str(e))
-    except Exception as e:
+    except Exception:
+        # Never echo the exception to the user: it can carry upstream HTML or
+        # local paths. The details go to the log only (same rule as the ai
+        # plugin's request handling).
         logger.exception("[gdratings] 查询失败")
-        await gdratings.finish(f"查询出错了：{e}")
+        await gdratings.finish("查询出错了，请稍后再试")
 
     if session is None:
         await gdratings.finish(err)
@@ -351,6 +407,10 @@ async def handle_gdratings(
     # 只有一页就不用挂会话了，发完拉倒
     if session.total_pages <= 1:
         await gdratings.finish(session.render())
+
+    if not _is_latest_session(session_id, generation):
+        logger.debug("[gdratings] 结果已被更新的查询取代，丢弃")
+        await gdratings.finish()
 
     ratings_sessions[session_id] = session
     _arm_ratings_timeout(bot, event, session_id)
@@ -376,7 +436,11 @@ async def handle_ratings_choice(bot: Bot, event: Event) -> None:
         async with session.lock:
             ok, msg = await await_thread_completion(go)
             reply = session.render() if ok else msg
-        _arm_ratings_timeout(bot, event, session_id)
+        # Re-arm only while this exact session still owns the slot: a newer
+        # *gdratings may have replaced it while we were fetching, and
+        # re-arming here would cancel the new session's timer instead.
+        if ratings_sessions.get(session_id) is session:
+            _arm_ratings_timeout(bot, event, session_id)
         await gdratingsselect.finish(reply)
 
     # 其他消息一概不理，别吞群聊

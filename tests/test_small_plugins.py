@@ -1199,6 +1199,39 @@ class TestSay:
         assert not say._TTS_SEMAPHORE.locked()
 
 
+class TestTTSJob:
+    """_TTSJob 的交接协议：谁放弃这一份结果，谁负责把音频删掉"""
+
+    def test_abandon_removes_the_file_finish_already_handed_over(self, tmp_path):
+        """超时那一刻刚好 finish 了：abandon 之前文件已经被"接受"。
+
+        wait_for 超时和 abandon() 不是原子的，推理线程可能正好在两者之间
+        finish()。以前 abandon() 只置一个标记，而 finish() 已经把路径存好、
+        也不会再回头看标记 —— 那份 WAV 就永久留在磁盘上，越攒越多。
+        """
+        path = tmp_path / "late.wav"
+        path.write_bytes(b"RIFF")
+        job = say._TTSJob()
+
+        job.finish(str(path), None)  # 推理线程先完成
+        job.abandon()  # 超时分支紧接着放弃
+
+        assert not path.exists(), "没人接收的音频必须删掉"
+        assert job.path is None
+
+    def test_finish_after_abandon_drops_the_file(self, tmp_path):
+        """反过来：先放弃、推理线程后完成 —— 这条原来就有，钉住别退化"""
+        path = tmp_path / "late.wav"
+        path.write_bytes(b"RIFF")
+        job = say._TTSJob()
+
+        job.abandon()
+        job.finish(str(path), None)
+
+        assert not path.exists()
+        assert job.path is None
+
+
 class TestSayInstructed:
     """*say_i：带音色指令的 TTS，只有 SUPERUSER 能用"""
 
@@ -1328,10 +1361,13 @@ class TestAiPureHelpers:
 def ai_context():
     """ai 的上下文是模块级全局 dict，用例之间必须互相隔离"""
     ai.context_map.clear()
+    # 会话锁也是模块级的。正常收尾时它们会自己消失，这里兜住断言失败的用例
+    ai._session_locks.clear()
     try:
         yield ai.context_map
     finally:
         ai.context_map.clear()
+        ai._session_locks.clear()
 
 
 AI_GROUP_SESSION = f"ob11:group:{DEFAULT_GROUP_ID}"
@@ -1591,6 +1627,120 @@ class TestAiContext:
         ]
 
 
+class _GatedResponse:
+    """并发用例的 httpx.Response 替身：ai 只用到 raise_for_status / json。"""
+
+    def __init__(self, content: str) -> None:
+        self.status_code = 200
+        self._content = content
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def json(self) -> dict[str, Any]:
+        return {"choices": [{"message": {"content": self._content}}]}
+
+
+class TestAiConcurrency:
+    """一轮 = 读历史 → 请求模型 → 写回，中间隔着最长 60 秒的 await"""
+
+    async def test_two_turns_of_one_session_are_serialized(
+        self, ai_context, fake_bot, make_group_event, monkeypatch
+    ):
+        """同会话两轮必须串行，后一轮要能看见前一轮。
+
+        以前没有锁：两轮都读到同一份历史，后一轮的请求里没有前一轮的问答，
+        写回时还会互相打架。群里两个人连着发 *ai 就能撞上（模型那边最长等
+        60 秒，撞上的概率不低）。
+        """
+        payloads: list[list[dict[str, Any]]] = []
+        first_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_request(method, url, **kwargs):
+            # 请求体是这条用例的全部内容；URL / 头部由别的用例钉
+            payloads.append(kwargs["json"]["messages"])
+            if len(payloads) == 1:
+                first_started.set()
+                await release.wait()
+            return _GatedResponse("回答")
+
+        monkeypatch.setattr(ai, "async_request", fake_request)
+
+        first = asyncio.create_task(
+            run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="第一问")
+        )
+        await asyncio.wait_for(first_started.wait(), 5)
+        second = asyncio.create_task(
+            run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="第二问")
+        )
+        await asyncio.sleep(0.05)
+        assert len(payloads) == 1, "第一轮还没写回，第二轮就发请求了"
+
+        release.set()
+        assert list(await asyncio.wait_for(asyncio.gather(first, second), 10)) == [
+            True,
+            True,
+        ]
+
+        # 第二轮带上了第一轮的问答，说明它拿到的不是并发之前那份历史
+        assert [m["content"] for m in payloads[1]] == [
+            ai.SYSTEM_PROMPT,
+            "第一问",
+            "回答",
+            "第二问",
+        ]
+        # 两轮都留在上下文里，role 严格交替、一条不少
+        stored = ai_context[AI_GROUP_SESSION]
+        assert [m["role"] for m in stored] == [
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+        ]
+        assert [m["content"] for m in stored] == ["第一问", "回答", "第二问", "回答"]
+        # 一个群一把锁，用完就删，不然进程越跑越多
+        assert ai._session_locks == {}
+
+    async def test_different_sessions_do_not_block_each_other(
+        self,
+        ai_context,
+        fake_bot,
+        make_group_event,
+        make_private_event,
+        monkeypatch,
+    ):
+        """锁必须按会话：一个群在等模型，别的群照常发请求"""
+        payloads: list[str] = []
+        group_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_request(method, url, **kwargs):
+            content = kwargs["json"]["messages"][-1]["content"]
+            payloads.append(content)
+            if content == "群里的问题":
+                group_started.set()
+                await release.wait()
+            return _GatedResponse("回答")
+
+        monkeypatch.setattr(ai, "async_request", fake_request)
+
+        group_turn = asyncio.create_task(
+            run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="群里的问题")
+        )
+        await asyncio.wait_for(group_started.wait(), 5)
+
+        private_turn = asyncio.create_task(
+            run_handler(ai.ai_cmd, fake_bot, make_private_event(), arg="私聊的问题")
+        )
+        assert await asyncio.wait_for(private_turn, 5) is True
+        assert payloads == ["群里的问题", "私聊的问题"]
+
+        release.set()
+        assert await asyncio.wait_for(group_turn, 10) is True
+        assert ai._session_locks == {}
+
+
 class TestAiResponseParsing:
     async def test_message_content_format(
         self, ai_context, fake_bot, make_group_event, stub_httpx, make_httpx_response
@@ -1633,16 +1783,17 @@ class TestAiResponseParsing:
         self, ai_context, fake_bot, make_group_event, stub_httpx, make_httpx_response
     ):
         """全是 emoji 的回复被清空之后仍要回一条非空消息（空消息 OneBot 会拒），
-        但上下文里存的还是模型原样的那串 emoji"""
+        但这一轮不算回答过，不能写进上下文。
+
+        以前是先 append 再判空：模型没说出口的那串 emoji 被记成了助手发言，
+        下一轮又原样发回给模型。
+        """
         stub_httpx.post(
             API_ENDPOINT, make_httpx_response(200, json=chat_response("😀😀"))
         )
         await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
         assert only_text(fake_bot)
-        assert ai_context[AI_GROUP_SESSION][-1] == {
-            "role": "assistant",
-            "content": "😀😀",
-        }
+        assert ai_context[AI_GROUP_SESSION] == []
 
 
 class TestAiErrors:
@@ -1977,6 +2128,54 @@ def half_and_half(path: Path, size: int = 200) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     image.save(path)
     return path
+
+
+def two_tone(
+    path: Path,
+    left: tuple[int, int, int],
+    right: tuple[int, int, int],
+    size: int = 200,
+) -> Path:
+    """左半 / 右半各一种颜色，用来分辨两道题各自的裁剪图"""
+    image = Image.new("RGB", (size, size), left)
+    image.paste(Image.new("RGB", (size // 2, size), right), (size // 2, 0))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(path)
+    return path
+
+
+async def open_private_guess(
+    guess_env: Any, fake_bot: FakeBot, event: Any, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, str, Path, bytes]:
+    """在私聊里出好第一道题，并备好第二道题。
+
+    返回 (存储, 会话 id, 裁剪图路径, 这张图的内容)。调用方触发第二次出题时
+    内部的 _pick_random_shot 会返回新题，所以两次的答案和图都不一样。
+    """
+    store, data_dir, pictures_dir = guess_env
+    picks = [
+        (
+            {"file_path": "Old", "answer": "旧题 Old", "alias": []},
+            two_tone(data_dir / "Old" / "shot.png", (0, 0, 0), (255, 255, 255)),
+        ),
+        (
+            {"file_path": "New", "answer": "新题 New", "alias": []},
+            two_tone(data_dir / "New" / "shot.png", (255, 0, 0), (0, 255, 0)),
+        ),
+    ]
+
+    async def pick(_matcher):
+        return picks.pop(0)
+
+    monkeypatch.setattr(guess, "_pick_random_shot", pick)
+    monkeypatch.setattr(random, "randint", lambda a, b: 0)
+
+    session = guess.getid(event)
+    store.set(f"{guess.COOLDOWN_PREFIX}{session}", "OLD", ex=30)
+    assert await run_handler(guess.guess_start_ultra, fake_bot, event) is True
+
+    picture = pictures_dir / f"{session}.png"
+    return store, session, picture, picture.read_bytes()
 
 
 class TestGuessCropAndSave:
@@ -2416,8 +2615,8 @@ class TestGuessStart:
     async def test_send_failure_without_a_previous_question_clears_the_keys(
         self, guess_env, fake_bot, make_group_event, monkeypatch
     ):
-        """本来没有题：失败后不能留下一个空壳答案。"""
-        store, _, _ = guess_env
+        """本来没有题：失败后不能留下一个空壳答案，也不能留下一张没人见过的图。"""
+        store, _, pictures_dir = guess_env
         monkeypatch.setattr(random, "randint", lambda a, b: 0)
         monkeypatch.setattr(random, "choice", lambda seq: seq[0])
 
@@ -2435,6 +2634,58 @@ class TestGuessStart:
 
         assert store.hget(guess.ANSWER_KEY, session_id) is None
         assert store.exists(cooldown_key) is False
+        assert not (pictures_dir / f"{session_id}.png").exists()
+
+    async def test_send_failure_keeps_the_picture_in_sync_with_the_answer(
+        self, guess_env, fake_bot, make_private_event, monkeypatch
+    ):
+        """图没发出去时，磁盘上的裁剪图必须跟着答案一起回滚。
+
+        旧实现只恢复三个 hash 字段和冷却，PICTURES_DIR 里留下的却是新题的
+        裁剪图：私聊换题失败之后，"旧答案 + 新图"就被配在了一起 ——
+        再发一次题图或认输框答案时，玩家看到的是另一道题。
+        """
+        event = make_private_event()
+        store, session, picture, old_bytes = await open_private_guess(
+            guess_env, fake_bot, event, monkeypatch
+        )
+        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        position = store.hget(guess.ANSWER_POSITION_KEY, session)
+        original = store.hget(guess.ANSWER_ORI_KEY, session)
+        assert list(picture.parent.glob("*.prev")) == [], "发成功之后不该留备份"
+
+        async def broken_send(*_args, **_kwargs):
+            raise RuntimeError("适配器挂了")
+
+        monkeypatch.setattr(guess, "send_image", broken_send)
+        with pytest.raises(RuntimeError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        assert store.hget(guess.ANSWER_POSITION_KEY, session) == position
+        assert store.hget(guess.ANSWER_ORI_KEY, session) == original
+        assert picture.read_bytes() == old_bytes, "图必须和恢复后的答案还是同一题"
+        assert list(picture.parent.glob("*.prev")) == []
+
+    async def test_crop_failure_keeps_the_previous_picture(
+        self, guess_env, fake_bot, make_private_event, monkeypatch
+    ):
+        """裁图自己炸了也不能把上一题的图弄丢（新图是直接从旧图上覆写的）"""
+        event = make_private_event()
+        store, session, picture, old_bytes = await open_private_guess(
+            guess_env, fake_bot, event, monkeypatch
+        )
+
+        def boom(*_args, **_kwargs):
+            raise OSError("图坏了")
+
+        monkeypatch.setattr(guess, "_crop_and_save", boom)
+        with pytest.raises(OSError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        assert picture.read_bytes() == old_bytes
+        assert list(picture.parent.glob("*.prev")) == []
 
 
 class TestGuessAnswer:

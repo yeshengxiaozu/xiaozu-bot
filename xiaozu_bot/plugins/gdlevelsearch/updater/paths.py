@@ -1,6 +1,8 @@
 # updater/paths.py
 
 import os
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -58,6 +60,19 @@ def staged_or_published(name: str) -> Path:
 #: The threshold is intentionally loose and catches only near-empty snapshots.
 MIN_KEEP_RATIO = 0.5
 
+#: How many already-published snapshots keep their record count memoized.
+_COUNT_CACHE_LIMIT = 16
+
+# Record counts of live snapshots, keyed by (path, mtime, size). The old side
+# of the comparison is unchanged between runs, while re-decoding a 10 MB
+# snapshot just to take its length costs seconds; a rewritten file gets a new
+# key and is parsed again. Staged files are never cached -- they were just
+# written, so their count has to prove the write is actually readable.
+# publish() can run on a worker thread while the manual command path publishes
+# too, so the dict is guarded by a lock; the parse itself stays outside it.
+_count_cache: "OrderedDict[tuple[str, int, int], int]" = OrderedDict()
+_count_cache_lock = threading.Lock()
+
 
 def _entry_count(path: Path) -> "int | None":
     """Count the records in a snapshot, returning ``None`` when uncountable.
@@ -89,6 +104,33 @@ def _entry_count(path: Path) -> "int | None":
     return len(rows)
 
 
+def _published_entry_count(path: Path) -> "int | None":
+    """Return the record count of a live snapshot, memoized by file identity.
+
+    Only readable snapshots are memoized: a parse that failed (locked file,
+    truncated write) is retried next time, so the refusal decision stays
+    exactly as strict as before.
+    """
+    try:
+        info = path.stat()
+    except OSError:
+        return _entry_count(path)
+    key = (str(path), info.st_mtime_ns, info.st_size)
+    with _count_cache_lock:
+        cached = _count_cache.get(key)
+        if cached is not None:
+            _count_cache.move_to_end(key)
+            return cached
+    count = _entry_count(path)
+    if count is not None:
+        with _count_cache_lock:
+            _count_cache[key] = count
+            _count_cache.move_to_end(key)
+            while len(_count_cache) > _COUNT_CACHE_LIMIT:
+                _count_cache.popitem(last=False)
+    return count
+
+
 def publish(allowed: Iterable[str] | None = None) -> list[str]:
     """Atomically move valid staged outputs into the live data directory.
 
@@ -108,6 +150,8 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
     that is what a truncated or mis-serialized write looks like, and replacing
     a readable snapshot with it would destroy the only good copy. When the old
     count is known, a result below ``MIN_KEEP_RATIO`` of it is rejected too.
+    The staged count is always parsed for real; the live count is memoized by
+    file identity, so comparing against an unchanged old snapshot is cheap.
     """
     whitelist = None if allowed is None else set(allowed)
     moved: list[str] = []
@@ -127,7 +171,7 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
             )
             continue
 
-        old_n = _entry_count(dst) if dst.exists() else None
+        old_n = _published_entry_count(dst) if dst.exists() else None
         if old_n and new_n < old_n * MIN_KEEP_RATIO:
             logger.error(
                 f"[UPDATER] 拒绝发布 {name}：新数据只有 {new_n} 条，"

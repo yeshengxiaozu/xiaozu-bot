@@ -78,8 +78,10 @@ def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
         desc = descriptions[i] if i < len(descriptions) else ''
         video = videos[i] if i < len(videos) else None
 
-        if i > 50 and not lvl and last_tier != "Shortcuts":
-            break
+        # Blank rows are spacers (see nlw.py). The old rule only stopped after
+        # row 50 and emitted an empty-name record before that; skip them all.
+        if not lvl.strip():
+            continue
 
         if lvl.startswith('| '):
             last_tier = lvl[2:].replace(' Tier', '').strip()

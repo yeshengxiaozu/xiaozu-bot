@@ -1,3 +1,4 @@
+import asyncio
 import re
 import time
 from typing import Any
@@ -113,7 +114,13 @@ def _evict_idle_sessions() -> None:
     O(会话数)，比让它无界增长划算。
     """
     cutoff = time.time() - CONTEXT_IDLE_TTL
-    stale = {key for key, seen in _last_seen.items() if seen < cutoff}
+    # A session whose turn is in flight holds a snapshot of its history and
+    # writes the turn back after the model answers. Evicting it here would just
+    # resurrect the entry afterwards, and without a _last_seen timestamp.
+    busy = set(_session_locks)
+    stale = {
+        key for key, seen in _last_seen.items() if seen < cutoff and key not in busy
+    }
 
     # Over the cap, drop least-recently-seen sessions until it fits. Using a
     # cutoff of "now" here would make every session stale, including the one
@@ -121,12 +128,61 @@ def _evict_idle_sessions() -> None:
     live = [key for key in context_map if key not in stale]
     overflow = len(live) - CONTEXT_MAX_SESSIONS
     if overflow > 0:
-        ordered = sorted(live, key=lambda key: _last_seen.get(key, 0.0))
+        candidates = [key for key in live if key not in busy]
+        ordered = sorted(candidates, key=lambda key: _last_seen.get(key, 0.0))
         stale.update(ordered[:overflow])
 
     for key in stale:
         context_map.pop(key, None)
         _last_seen.pop(key, None)
+
+
+class _SessionLock:
+    """One session's mutex plus a user count so idle entries can be dropped."""
+
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+
+
+# Guards one session's turn; see handle_ai for why it must be per session.
+# Entries are reference counted and removed when nobody holds or waits for
+# them, so the registry does not grow one lock per group forever.
+_session_locks: dict[str, _SessionLock] = {}
+
+
+async def _lock_session(session_id: str) -> _SessionLock:
+    """Serialize one session's turn; returns the entry to release afterwards."""
+    entry = _session_locks.get(session_id)
+    if entry is None:
+        entry = _SessionLock()
+        _session_locks[session_id] = entry
+    # No await between the lookup above and this increment: the event loop
+    # cannot start another turn in between, so a waiter is never missed.
+    entry.users += 1
+    try:
+        await entry.lock.acquire()
+    except BaseException:
+        _forget_session_lock(session_id, entry)
+        raise
+    return entry
+
+
+def _forget_session_lock(session_id: str, entry: _SessionLock) -> None:
+    """Drop one user; the entry goes away when no holder or waiter is left."""
+    entry.users -= 1
+    # Only the last user removes it: a waiter would keep users above zero, so
+    # nothing can be about to acquire this particular object.
+    if entry.users == 0 and _session_locks.get(session_id) is entry:
+        del _session_locks[session_id]
+
+
+def _release_session_lock(session_id: str, entry: _SessionLock) -> None:
+    entry.lock.release()
+    _forget_session_lock(session_id, entry)
+
 
 # ===== 指令注册 =====
 ai_cmd = on_command("ai", priority=5)
@@ -150,134 +206,150 @@ async def handle_ai(
 
     session_id = get_context_id(event)
 
-    # ===== 清空上下文 =====
-    # 主人号原先写死成 QQ 号（3251605531）。QQ 适配器下 get_user_id() 给的是
-    # openid，数字串永远对不上，等于这条命令在 QQ 侧只有主人自己用不了。
-    # 走 nonebot 自己的 SUPERUSER，把「谁是主人」交给 .env 的 SUPERUSERS。
-    if user_input.lower() in ["clear", "清空"] and await SUPERUSER(bot, event):
-        context_map.pop(session_id, None)
-        _last_seen.pop(session_id, None)
-        await ai_cmd.finish("上下文已清空")
-
-    # ===== 初始化上下文 =====
-    # 过期判断必须用旧的时间戳，而且必须在刷新 _last_seen 之前做：如果这 30
-    # 分钟里没有别的请求触发回收，先写 _last_seen = now 会把这个会话重新
-    # 标成活跃，上一轮本该丢掉的内容又被发进模型。
-    last_seen = _last_seen.get(session_id)
-    if last_seen is not None and time.time() - last_seen > CONTEXT_IDLE_TTL:
-        context_map.pop(session_id, None)
-
-    if session_id not in context_map:
-        context_map[session_id] = []
-    _last_seen[session_id] = time.time()
-
-    history = context_map[session_id]
-
-    # ===== 构造 messages =====
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    # 取最近完整对话轮（2条一轮）
-    recent_history = history[-MAX_TURNS * 2 :]
-
-    # 清洗数据（防止异常）
-    clean_history = [
-        msg
-        for msg in recent_history
-        if isinstance(msg.get("content"), str) and msg["content"].strip()
-    ]
-
-    messages.extend(clean_history)
-
-    # 当前用户输入
-    messages.append({"role": "user", "content": user_input})
-
-    # ===== 模型选择逻辑 =====
-    difficulty_keywords = ["复杂", "困难", "推理", "难题"]
-    is_difficult = any(keyword in user_input for keyword in difficulty_keywords)
-    if is_difficult:
-        model = THINKING_MODEL
-        api_url = API_URL_THINKING
-        api_key = API_KEY_THINKING
-    else:
-        model = MODEL
-        api_url = API_URL
-        api_key = API_KEY
-
-    # ===== 调试输出（可选）=====
-    # 只记规模，不记原文：DEBUG 一旦落盘或转发出去，日志接收方就能看到本轮
-    # 和之前的全部聊天内容。
-    logger.debug(
-        "AI request: model=%s messages=%d chars=%d",
-        model,
-        len(messages),
-        sum(len(m.get("content") or "") for m in messages),
-    )
-
-    # ===== 请求 API =====
-    # 注意：下面每个 `ai_cmd.finish()` 都必须待在 try 之外。
-    # finish() 是先发消息、再抛 FinishedException，而 FinishedException
-    # 继承自 Exception —— 写在 try 里会被 `except Exception` 接住，然后
-    # 又发一条「请求失败: 」，用户看到两条消息，真正的错误说明反而没了。
+    # A turn is "read history -> ask the model -> write the turn back", with a
+    # network wait of up to 60s in the middle. Two turns of one session
+    # interleaving there race on the write-back and the second request cannot
+    # see the first exchange, so a turn owns this session's mutex until its
+    # reply has been recorded. Per session on purpose: a global lock would let
+    # one slow group block every other group.
+    session_lock = await _lock_session(session_id)
     try:
-        resp = await async_request(
-            "POST",
-            api_url,
-            timeout=60,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model,
-                "messages": messages,
-                "temperature": 0.7,
-                "presence_penalty": 1.5,
-                "frequency_penalty": 1,
-            },
+        # ===== 清空上下文 =====
+        # 主人号原先写死成 QQ 号（3251605531）。QQ 适配器下 get_user_id() 给的是
+        # openid，数字串永远对不上，等于这条命令在 QQ 侧只有主人自己用不了。
+        # 走 nonebot 自己的 SUPERUSER，把「谁是主人」交给 .env 的 SUPERUSERS。
+        if user_input.lower() in ["clear", "清空"] and await SUPERUSER(bot, event):
+            context_map.pop(session_id, None)
+            _last_seen.pop(session_id, None)
+            await ai_cmd.finish("上下文已清空")
+
+        # ===== 初始化上下文 =====
+        # 过期判断必须用旧的时间戳，而且必须在刷新 _last_seen 之前做：如果这 30
+        # 分钟里没有别的请求触发回收，先写 _last_seen = now 会把这个会话重新
+        # 标成活跃，上一轮本该丢掉的内容又被发进模型。
+        last_seen = _last_seen.get(session_id)
+        if last_seen is not None and time.time() - last_seen > CONTEXT_IDLE_TTL:
+            context_map.pop(session_id, None)
+
+        if session_id not in context_map:
+            context_map[session_id] = []
+        _last_seen[session_id] = time.time()
+
+        history = context_map[session_id]
+
+        # ===== 构造 messages =====
+        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+        # 取最近完整对话轮（2条一轮）
+        recent_history = history[-MAX_TURNS * 2 :]
+
+        # 清洗数据（防止异常）
+        clean_history = [
+            msg
+            for msg in recent_history
+            if isinstance(msg.get("content"), str) and msg["content"].strip()
+        ]
+
+        messages.extend(clean_history)
+
+        # 当前用户输入
+        messages.append({"role": "user", "content": user_input})
+
+        # ===== 模型选择逻辑 =====
+        difficulty_keywords = ["复杂", "困难", "推理", "难题"]
+        is_difficult = any(keyword in user_input for keyword in difficulty_keywords)
+        if is_difficult:
+            model = THINKING_MODEL
+            api_url = API_URL_THINKING
+            api_key = API_KEY_THINKING
+        else:
+            model = MODEL
+            api_url = API_URL
+            api_key = API_KEY
+
+        # ===== 调试输出（可选）=====
+        # 只记规模，不记原文：DEBUG 一旦落盘或转发出去，日志接收方就能看到本轮
+        # 和之前的全部聊天内容。
+        logger.debug(
+            "AI request: model=%s messages=%d chars=%d",
+            model,
+            len(messages),
+            sum(len(m.get("content") or "") for m in messages),
         )
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as e:
-        status = e.response.status_code if e.response is not None else "?"
-        logger.exception("AI API returned HTTP %s", status)
-        await ai_cmd.finish(f"API请求失败: HTTP {status}")
-    except Exception:
-        logger.exception("Request to AI API failed")
-        await ai_cmd.finish("请求失败，请稍后再试")
 
-    try:
-        data = resp.json()
-    except ValueError:
-        # Never dump the body: it can carry the echoed conversation.
-        logger.error(
-            "AI response is not JSON (status=%s, %d chars)",
-            getattr(resp, "status_code", "?"),
-            len(getattr(resp, "text", "")),
-        )
-        await ai_cmd.finish("API返回了非JSON响应")
+        # ===== 请求 API =====
+        # 注意：下面每个 `ai_cmd.finish()` 都必须待在 try 之外。
+        # finish() 是先发消息、再抛 FinishedException，而 FinishedException
+        # 继承自 Exception —— 写在 try 里会被 `except Exception` 接住，然后
+        # 又发一条「请求失败: 」，用户看到两条消息，真正的错误说明反而没了。
+        try:
+            resp = await async_request(
+                "POST",
+                api_url,
+                timeout=60,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "temperature": 0.7,
+                    "presence_penalty": 1.5,
+                    "frequency_penalty": 1,
+                },
+            )
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code if e.response is not None else "?"
+            logger.exception("AI API returned HTTP %s", status)
+            await ai_cmd.finish(f"API请求失败: HTTP {status}")
+        except Exception:
+            logger.exception("Request to AI API failed")
+            await ai_cmd.finish("请求失败，请稍后再试")
 
-    reply = _extract_reply(data)
-    if not reply:
-        shape = list(data) if isinstance(data, dict) else type(data).__name__
-        logger.error("无法解析 API 返回，顶层字段: %s", shape)
-        await ai_cmd.finish("无法解析 API 返回")
+        try:
+            data = resp.json()
+        except ValueError:
+            # Never dump the body: it can carry the echoed conversation.
+            logger.error(
+                "AI response is not JSON (status=%s, %d chars)",
+                getattr(resp, "status_code", "?"),
+                len(getattr(resp, "text", "")),
+            )
+            await ai_cmd.finish("API返回了非JSON响应")
 
-    # ===== 更新上下文 =====
-    # 委托给 thinking 模型的分支（SYSTEM_PROMPT 第 10 条）已移除：它基本都会
-    # 先撞超时，留着只是一份永远不会执行的死代码加一个 while 骨架。
-    history.append({"role": "user", "content": user_input})
-    history.append({"role": "assistant", "content": reply})
+        reply = _extract_reply(data)
+        if not reply:
+            shape = list(data) if isinstance(data, dict) else type(data).__name__
+            logger.error("无法解析 API 返回，顶层字段: %s", shape)
+            await ai_cmd.finish("无法解析 API 返回")
 
-    # 裁剪（严格按轮）
-    if len(history) > MAX_TURNS * 2:
-        context_map[session_id] = history[-MAX_TURNS * 2 :]
+        # ===== 发送回复 =====
+        # Strip emoji before writing to the history: an emoji-only reply is
+        # replaced by the message below, so the turn was never really
+        # answered. Recording it made the next request replay an exchange the
+        # group never saw.
+        final_reply = remove_emoji(reply).strip()
+        if not final_reply:
+            await ai_cmd.finish("回复为空")
 
-    # 长时间没人说话的会话要回收：context_map 只会随新会话增长，
-    # 没有任何清理的话，每个用过 .ai 的群都会永久留一条记录。
-    _evict_idle_sessions()
+        # ===== 更新上下文 =====
+        # 委托给 thinking 模型的分支（SYSTEM_PROMPT 第 10 条）已移除：它基本都会
+        # 先撞超时，留着只是一份永远不会执行的死代码加一个 while 骨架。
+        history.append({"role": "user", "content": user_input})
+        history.append({"role": "assistant", "content": reply})
 
-    # ===== 发送回复 =====
-    final_reply = remove_emoji(reply).strip()
-    if not final_reply:
-        await ai_cmd.finish("回复为空")
+        # 裁剪（严格按轮）
+        if len(history) > MAX_TURNS * 2:
+            context_map[session_id] = history[-MAX_TURNS * 2 :]
+
+        # 长时间没人说话的会话要回收：context_map 只会随新会话增长，
+        # 没有任何清理的话，每个用过 .ai 的群都会永久留一条记录。
+        _evict_idle_sessions()
+    finally:
+        # Releases even when one of the finish() calls above aborts the
+        # turn, otherwise the session would stay locked until restart.
+        _release_session_lock(session_id, session_lock)
 
     await ai_cmd.finish(final_reply)

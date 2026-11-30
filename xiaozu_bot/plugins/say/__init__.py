@@ -169,8 +169,9 @@ class _TTSJob:
     """One inference run plus whoever is still waiting for its result.
 
     ``wait_for`` only stops waiting; the worker thread keeps going. This object
-    is the hand-off between the two: whoever abandons the job marks it, and the
-    worker drops the audio instead of leaving it on disk with no owner.
+    is the hand-off between the two: whoever abandons the job marks it, and
+    whichever side ends up owning the audio deletes it instead of leaving it on
+    disk with no owner.
     """
 
     def __init__(self) -> None:
@@ -182,6 +183,14 @@ class _TTSJob:
     def abandon(self) -> None:
         with self.lock:
             self.abandoned = True
+            # finish() may have accepted the result between the wait_for timeout
+            # and this call. Those two steps are not atomic, so the path can
+            # already be stored here with nobody left to remove the file.
+            path = self.path
+            self.path = None
+        if path is not None:
+            with suppress(OSError):
+                os.remove(path)
 
     def finish(self, path: str | None, error: Exception | None) -> None:
         with self.lock:

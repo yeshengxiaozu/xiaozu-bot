@@ -90,11 +90,18 @@ def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
         desc = descriptions[i] if i < len(descriptions) else ''
         video = videos[i] if i < len(videos) else None
 
-        if not lvl:
-            break
+        # Empty or whitespace-only name cells are spacers, not the end of the
+        # table: breaking here used to hide every level below the first gap
+        # (see nlw.py).
+        if not lvl.strip():
+            continue
         if lvl.startswith('↓'):
             last_tier = lvl[2:-2].strip()
             continue
+        # Markers inside a section (the Graveyard list). Rewriting the sticky
+        # last_tier here still only covers that section: the next tier header
+        # row resets it before the next level is read, so the label cannot leak
+        # into the sections below. "Plegacy" is the same section rename.
         if lvl in {"Demoted", "Promoted"}:
             last_tier = "Legacy"
             continue

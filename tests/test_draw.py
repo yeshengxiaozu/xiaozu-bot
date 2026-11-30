@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import io
-from dataclasses import fields
+from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -868,7 +868,8 @@ class TestCreateImageFromGdlevelRemoteFailures:
 
         assert rendered["song_line1"] == "Song: NONG Song"
         assert rendered["song_line2"] == "Artist: NONG Artist  ID: NONG"
-        assert rendered["featured_fx_path"] == Path()
+        # rarity 0: 没有特效就是 None，不是 Path()（后者是 "."）
+        assert rendered["featured_fx_path"] is None
 
 
 # ==========================================================================
@@ -1451,7 +1452,7 @@ class TestLayoutFallbacks:
         assert img.size == (draw.CANVAS_W, draw.CANVAS_H)
 
     def test_card_without_icon_still_draws(self, tmp_path: Path) -> None:
-        """图标打开失败时 break 出去，不能把整张图带崩。"""
+        """图标打开失败时跳过它，不能把整张图带崩。"""
         data = draw.LevelRenderData(
             tier_icon_path=tmp_path / "missing_icon.png",
             skill_icons=[],
@@ -1470,6 +1471,194 @@ class TestLayoutFallbacks:
         img = draw._draw_sidebar(canvas, data)
 
         assert img.size == canvas.size
+
+
+# ==========================================================================
+# featured 特效贴图：没有特效时必须是 None
+#
+# 字段以前默认 Path()，而 Path() 就是 "."（truthy）。rarity=0 的关卡占绝大多数，
+# 每画一次都会走进 Image.open(".")，在 Windows 上抛 PermissionError 再被 except
+# 吞掉，只留下一行带 traceback 的 warning —— 出图功能的可观测缺陷。
+# ==========================================================================
+def _blank_canvas() -> Image.Image:
+    return Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+
+
+class _WarnRecorder:
+    """收 draw.py warning 文本的 logger 替身。
+
+    贴图失败的出口是 logger.opt(exception=True).warning(...)，所以替身要同时
+    吃下 .warning(...) 和 .opt(...).warning(...) 两种调用。
+    """
+
+    def __init__(self) -> None:
+        self.warnings: list[str] = []
+
+    def warning(self, msg: Any, *_args: Any, **_kwargs: Any) -> None:
+        self.warnings.append(str(msg))
+
+    def opt(self, *_args: Any, **_kwargs: Any) -> "_WarnRecorder":
+        return self
+
+
+class TestFeaturedFx:
+    def test_plain_level_has_no_fx_path_at_all(self) -> None:
+        data = _fetched(gdlevel=_gd_with_song())
+
+        assert draw._build_render_data(data).featured_fx_path is None
+
+    def test_dataclass_default_is_none_not_a_directory(self) -> None:
+        """第二个入口：裸 LevelRenderData() 的默认值也不能是 Path()"""
+        assert draw.LevelRenderData().featured_fx_path is None
+
+    def test_plain_card_logs_no_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        rec = _WarnRecorder()
+        monkeypatch.setattr(draw, "logger", rec)
+        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song()))
+
+        draw._draw_main_panel(_blank_canvas(), data)
+
+        assert rec.warnings == []
+
+    def test_plain_card_never_opens_the_current_directory(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """回归护栏：Path() 会以 "." 的身份进 Image.open"""
+        opened: list[Any] = []
+        real_open = Image.open
+
+        def _recording_open(fp: Any, *args: Any, **kwargs: Any) -> Any:
+            opened.append(fp)
+            return real_open(fp, *args, **kwargs)
+
+        monkeypatch.setattr(draw.Image, "open", _recording_open)
+        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song()))
+
+        draw._draw_main_panel(_blank_canvas(), data)
+
+        assert [str(p) for p in opened if str(p) == "."] == []
+
+    def test_featured_level_still_pastes_its_effect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rec = _WarnRecorder()
+        monkeypatch.setattr(draw, "logger", rec)
+        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song(feature_score=1)))
+
+        with_fx = draw._draw_main_panel(_blank_canvas(), data)
+        without_fx = draw._draw_main_panel(_blank_canvas(), replace(data, featured_fx_path=None))
+
+        assert data.featured_fx_path is not None
+        assert data.featured_fx_path.name == "featured_1.png"
+        assert rec.warnings == []
+        # 特效真的贴上去了，而不只是路径算对了
+        assert with_fx.tobytes() != without_fx.tobytes()
+
+
+# ==========================================================================
+# demon 难度的兜底
+#
+# 字段 43 不是必给项：gdapi 里手搓的官方关记录就没有它。以前拿
+# getattr(..., 0) 直接索引 "3001245"，None 上抛 TypeError 再被外层 except 吞成
+# 普通星图标 —— 一个 demon 显示成"没难度"。
+# ==========================================================================
+class TestDemonIconFallback:
+    @staticmethod
+    def _icon(demon_difficulty: Any) -> str:
+        level = _gd_with_song(is_demon=True, demon_difficulty=demon_difficulty)
+        return draw._build_render_data(_fetched(gdlevel=level)).diff_icon_path.name
+
+    @pytest.mark.parametrize("value", [None, 9, -1, 7, "3"])
+    def test_values_that_cannot_index_the_map_fall_back(self, value: Any) -> None:
+        """缺字段 / 越界 / 不是整数：退回普通 demon 脸，不抛异常、不是星图标"""
+        assert self._icon(value) == "diffIcon_10.png"
+
+    @pytest.mark.parametrize(
+        ("demon_difficulty", "icon"),
+        [
+            (0, "diffIcon_13.png"),
+            (3, "diffIcon_11.png"),
+            (4, "diffIcon_12.png"),
+            (5, "diffIcon_14.png"),
+            (6, "diffIcon_15.png"),
+        ],
+    )
+    def test_real_field_43_values_still_pick_their_face(
+        self, demon_difficulty: int, icon: str
+    ) -> None:
+        assert self._icon(demon_difficulty) == icon
+
+
+# ==========================================================================
+# 卡片图标循环：一个图标缺失不能连坐后面的
+# ==========================================================================
+class TestCardIconLoop:
+    @staticmethod
+    def _card(data: LevelRenderData) -> bytes:
+        return draw._draw_card(_blank_canvas(), data).tobytes()
+
+    def test_a_missing_first_icon_does_not_hide_the_second(self) -> None:
+        missing = draw.RES_DIR / "absent_icon_for_test.png"
+        moon = draw.RES_DIR / "moon.png"
+        assert not missing.exists()
+
+        only_missing = draw.LevelRenderData(tier_icon_path=missing, title_text="GDDL")
+        with_second = draw.LevelRenderData(
+            tier_icon_path=missing, skill_icons=[moon], title_text="GDDL"
+        )
+
+        assert self._card(with_second) != self._card(only_missing)
+
+    def test_a_missing_icon_in_the_middle_does_not_hide_the_last(self) -> None:
+        tier = draw.RES_DIR / "tiers/tier_0.png"
+        missing = draw.RES_DIR / "absent_icon_for_test.png"
+        moon = draw.RES_DIR / "moon.png"
+        assert not missing.exists()
+
+        without_last = draw.LevelRenderData(
+            tier_icon_path=tier, skill_icons=[missing], title_text="GDDL"
+        )
+        with_last = draw.LevelRenderData(
+            tier_icon_path=tier, skill_icons=[missing, moon], title_text="GDDL"
+        )
+
+        assert self._card(with_last) != self._card(without_last)
+
+
+# ==========================================================================
+# 官方关的 id 行
+#
+# 负数 id 是 gdapi.OFFICIAL_LEVELS 给"没有实体 GD id 的官方关"留的合成句柄
+# （-4 = The Secret Hollow）。卡片上印 "Level ID: -4" 看着像数据坏了。
+# ==========================================================================
+class TestOfficialIdLine:
+    def test_negative_id_prints_the_official_label(self) -> None:
+        id_line = draw._build_render_data(_fetched(level_id=-4)).id_line
+
+        assert id_line.startswith("官方关")
+        assert "-4" not in id_line
+
+    def test_positive_id_is_printed_as_before(self) -> None:
+        id_line = draw._build_render_data(_fetched(level_id=26681070)).id_line
+
+        assert id_line == "Level ID: 26681070"
+
+    def test_length_still_rides_along_for_official_levels(self) -> None:
+        data = _fetched(level_id=-4, gdlevel=_gd_with_song(length=2))
+
+        id_line = draw._build_render_data(data).id_line
+
+        assert id_line.startswith("官方关")
+        assert id_line.endswith("(Medium)")
+
+    def test_the_real_official_record_renders_the_label(self) -> None:
+        """gdapi 里 -4 那条手搓记录是这条约定的真实样本"""
+        data = _fetched(level_id=-4, gdlevel=draw.get_level_by_id(-4))
+        assert data.gdlevel is not None
+
+        id_line = draw._build_render_data(data).id_line
+
+        assert id_line.startswith("官方关")
 
 
 # ==========================================================================

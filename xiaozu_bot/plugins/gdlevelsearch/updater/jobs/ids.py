@@ -86,14 +86,19 @@ def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
         desc = descriptions[i] if i < len(descriptions) else ''
         video = videos[i] if i < len(videos) else None
 
-        if not lvl:
-            break
+        # Empty or whitespace-only name cells are spacers, not the end of the
+        # table: breaking here used to hide every level below the first gap
+        # (see nlw.py).
+        if not lvl.strip():
+            continue
         if lvl.startswith('↓'):
             last_tier = lvl[2:-2].strip()
             continue
 
         if not last_tier or last_tier in {"Other", "Spreadsheet Fakes (Legacy)"}:
             continue # 干什么。。。
+        # A whole rerated section is Legacy; the next tier header row
+        # (Pending) resets last_tier, so the label never leaks below it.
         if last_tier == 'Hard Demon/Extreme Demon Rerates':
             last_tier = 'Legacy' #demoted or promoted
 

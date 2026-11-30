@@ -1,7 +1,8 @@
-"""gdlevelsearch 里 fullsearch.py 和 ratings.py 的测试。
+"""gdlevelsearch 里 search.py / fullsearch.py / ratings.py 的测试。
 
-这两个模块的 docstring 明说了「刻意不 import nonebot 的 matcher」，
-所以参数解析、翻页会话、排版都能当普通函数直接测。
+fullsearch / ratings 的 docstring 明说了「刻意不 import nonebot 的 matcher」，
+所以参数解析、翻页会话、排版都能当普通函数直接测；三个命令的 matcher 级行为
+（并发、超时清理、输入边界、出错文案）走 tests.conftest 的 run_handler。
 
 网络一律桩掉，两种方式：
   1. 换掉模块级的 `search_levels_page` / `Gddl`（测这两个模块自己的逻辑）；
@@ -38,6 +39,9 @@ from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import (
     SubmissionPage,
 )
 from xiaozu_bot.plugins.gdlevelsearch.commands import fullsearch, ratings
+from xiaozu_bot.plugins.gdlevelsearch.commands import search as cmd_search
+from xiaozu_bot.plugins.gdlevelsearch.services.search import SearchResult, SearchResults
+from xiaozu_bot.utils.adapter_compat import get_user_context_id
 from xiaozu_bot.utils.gd_args import SORT_ALIASES
 
 # ---------------------------------------------------------------------------
@@ -632,6 +636,32 @@ class TestResolveLevel:
             level_id, _name, err = ratings.resolve_level(bad)
             assert level_id is None
             assert "正整数" in err
+
+    @pytest.mark.parametrize("bad", ["id:²", "id:" + "9" * 4301])
+    def test_id_prefix_digits_int_cannot_parse_are_a_usage_error(
+        self, bad: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """isdigit() 为真不等于 int() 收：一个抛 ValueError，一个超位数上限。"""
+        fake = FakeGddl()
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, _name, err = ratings.resolve_level(bad)
+
+        assert level_id is None
+        assert "正整数" in err
+        assert fake.id_queries == []
+
+    def test_isdigit_character_that_int_rejects_falls_back_to_the_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """不能因为 int("²") 抛异常就把整条命令打成「查询出错」。"""
+        fake = FakeGddl(by_name=[])
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, _name, err = ratings.resolve_level("²")
+
+        assert level_id is None
+        assert "²" in err  # 走的是「按名字没找到」，不是异常
 
     def test_numeric_level_name_still_resolves_when_the_id_is_missing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -2177,3 +2207,493 @@ class TestConcurrentPaging:
         assert calls == [1, 2]
         assert session.page == 2
         assert session.current, "翻到第二页之后不能是空列表"
+
+# ==========================================================================
+# 并发命令会话：慢的那一次不能覆盖新会话
+# ==========================================================================
+async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.01)):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("等待超时")
+
+
+class TestSupersededHandlerDoesNotPublish:
+    """同一条命令并发两次：先发的那次慢、后发的那次快。
+
+    没有代际号时，慢的那次在 to_thread 返回后照样写会话，把快的那次（用户
+    真正在等的）覆盖掉，还把它的超时任务从字典里挤掉 —— 那个任务从此没人
+    能取消，30 秒后它会把新会话一并删掉。
+    """
+
+    async def test_slow_gdsearch_cannot_overwrite_the_newer_session(
+        self, fake_bot: Any, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.conftest import run_handler, sent_texts
+
+        started = threading.Event()
+        release = threading.Event()
+        slow_results = SearchResults(
+            [
+                SearchResult(1, "Slow one", difficulty="Insane"),
+                SearchResult(2, "Slow two", difficulty="Insane"),
+            ]
+        )
+        fast_results = SearchResults(
+            [
+                SearchResult(3, "Fast one", difficulty="Insane"),
+                SearchResult(4, "Fast two", difficulty="Insane"),
+            ]
+        )
+
+        def fake_search(name: str) -> SearchResults:
+            if name == "slow":
+                started.set()
+                assert release.wait(10), "测试没有及时放行慢查询"
+                return slow_results
+            return fast_results
+
+        monkeypatch.setattr(cmd_search, "search_by_name", fake_search)
+
+        event = make_group_event("*gdsearch")
+        session_key = get_user_context_id(event)
+        try:
+            slow = asyncio.create_task(
+                run_handler(cmd_search.gdsearch, fake_bot, event, arg="slow")
+            )
+            await _wait_until(started.is_set)
+            fast = asyncio.create_task(
+                run_handler(cmd_search.gdsearch, fake_bot, event, arg="fast")
+            )
+            await _wait_until(
+                lambda: cmd_search.search_cache.get(session_key) is fast_results
+            )
+            # 快的那次已经挂上自己的超时任务；慢的那次返回后不能把它顶掉。
+            fast_timeout = cmd_search.timeout_tasks[session_key]
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(slow, fast), timeout=10)
+
+            assert cmd_search.search_cache[session_key] is fast_results
+            assert cmd_search.timeout_tasks[session_key] is fast_timeout
+            assert not fast_timeout.cancelled()
+            assert len(cmd_search.timeout_tasks) == 1
+            texts = sent_texts(fake_bot)
+            assert len(texts) == 1, f"慢的那次不该再发一条选择器：{texts}"
+            assert "Slow" not in texts[0]
+        finally:
+            release.set()
+            for task in cmd_search.timeout_tasks.values():
+                task.cancel()
+            await asyncio.sleep(0)
+            cmd_search.search_cache.clear()
+            cmd_search.timeout_tasks.clear()
+
+    async def test_slow_gdfullsearch_cannot_overwrite_the_newer_session(
+        self, fake_bot: Any, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """fullsearch 的会话发布走同一套代际号。"""
+        from tests.conftest import run_handler, sent_texts
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def make_session(name: str) -> fullsearch.FullSearchSession:
+            session = fullsearch.FullSearchSession(
+                query=fullsearch.FullSearchQuery(query=name)
+            )
+            session.pages[0] = [
+                _gd_level(level_id=1, level_name=f"{name} A", stars=0, length=3),
+                _gd_level(level_id=2, level_name=f"{name} B", stars=0, length=3),
+            ]
+            return session
+
+        slow_session = make_session("slow")
+        fast_session = make_session("fast")
+
+        def fake_start(text: str):
+            if text == "slow":
+                started.set()
+                assert release.wait(10), "测试没有及时放行慢查询"
+                return slow_session, ""
+            return fast_session, ""
+
+        monkeypatch.setattr(fullsearch, "start_session", fake_start)
+
+        event = make_group_event("*gdfullsearch")
+        session_id = event.get_session_id()
+        try:
+            slow = asyncio.create_task(
+                run_handler(fullsearch.gdfullsearch, fake_bot, event, arg="slow")
+            )
+            await _wait_until(started.is_set)
+            fast = asyncio.create_task(
+                run_handler(fullsearch.gdfullsearch, fake_bot, event, arg="fast")
+            )
+            await _wait_until(
+                lambda: fullsearch.fullsearch_sessions.get(session_id) is fast_session
+            )
+            fast_timeout = fullsearch.fullsearch_timeouts[session_id]
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(slow, fast), timeout=10)
+
+            assert fullsearch.fullsearch_sessions[session_id] is fast_session
+            assert fullsearch.fullsearch_timeouts[session_id] is fast_timeout
+            assert not fast_timeout.cancelled()
+            assert len(fullsearch.fullsearch_timeouts) == 1
+            texts = sent_texts(fake_bot)
+            assert len(texts) == 1, f"慢的那次不该再发一条列表：{texts}"
+            assert "slow" not in texts[0]
+        finally:
+            release.set()
+            for task in fullsearch.fullsearch_timeouts.values():
+                task.cancel()
+            await asyncio.sleep(0)
+            fullsearch.fullsearch_sessions.clear()
+            fullsearch.fullsearch_timeouts.clear()
+
+    async def test_slow_gdratings_cannot_overwrite_the_newer_session(
+        self, fake_bot: Any, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ratings 的会话发布走同一套代际号。"""
+        from tests.conftest import run_handler, sent_texts
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def make_session(name: str) -> ratings.RatingsSession:
+            session = ratings.RatingsSession(
+                query=ratings.RatingsQuery(target=name, sort_direction=None),
+                level_id=1,
+                level_name=name,
+            )
+            session.total = 12
+            session.total_pages = 2
+            session.pages[0] = [Submission(_sub(1, 1, name="someone"))]
+            return session
+
+        slow_session = make_session("slow")
+        fast_session = make_session("fast")
+
+        def fake_start(text: str):
+            if text == "slow":
+                started.set()
+                assert release.wait(10), "测试没有及时放行慢查询"
+                return slow_session, ""
+            return fast_session, ""
+
+        monkeypatch.setattr(ratings, "start_session", fake_start)
+
+        event = make_group_event("*gdratings")
+        session_id = event.get_session_id()
+        try:
+            slow = asyncio.create_task(
+                run_handler(ratings.gdratings, fake_bot, event, arg="slow")
+            )
+            await _wait_until(started.is_set)
+            fast = asyncio.create_task(
+                run_handler(ratings.gdratings, fake_bot, event, arg="fast")
+            )
+            await _wait_until(
+                lambda: ratings.ratings_sessions.get(session_id) is fast_session
+            )
+            fast_timeout = ratings.ratings_timeouts[session_id]
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(slow, fast), timeout=10)
+
+            assert ratings.ratings_sessions[session_id] is fast_session
+            assert ratings.ratings_timeouts[session_id] is fast_timeout
+            assert not fast_timeout.cancelled()
+            assert len(ratings.ratings_timeouts) == 1
+            texts = sent_texts(fake_bot)
+            assert len(texts) == 1, f"慢的那次不该再发一条列表：{texts}"
+            assert "slow" not in texts[0]
+        finally:
+            release.set()
+            for task in ratings.ratings_timeouts.values():
+                task.cancel()
+            await asyncio.sleep(0)
+            ratings.ratings_sessions.clear()
+            ratings.ratings_timeouts.clear()
+
+# ==========================================================================
+# 超时任务只清理自己那一代会话
+# ==========================================================================
+class _TimeoutSpec(NamedTuple):
+    mod: Any
+    clear_name: str
+    timeout_const: str
+    session_attr: str
+    timeout_attr: str
+
+
+TIMEOUT_SPECS = [
+    pytest.param(
+        _TimeoutSpec(
+            cmd_search,
+            "clear_search_cache",
+            "SEARCH_TIMEOUT",
+            "search_cache",
+            "timeout_tasks",
+        ),
+        id="search",
+    ),
+    pytest.param(
+        _TimeoutSpec(
+            fullsearch,
+            "clear_fullsearch",
+            "SESSION_TIMEOUT",
+            "fullsearch_sessions",
+            "fullsearch_timeouts",
+        ),
+        id="fullsearch",
+    ),
+    pytest.param(
+        _TimeoutSpec(
+            ratings,
+            "clear_ratings",
+            "SESSION_TIMEOUT",
+            "ratings_sessions",
+            "ratings_timeouts",
+        ),
+        id="ratings",
+    ),
+]
+
+
+@pytest.mark.parametrize("spec", TIMEOUT_SPECS)
+class TestTimeoutOnlyClearsItsOwnSession:
+    @staticmethod
+    def _slot(spec: _TimeoutSpec) -> tuple[Any, dict, dict]:
+        return (
+            getattr(spec.mod, spec.clear_name),
+            getattr(spec.mod, spec.session_attr),
+            getattr(spec.mod, spec.timeout_attr),
+        )
+
+    async def test_a_task_that_lost_the_slot_leaves_the_new_session_alone(
+        self,
+        spec: _TimeoutSpec,
+        fake_bot: Any,
+        make_group_event: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """慢的那次的超时任务醒过来时，槽位已经是新一代的了。"""
+        from tests.conftest import sent_texts
+
+        clear, sessions, timeouts = self._slot(spec)
+        event = make_group_event("*gdsearch X")
+        key = "slot"
+        session = object()
+        sessions[key] = session
+
+        # 先让旧任务带着很短的超时进入 sleep，再把它换掉；新任务用回正常值，
+        # 这样旧任务一定会先醒，测试不用真的等 30 秒。
+        monkeypatch.setattr(spec.mod, spec.timeout_const, 0.01)
+        stale = asyncio.create_task(clear(fake_bot, event, key))
+        await asyncio.sleep(0.005)
+        monkeypatch.setattr(spec.mod, spec.timeout_const, 30)
+        newer = asyncio.create_task(clear(fake_bot, event, key))
+        timeouts[key] = newer
+        try:
+            await asyncio.sleep(0.05)
+
+            assert sessions.get(key) is session, "旧任务不能删掉别人那一代会话"
+            assert timeouts.get(key) is newer
+            assert stale.done() and not stale.cancelled()
+            assert sent_texts(fake_bot) == [], "旧任务也不该发超时提示"
+        finally:
+            newer.cancel()
+            await asyncio.sleep(0)
+            sessions.pop(key, None)
+            timeouts.pop(key, None)
+
+    async def test_the_owner_still_clears_and_notifies(
+        self,
+        spec: _TimeoutSpec,
+        fake_bot: Any,
+        make_group_event: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.conftest import sent_texts
+
+        clear, sessions, timeouts = self._slot(spec)
+        event = make_group_event("*gdsearch X")
+        key = "slot"
+        sessions[key] = object()
+
+        monkeypatch.setattr(spec.mod, spec.timeout_const, 0.01)
+        task = asyncio.create_task(clear(fake_bot, event, key))
+        timeouts[key] = task
+        try:
+            await asyncio.sleep(0.05)
+
+            assert key not in sessions
+            assert key not in timeouts
+            assert len(sent_texts(fake_bot)) == 1
+        finally:
+            task.cancel()
+            await asyncio.sleep(0)
+            sessions.pop(key, None)
+            timeouts.pop(key, None)
+
+# ==========================================================================
+# 序号输入的边界
+# ==========================================================================
+@pytest.mark.parametrize(
+    "mod", [pytest.param(cmd_search, id="search"), pytest.param(fullsearch, id="fullsearch")]
+)
+class TestChoiceParser:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("1", 1),
+            ("23", 23),
+            ("0012", 12),
+            ("0", 0),
+            ("9" * 6, 999999),
+            ("１", None),        # 全角数字：int() 收，但用户没打这个序号
+            ("²", None),         # isdigit() 为真、int() 抛 ValueError
+            ("9" * 4301, None),  # CPython 的 int-from-str 位数上限
+            ("9" * 7, None),     # 序号没这么长
+            ("", None),
+            ("1 ", None),
+        ],
+    )
+    def test_plain_ascii_digits_only(
+        self, mod: Any, text: str, expected: int | None
+    ) -> None:
+        assert mod._parse_choice(text) == expected
+
+
+class TestChoiceInputBoundary:
+    """认不出的数字既不能抛异常，也不能当成序号。"""
+
+    @staticmethod
+    def _results() -> SearchResults:
+        return SearchResults(
+            [
+                SearchResult(11, "First", difficulty="Insane"),
+                SearchResult(22, "Second", difficulty="Insane"),
+            ]
+        )
+
+    @pytest.mark.parametrize("choice", ["１", "²", "9" * 4301, "1234567"])
+    async def test_gdsearch_ignores_a_number_it_does_not_understand(
+        self,
+        choice: str,
+        fake_bot: Any,
+        make_group_event: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.conftest import run_handler, sent_texts
+
+        sent: list[int] = []
+
+        async def fake_send(
+            bot: Any, event: Any, level_id: int, *args: Any, **kwargs: Any
+        ) -> None:
+            sent.append(level_id)
+
+        monkeypatch.setattr(cmd_search, "send_result", fake_send)
+
+        event = make_group_event(choice)
+        session_key = get_user_context_id(event)
+        results = self._results()
+        cmd_search.search_cache[session_key] = results
+        try:
+            await run_handler(cmd_search.gdsearchselect, fake_bot, event)
+
+            assert sent == [], "认不出的数字不能被当成序号"
+            assert sent_texts(fake_bot) == [], "也不该回一句抱怨"
+            assert cmd_search.search_cache[session_key] is results
+        finally:
+            cmd_search.search_cache.clear()
+            cmd_search.timeout_tasks.clear()
+
+    @pytest.mark.parametrize("choice", ["１", "²", "9" * 4301, "1234567"])
+    async def test_fullsearch_ignores_a_number_it_does_not_understand(
+        self,
+        choice: str,
+        fake_bot: Any,
+        make_group_event: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.conftest import run_handler, sent_texts
+
+        sent: list[int] = []
+
+        async def fake_send(
+            bot: Any, event: Any, level_id: int, *args: Any, **kwargs: Any
+        ) -> None:
+            sent.append(level_id)
+
+        monkeypatch.setattr(fullsearch, "send_result", fake_send)
+
+        event = make_group_event(choice)
+        session_id = event.get_session_id()
+        session = fullsearch.FullSearchSession(
+            query=fullsearch.FullSearchQuery(query="x")
+        )
+        session.pages[0] = [
+            _gd_level(level_id=7, level_name="A", stars=0, length=3),
+            _gd_level(level_id=8, level_name="B", stars=0, length=3),
+        ]
+        fullsearch.fullsearch_sessions[session_id] = session
+        try:
+            await run_handler(fullsearch.gdfullsearchselect, fake_bot, event)
+
+            assert sent == []
+            assert sent_texts(fake_bot) == []
+            assert fullsearch.fullsearch_sessions[session_id] is session
+        finally:
+            for task in fullsearch.fullsearch_timeouts.values():
+                task.cancel()
+            fullsearch.fullsearch_sessions.clear()
+            fullsearch.fullsearch_timeouts.clear()
+
+# ==========================================================================
+# 出错文案不能带上异常原文
+# ==========================================================================
+class TestFailureMessagesDoNotLeak:
+    @pytest.mark.parametrize(
+        "mod,matcher_name",
+        [
+            pytest.param(fullsearch, "gdfullsearch", id="fullsearch"),
+            pytest.param(ratings, "gdratings", id="ratings"),
+        ],
+    )
+    async def test_upstream_failure_text_stays_out_of_the_reply(
+        self,
+        mod: Any,
+        matcher_name: str,
+        fake_bot: Any,
+        make_group_event: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from tests.conftest import only_text, run_handler
+
+        def boom(_text: str):
+            raise RuntimeError(
+                "<html>upstream 502</html> C:\\Users\\secret\\cache.json"
+            )
+
+        monkeypatch.setattr(mod, "start_session", boom)
+
+        await run_handler(
+            getattr(mod, matcher_name),
+            fake_bot,
+            make_group_event(f"*{matcher_name}"),
+            arg="x",
+        )
+
+        text = only_text(fake_bot)
+        assert text
+        # 上游 HTML / 本机路径只该进日志，不该出现在给用户的那句话里
+        assert "html" not in text.lower()
+        assert "upstream" not in text.lower()
+        assert "secret" not in text.lower()
+

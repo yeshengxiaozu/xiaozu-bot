@@ -10,6 +10,8 @@ from typing import Any
 import httpx
 from nonebot import logger
 
+from xiaozu_bot.utils.json_storage import write_json_atomic
+
 from ..constants import HTTP_OK
 from ..paths import DATA_DIR as WORK_FOLDER
 from .http import request as http_request
@@ -236,8 +238,16 @@ def _load_levels(
             )
             return cached_levels
         levels_data = [level.to_dict() for level in fetched_levels]
-        with path.open("w", encoding="utf-8") as f:
-            json.dump({"timestamp": time.time(), "levels": levels_data}, f, indent=4)
+        try:
+            write_json_atomic(
+                path, {"timestamp": time.time(), "levels": levels_data}, indent=4
+            )
+        except OSError:
+            # The atomic helper leaves the previous snapshot untouched on failure,
+            # so serving it keeps memory and disk in agreement. Without a usable
+            # snapshot, keep this run's rows rather than wiping the chart.
+            logger.exception(f"[aredlapi] {label} 快照写入失败，保留旧缓存: {path}")
+            return cached_levels or fetched_levels
     else:
         logger.error(f"failed to save 0 {label} level datas")
     return fetched_levels

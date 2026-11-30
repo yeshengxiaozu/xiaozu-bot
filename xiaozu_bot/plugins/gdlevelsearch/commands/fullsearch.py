@@ -5,6 +5,7 @@ scripts/try_search.py 要单独跑会话逻辑时，会先 init `~none` 驱动�
 """
 
 import asyncio
+import itertools
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -279,8 +280,44 @@ gdfullsearch = on_command("gdfullsearch")
 fullsearch_sessions: dict[str, FullSearchSession] = {}
 fullsearch_timeouts: dict[str, asyncio.Task] = {}
 
+# Two *gdfullsearch messages from the same session run concurrently (on_command
+# does not block events). A slow search used to publish over the newer session
+# when it finally returned and, in doing so, replace the newer timeout task
+# with one nobody could cancel. Same scheme as commands/search.py: every claim
+# on a slot gets a generation, and only the newest claim may publish.
+_session_generations: dict[str, int] = {}
+_generation_seq = itertools.count(1)
+
+
+def _begin_session(session_id: str) -> int:
+    """Claim the next generation of session_id and return it."""
+    generation = next(_generation_seq)
+    _session_generations[session_id] = generation
+    return generation
+
+
+def _is_latest_session(session_id: str, generation: int) -> bool:
+    """True while generation is still the newest claim on the key."""
+    return _session_generations.get(session_id) == generation
+
+
+# See commands/search.py: isdigit() accepts "²" (int() raises) and full-width
+# digits (int() accepts those), so the index is checked explicitly.
+MAX_CHOICE_DIGITS = 6
+
+
+def _parse_choice(text: str) -> int | None:
+    """Index typed by the user, or None when it is not a plain ASCII number."""
+    if not (text.isascii() and text.isdigit() and len(text) <= MAX_CHOICE_DIGITS):
+        return None
+    return int(text)
+
 
 def _drop_fullsearch(session_id: str) -> None:
+    # Supersede the slot before dropping it so a handler still in flight cannot
+    # republish a session the user already finished. Popping (not bumping) also
+    # keeps the registry from growing per key.
+    _session_generations.pop(session_id, None)
     fullsearch_sessions.pop(session_id, None)
     task = fullsearch_timeouts.pop(session_id, None)
     if task:
@@ -291,24 +328,33 @@ def has_fullsearch(event: Event) -> bool:
     return event.get_session_id() in fullsearch_sessions
 
 
-gdfullsearchselect = on_message(Rule(has_fullsearch), priority=100, block=False)
+# priority=1: NoneBot runs lower numbers first, and a selector behind every
+# other matcher is intercepted by any block=True matcher on the same message.
+# Still block=False so ordinary group chat is not swallowed.
+gdfullsearchselect = on_message(Rule(has_fullsearch), priority=1, block=False)
 
 
 async def clear_fullsearch(bot: Bot, event: Event, session_id: str) -> None:
     await asyncio.sleep(SESSION_TIMEOUT)
-    if session_id in fullsearch_sessions:
-        fullsearch_sessions.pop(session_id, None)
-        fullsearch_timeouts.pop(session_id, None)
-        await bot.send(event, "搜索超时，已结束")
+    # Only the task still registered for this slot may clear it. A newer
+    # session may own the slot by now; popping unconditionally used to delete
+    # the live session and send a stray timeout for the old one.
+    if fullsearch_timeouts.get(session_id) is not asyncio.current_task():
+        return
+    fullsearch_sessions.pop(session_id, None)
+    fullsearch_timeouts.pop(session_id, None)
+    _session_generations.pop(session_id, None)
+    await bot.send(event, "搜索超时，已结束")
 
 
 def _arm_timeout(bot: Bot, event: Event, session_id: str) -> None:
     old = fullsearch_timeouts.pop(session_id, None)
     if old:
         old.cancel()
-    fullsearch_timeouts[session_id] = asyncio.create_task(
-        clear_fullsearch(bot, event, session_id)
-    )
+    # Create first, publish second: clear_fullsearch only acts while it is the
+    # task stored here, so the slot never points at a cancelled predecessor.
+    task = asyncio.create_task(clear_fullsearch(bot, event, session_id))
+    fullsearch_timeouts[session_id] = task
 
 
 @gdfullsearch.handle()
@@ -316,8 +362,11 @@ async def handle_gdfullsearch(
     bot: Bot, event: Event, arg: Message = CommandArg()
 ) -> None:
     """直接问 GD 服务器要结果，默认只搜 rated"""
-    _clear_all_sessions(event)
     session_id = event.get_session_id()
+    _clear_all_sessions(event)
+    # Claim a generation before the first await: a slower earlier handler that
+    # returns later must not publish over this one.
+    generation = _begin_session(session_id)
 
     try:
         # 请求和解析都是同步阻塞的，别堵在事件循环上
@@ -326,9 +375,12 @@ async def handle_gdfullsearch(
         )
     except ArgError as e:
         await gdfullsearch.finish(str(e))
-    except Exception as e:
+    except Exception:
+        # Never echo the exception to the user: it can carry upstream HTML or
+        # local paths. The details go to the log only (same rule as the ai
+        # plugin's request handling).
         logger.exception("[gdfullsearch] 搜索失败")
-        await gdfullsearch.finish(f"搜索出错了：{e}")
+        await gdfullsearch.finish("搜索出错了，请稍后再试")
 
     if session is None:
         await gdfullsearch.finish(err)
@@ -338,6 +390,10 @@ async def handle_gdfullsearch(
         only = session.current_levels[0]
         # 这条记录本身就是官方搜索返回的完整数据，直接拿去出图
         await send_result(bot, event, int(only.level_id), only)
+        await gdfullsearch.finish()
+
+    if not _is_latest_session(session_id, generation):
+        logger.debug("[gdfullsearch] 结果已被更新的搜索取代，丢弃")
         await gdfullsearch.finish()
 
     fullsearch_sessions[session_id] = session
@@ -370,15 +426,19 @@ async def handle_fullsearch_choice(bot: Bot, event: Event) -> None:
                 # 线程里抛的「服务不可用」不能变成「到底了」：见 fetch()。
                 ok, msg = False, "搜索服务暂时不可用，等会再试试"
             reply = session.render() if ok else msg
-        _arm_timeout(bot, event, session_id)
+        # Re-arm only while this exact session still owns the slot: a newer
+        # *gdfullsearch may have replaced it while we were fetching, and
+        # re-arming here would cancel the new session's timer instead.
+        if fullsearch_sessions.get(session_id) is session:
+            _arm_timeout(bot, event, session_id)
         await gdfullsearchselect.finish(reply)
 
-    if not choice.isdigit():
+    index = _parse_choice(choice)
+    if index is None:
         # 不是给我们的消息，别吞群聊
         await gdfullsearchselect.finish()
 
     levels = session.current_levels
-    index = int(choice)
     if index < 1 or index > len(levels):
         await gdfullsearchselect.finish(f"请输入 1-{len(levels)} 之间的序号")
 

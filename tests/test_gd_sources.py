@@ -33,8 +33,10 @@ from typing import Any
 import pytest
 from PIL import Image, ImageChops
 
+from tests.test_gdapi import aredl_dict_payload
 from tests.test_gdlevelsearch_entry import RecordingLogger
 from xiaozu_bot.plugins.gdlevelsearch import (
+    aredlapi,
     gddl_store,
     gddlapi,
     iconrender,
@@ -2215,10 +2217,11 @@ class TestPlatapiFacade:
         )
         platapi.fetch(cache_file=str(path))
         assert Platapi.getlevelbyid(falsy) is None
-        assert (
-            Platapi.getlevelbyid("0").name
-            == "Zero Level"
-        )
+        # "0" is the tombstone id: it parses as a number but means "this level
+        # does not exist", so the id parser rejects it. It used to slip through
+        # because the guard was a plain truthiness check (0 is falsy, "0" is
+        # not), and platbatch now drops such rows before publishing anyway.
+        assert Platapi.getlevelbyid("0") is None
 
     def test_getderivedlevels(
         self,
@@ -3908,3 +3911,111 @@ class TestUnratedLevelDataFile:
     def test_index_size_agrees_with_the_tracked_file(self) -> None:
         """import 期 load() 的结果：有重复 id 时 by_id 会比 levels 短"""
         assert len(unratedlevels.by_id) == len(unratedlevels.levels)
+
+
+# ==========================================================================
+# aredlapi 快照落盘
+# ==========================================================================
+# aredl 的行由 tests/test_gdapi.py 的 aredl_dict_payload() 造：14 个键的 schema
+# 在那边已经钉死，字段改名只需要改一处，两边的用例不会各自漂移。
+AREDL_URL = "https://api.aredl.net/v2/api/aredl/levels"
+
+
+def _raise_os_error(*_args: Any, **_kwargs: Any) -> None:
+    """Stand-in for write_json_atomic when the disk is full or read-only."""
+    raise OSError("disk full")
+
+
+def _write_aredl_cache(
+    path: Path, rows: list[dict[str, Any]], age_seconds: float
+) -> None:
+    """Write an AREDL snapshot that was produced age_seconds ago."""
+    payload = {"timestamp": time.time() - age_seconds, "levels": rows}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+@pytest.fixture
+def aredl_workdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Give aredlapi an empty data directory instead of the repo's data/."""
+    workdir = tmp_path / "aredl_data"
+    workdir.mkdir()
+    monkeypatch.setattr(aredlapi, "WORK_FOLDER", workdir)
+    return workdir
+
+
+class TestAredlSnapshotWrite:
+    """The on-disk AREDL snapshot has to survive a crash or a failed write."""
+
+    def test_snapshot_goes_through_the_atomic_helper(
+        self, stub_requests: Any, aredl_workdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refresh must land through write_json_atomic, not a plain open().
+
+        A plain open() truncates the live file before json.dump writes a single
+        byte, so a process killed mid-write leaves a corrupt snapshot and the
+        next start throws the whole chart away and refetches on the startup
+        path. The shared helper writes a sibling temp file and renames it, so a
+        reader only ever sees a complete file.
+        """
+        cache = aredl_workdir / "aredl_levels.json"
+        _write_aredl_cache(
+            cache, [aredl_dict_payload(name="stale")], age_seconds=25 * 3600
+        )
+        stub_requests.get(AREDL_URL, json_data=[aredl_dict_payload(name="fresh")])
+
+        calls: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
+        real_write = aredlapi.write_json_atomic
+
+        def spy(path: Any, payload: Any, **kwargs: Any) -> None:
+            calls.append((Path(path), payload, kwargs))
+            real_write(path, payload, **kwargs)
+
+        monkeypatch.setattr(aredlapi, "write_json_atomic", spy)
+
+        assert [level.name for level in aredlapi.get_aredl_levels()] == ["fresh"]
+
+        assert len(calls) == 1
+        target, payload, kwargs = calls[0]
+        assert target == cache
+        # Same on-disk shape as before the change: {timestamp, levels} at indent 4.
+        assert kwargs.get("indent") == 4
+        assert set(payload) == {"timestamp", "levels"}
+        assert [row["name"] for row in payload["levels"]] == ["fresh"]
+        assert set(payload["levels"][0]) == set(aredl_dict_payload())
+        # The temp file is renamed into place, so nothing else may be left over.
+        assert [entry.name for entry in aredl_workdir.iterdir()] == [cache.name]
+
+    def test_failed_write_keeps_the_previous_snapshot(
+        self, stub_requests: Any, aredl_workdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A raising write must fall back to the cache that is already on disk.
+
+        The atomic helper leaves the old file untouched, so the refresh can keep
+        serving it. Returning the freshly fetched rows instead would desync
+        memory from disk, and letting the OSError escape would make the caller
+        treat the whole source as broken.
+        """
+        cache = aredl_workdir / "aredl_levels.json"
+        _write_aredl_cache(
+            cache, [aredl_dict_payload(name="old-1")], age_seconds=25 * 3600
+        )
+        before = cache.read_bytes()
+        stub_requests.get(AREDL_URL, json_data=[aredl_dict_payload(name="new-1")])
+        monkeypatch.setattr(aredlapi, "write_json_atomic", _raise_os_error)
+
+        levels = aredlapi.get_aredl_levels()
+
+        assert [level.name for level in levels] == ["old-1"]
+        assert cache.read_bytes() == before
+        assert [entry.name for entry in aredl_workdir.iterdir()] == [cache.name]
+
+    def test_failed_write_without_a_snapshot_keeps_the_fetched_rows(
+        self, stub_requests: Any, aredl_workdir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without an old file to fall back to, the fetch still reaches memory."""
+        stub_requests.get(AREDL_URL, json_data=[aredl_dict_payload(name="fresh")])
+        monkeypatch.setattr(aredlapi, "write_json_atomic", _raise_os_error)
+
+        assert [level.name for level in aredlapi.get_aredl_levels()] == ["fresh"]
+        assert not (aredl_workdir / "aredl_levels.json").exists()
+

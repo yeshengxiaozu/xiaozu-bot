@@ -343,6 +343,41 @@ python scripts/run_updater.py tpl
    cp -r xiaozu_bot/plugins/gdlevelsearch/data ~/gd-data-backup
    ```
 
+### 关卡 id 的四种状态（2026-12-01 起）
+
+榜单表格、metadata 缓存、搜索结果和卡片渲染现在共用同一套 id 语义。四处落地点：
+`services/search.py` 的 `TOMBSTONE_LEVEL_ID` / `_coerce_level_id`、`api/platapi.py` 的
+`_plat_id`、`api/nlwapi.py` 的 `_usable_id`、`api/gddl_store.py` 的 `_valid_id`。
+
+| id 取值 | 含义 | 从哪来 | 消费侧怎么处理 |
+|---|---|---|---|
+| `None` / `""` / `"---"` / `See "X"` | 没有 id：表格占位，或指向另一个词条的指针 | 榜单表格里人手写 | 一律当「取不到」：不进搜索、不按 id 查询、不拿去渲染 |
+| `0` | 这关不存在（墓碑） | metadata 缓存会给查不到的关卡写这种行；`platbatch.ID_FIX` 把「还没出 / 已移除」的表格行打成 `"0"` | 快照里**保留**这些行，搜索与查询**必须排除**（`_coerce_level_id` 返回 `None`） |
+| `< 0` | 官方关，没有实体 GD 关卡 id | `platbatch.ID_FIX`（`"Main Level"` → `"-4"`）、`gdapi.OFFICIAL_LEVELS` | 正常参与搜索和渲染；缩略图直接跳过，不发请求 |
+| `> 0` | 真实 GD 关卡 id | 榜单表格、GD 服务器 | 正常使用 |
+
+**硬规则**：**任何新的搜索 / 查询入口都必须先过 `_coerce_level_id`（或对应的
+`_plat_id` / `_usable_id`），不允许直接把 id 交给渲染或 `int()`。** 漏了这一步，
+墓碑行会以 `id = 0` 混进搜索结果；裸 `int()` 则会在一行 `None` / `""` / `"---"` /
+`See "X"` 上抛 `ValueError`，一条脏行就能带走整次搜索。
+
+**表格维护者视角**（`platdiff` 的 id 列，改表不用动代码）：
+
+- `---` = 这关还没出。当占位用，`ID_FIX` 会把它打成 `"0"`，最后由 `batch_process` 丢弃；
+- `See "X"` = 派生词条指向主词条。`platbatch` 先看主词条在不在榜单里，不在就按名字查
+  GDDL 快照兜底（`resolve_see_id_references` → `load_level_name_index`）；两边都找不到
+  时保留原样并记 warning，随后同样被 `batch_process` 丢掉；
+- `Main Level` = 官方关，`ID_FIX` 把它映射成负 id。
+
+这三类写法都归 `updater/jobs/platbatch.py` 管；**只有要给官方关换 id 时才改 `ID_FIX`**。
+`batch_process` 只发布 `_id_number` 解析得出整数的条目，所以 `plat_combined.json` 里
+不会再有 `"0"`、空串或没解析掉的 `See "X"`。
+
+**The Secret Hollow 为什么是 -4**：GDDL 没有这一关，boomlings 也没有它的实体关卡 id，
+所以 `api/gdapi.py` 的 `OFFICIAL_LEVELS[-4]` 是一条手搓的官方记录（`length = 5` 让它按
+platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 id 只是「官方关第 4 个」
+这个槽位，不能拿去查服务器。
+
 ### 已知还没修的坑，出问题先怀疑这几个
 
 - `updater/jobs/sfh.py`（以及 `tpl.py` / `pemonlist.py`）—— 拿到非 200 会静默
@@ -427,6 +462,15 @@ python scripts/run_updater.py tpl
 - **L-15**：`.env.dev.bak` 明文含 bot 凭据的备份，躺在工作目录（已被 `.gitignore` 盖住、未入库）。确认无需保留后删掉，或移出仓库目录。
 - **L-16**：`pyproject` 没启用 ruff `S`（flake8-bandit）规则集，没有任何安全类静态门禁。评估只对新代码生效地引入。
 
+2026-12-01 复核又记下两条（都还没修）：
+
+- **`ai` 的上下文和发出去的文本不一致**：写进 `context_map` 的是原始 `reply`（含 emoji），
+  真正发到群里的却是去掉 emoji 的版本。下一轮把历史回放给模型时，模型看到的是群里
+  从没出现过的 emoji 文本。
+- **`guess` 的认输路径和出题路径没有互斥**：`*guess` / `*guess_giveup` 与 `*guess_start`
+  都会写同一个 `{session}.png`。出题路径已经有 `.prev` 备份可以回滚，认输画框没有 ——
+  两者同时跑会把对方的图覆盖掉。
+
 
 ---
 
@@ -469,6 +513,9 @@ python scripts/run_updater.py tpl
 | `commands/fullsearch.py` / `ratings.py`（复核补） | 翻页协程被取消时锁已经释放，而线程还在改页码，等于没串行 | 线程完成前不返回（`await_thread_completion`），锁跟着线程走 |
 | `guess/__init__.py`（复核补） | 发图失败时答案和 45 秒冷却已经写进去了：群里没人看到题，却在冷却里、答案也换了 | 开题前快照旧状态，发图失败按原 TTL 恢复（没有旧题就删掉这些键） |
 | `render/draw.py`（复核补） | nong 索引只判 JSON 能不能解析，换成合法数组也会替换进来，之后每张卡片 `AttributeError` | 只接受 object，解析或形状不对保留上一份索引 |
+| `ai/__init__.py`（复核补） | 同一会话并发两轮 `*ai` 会互相覆盖上下文：轻则丢一轮历史，重则出现连续两条 `user` | 按会话一把 `asyncio.Lock` 串行（锁带引用计数，归零即从表里删掉）；上下文只在回复非空时才写 |
+| `guess/__init__.py`（复核补） | 出题发图失败时只回滚了答案和冷却，磁盘上的裁剪图已经是新题的，于是「旧答案 + 新图」被配在一起 | 先把旧图备份成 `{session}.png.prev`，发图失败连图一起回滚、成功后删备份；私聊覆盖旧题前显式清掉旧题 |
+| `say/__init__.py`（复核补） | `wait_for` 超时后推理线程恰好在 `abandon()` 之前完成，那份音频既没人发也没人删，永久留在工作目录 | `_TTSJob.abandon()` 看到已经产生的文件就一并删掉；`finish` 与 `abandon` 谁先到都不会留下文件 |
 
 ### 凭据轮换（2026-11-30 已完成）
 
