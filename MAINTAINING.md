@@ -470,23 +470,34 @@ python scripts/run_updater.py tpl
 | `guess/__init__.py`（复核补） | 发图失败时答案和 45 秒冷却已经写进去了：群里没人看到题，却在冷却里、答案也换了 | 开题前快照旧状态，发图失败按原 TTL 恢复（没有旧题就删掉这些键） |
 | `render/draw.py`（复核补） | nong 索引只判 JSON 能不能解析，换成合法数组也会替换进来，之后每张卡片 `AttributeError` | 只接受 object，解析或形状不对保留上一份索引 |
 
+### 凭据轮换（2026-11-30 已完成）
+
+两个 key 都已在服务端重签，新值只写在 `.env`（`.gitignore:223`，未跟踪），远端
+运行环境的 `.env` 同步写了一份同样的。上一轮核对过：新 GDDL key 带 `Authorization`
+返回 200，新 Sheets key 读榜单表格返回 200、不带 key 是 403；旧的 Sheets key 已经
+是 403，确认失效。
+
+以后换 key 会踩的坑记在这里：
+
+- **系统里的同名变量优先于 `.env`**（`load_dotenv(override=False)`）。这次本机就有一条
+  用户级 `GOOGLE_SHEETS_API_KEY`，值是已吊销的旧 key —— `.env` 里写新值也不生效，
+  抓表格直接 403。已删除。换完先确认
+  `[Environment]::GetEnvironmentVariable("<名字>", "User")` 返回 `$null`。
+- GDDL 读接口实测**免鉴权**（`/api/levels`、`/submissions`、`/tags` 不带 key 都返回
+  200），所以 `GDDL_API_KEY` 是可选项，不再打「会 401」的 warning。
+- `scripts/` 下的独立脚本不是 `nb run`，要自己 `_bootstrap.load_env()` 读一次 `.env`，
+  且必须在导入 jobs **之前**（key 是 import 期就进了模块级变量的）。
+
 还没做的：
 
-- **轮换两个 key。** 源码和文档里的副本已删，但 git 历史里仍是明文（GDDL 那把从
-  `8c08e53` 2026-05-12 的第一版就在，Sheets 那把从 `4f045a3` 2026-06-26 起），
-  仓库是公开的，所以两把都按已泄漏处理：先在服务端吊销重签，再决定要不要
-  `git filter-repo` 清理历史。
-  复核时补的两点：
-  - GDDL 读接口实测**免鉴权**（`/api/levels`、`/submissions`、`/tags` 不带 key 都
-    返回 200），所以 `GDDL_API_KEY` 是可选项，不再打「会 401」的 warning；
-  - `scripts/` 下的独立脚本以前完全不读 `.env`（那是 `nb run` 的行为），key 改成
-    环境变量之后 `run_updater.py` 会拿不到。现在 `_bootstrap.load_env()` 在导入
-    jobs 之前读一次，`override=False`：**系统里已有的同名变量优先于 `.env`**，
-    换 key 时两处都要改。
+- **历史清理。** 源码和文档里的 key 副本早已删掉，但 git 历史里仍是明文（GDDL 那把从
+  `8c08e53` 2026-05-12 的第一版就在，Sheets 那把从 `4f045a3` 2026-06-26 起），仓库是
+  公开的，所以两把都按已泄漏处理、也只能靠吊销把损失堵住。真要抹掉历史就一次
+  `git filter-repo`，把两个 key 和下面那个大文件一起算进同一次改写，别分两次
+  force push。
 - **历史里的大文件。** `guess/dist.zip`（57 MB，早期自动截图程序的 PyInstaller 产物，
   零引用）从 `8c08e53` 进过库、`ebf9c10` 才 `git rm --cached` + gitignore；本地那份已删，
-  但 blob 还在历史里，克隆体积不会变小。真要做 `git filter-repo` 时把它和两个 key
-  一起算进同一次改写，别分两次 force push。
+  但 blob 还在历史里，克隆体积不会变小。
 - **L-15 / L-16** 同上一节，没动。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
