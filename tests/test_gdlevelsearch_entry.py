@@ -28,6 +28,7 @@ from tests.conftest import DEFAULT_USER_ID, FakeBot, only_text, run_handler, sen
 from xiaozu_bot.plugins import gdlevelsearch
 from xiaozu_bot.plugins.gdlevelsearch import SearchResult, SearchResults, icons
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
+    GDAPIBlocked,
     GDAPIUnavailable,
     GDLevel,
     GDSongInfo,
@@ -959,13 +960,40 @@ class TestReloadAll:
             ("aredl", gdlevelsearch.aredlapi),
             ("ratedplus", gdlevelsearch.ratedplusapi),
             ("unrated", gdlevelsearch.unratedlevels),
+            ("nong", gdlevelsearch.draw),
         ):
             monkeypatch.setattr(
-                module, "reload", (lambda n: lambda: order.append(n))(name)
+                module, "reload", (lambda n: lambda **kw: order.append(n))(name)
             )
 
         gdlevelsearch.reload_all()
-        assert order == ["nlw", "plat", "aredl", "ratedplus", "unrated"]
+        assert order == ["nlw", "plat", "aredl", "ratedplus", "unrated", "nong"]
+
+    def test_offline_flag_reaches_aredl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """offline=True 时 aredl 必须拿到 allow_network=False，否则管理命令会悄悄联网。"""
+        for module in (
+            gdlevelsearch.gddl_store,
+            gdlevelsearch.nlwapi,
+            gdlevelsearch.platapi,
+            gdlevelsearch.listsapi,
+            gdlevelsearch.ratedplusapi,
+            gdlevelsearch.unratedlevels,
+            gdlevelsearch.draw,
+        ):
+            monkeypatch.setattr(module, "reload", lambda **kw: None)
+
+        seen: dict[str, object] = {}
+        monkeypatch.setattr(
+            gdlevelsearch.aredlapi,
+            "reload",
+            lambda **kw: seen.update(kw),
+        )
+
+        gdlevelsearch.reload_all(offline=True)
+
+        assert seen == {"allow_network": False}
 
     def test_one_broken_source_does_not_stop_the_others(
         self, monkeypatch: pytest.MonkeyPatch
@@ -982,7 +1010,7 @@ class TestReloadAll:
             gdlevelsearch.platapi, "reload", lambda: order.append("plat")
         )
         monkeypatch.setattr(
-            gdlevelsearch.aredlapi, "reload", lambda: order.append("aredl")
+            gdlevelsearch.aredlapi, "reload", lambda **kw: order.append("aredl")
         )
 
         gdlevelsearch.reload_all()  # 不该往外抛
@@ -995,7 +1023,9 @@ class TestReloadAll:
             gdlevelsearch.nlwapi, gdlevelsearch.platapi, gdlevelsearch.aredlapi,
         ):
             monkeypatch.setattr(
-                module, "reload", lambda: (_ for _ in ()).throw(OSError("no file"))
+                module,
+                "reload",
+                lambda **kw: (_ for _ in ()).throw(OSError("no file")),
             )
         assert gdlevelsearch.reload_all() is None
 
@@ -1727,6 +1757,23 @@ class TestHandleGduser:
             gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Nobody"
         )
         assert len(sent_texts(fake_bot)) == 1
+
+    async def test_blocked_user_reports_1005_not_not_found(
+        self, fake_bot: FakeBot, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """1005 is an IP block, not an unknown user; say so instead of lying."""
+        def _blocked(_name: str) -> None:
+            raise GDAPIBlocked("1005")
+
+        monkeypatch.setattr(cmd_gduser, "get_user_by_name", _blocked)
+        await run_handler(
+            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+        )
+
+        texts = sent_texts(fake_bot)
+        assert len(texts) == 1
+        assert "1005" in texts[0]
+        assert "没有找到" not in texts[0]
 
     async def test_minimal_user_gets_the_basic_numbers(
         self, fake_bot: FakeBot, make_group_event: Any, monkeypatch: pytest.MonkeyPatch

@@ -1517,6 +1517,27 @@ class TestGetUserByName:
         stub_requests.post(GD_USERINFO_URL, text="-1")
         assert gdapi.get_user_by_name("Riot") is None
 
+    def test_bare_1005_raises_blocked(self, stub_requests: Any) -> None:
+        """Boomlings answers 1005 when the caller IP is blocked."""
+        stub_requests.post(GD_USERS_URL, text="1005")
+        with pytest.raises(gdapi.GDAPIBlocked):
+            gdapi.get_user_by_name("Riot")
+
+    def test_cloudflare_1005_page_raises_blocked(self, stub_requests: Any) -> None:
+        """Cloudflare block pages must not be parsed as user records."""
+        stub_requests.post(
+            GD_USERS_URL,
+            text="<title>Error 1005 | www.boomlings.com | Cloudflare</title>",
+        )
+        with pytest.raises(gdapi.GDAPIBlocked):
+            gdapi.get_user_by_name("Riot")
+
+    def test_1005_in_username_is_not_a_block(self, stub_requests: Any) -> None:
+        """A valid name containing 1005 must still go through normal parsing."""
+        stub_requests.post(GD_USERS_URL, text="1:player1005:2:1:16:777#9:0:10")
+        stub_requests.post(GD_USERINFO_URL, text=USER_RESPONSE + "#hash")
+        assert gdapi.get_user_by_name("player1005") is not None
+
 
 # ==========================================================================
 # aredlapi
@@ -1825,6 +1846,28 @@ class TestGetAredlLevels:
         saved = json.loads(cache.read_text(encoding="utf-8"))
         assert [lv["name"] for lv in saved["levels"]] == ["stale"]
 
+    def test_shrunk_fetch_does_not_overwrite_the_cache(
+        self, stub_requests: Any, aredl_workdir: Path
+    ) -> None:
+        """上游只回一条而本地有十份时，不能把缓存覆写成这一条。
+
+        publish() 有 MIN_KEEP_RATIO 下限保护，但 aredl 自己写自己的文件，
+        绕过了那套保护；对齐之后才不会再出现「磁盘上只剩 1 条」。
+        """
+        cache = aredl_workdir / "aredl_levels.json"
+        write_cache(
+            cache,
+            [aredl_dict_payload(level_id=i, name=f"old-{i}") for i in range(10)],
+            age_seconds=25 * 3600,
+        )
+        stub_requests.get(AREDL_URL, json_data=[aredl_dict_payload(level_id=0, name="only")])
+
+        levels = aredlapi.get_aredl_levels()
+
+        assert [lv.name for lv in levels] == [f"old-{i}" for i in range(10)]
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        assert len(saved["levels"]) == 10
+
 
 class TestGetAreplLevels:
     def test_fresh_cache_skips_network(
@@ -1868,6 +1911,41 @@ class TestGetAreplLevels:
 
 
 class TestReload:
+    def test_offline_reload_never_touches_the_network(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
+    ) -> None:
+        """`*gdsearch_manage` 的「重载」对用户承诺不抓网络数据。
+
+        缓存过期时 reload() 会自己去抓，所以管理命令必须走 allow_network=False。
+        """
+        write_cache(
+            aredl_workdir / "aredl_levels.json",
+            [aredl_dict_payload(level_id=11)],
+            age_seconds=25 * 3600,
+        )
+        write_cache(
+            aredl_workdir / "arepl_levels.json",
+            [aredl_dict_payload(level_id=22)],
+            age_seconds=25 * 3600,
+        )
+
+        aredlapi.reload(allow_network=False)
+
+        assert stub_requests.calls == []
+        assert [lv.level_id for lv in aredlapi.aredllevels] == [11]
+        assert [lv.level_id for lv in aredlapi.arepllevels] == [22]
+
+    def test_offline_reload_keeps_memory_when_cache_is_missing(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
+    ) -> None:
+        """离线且没有缓存文件时，不能顺手把内存里的数据清空。"""
+        aredlapi.aredllevels[:] = [AREDLLevel(aredl_dict_payload(level_id=7))]
+
+        aredlapi.reload(allow_network=False)
+
+        assert [lv.level_id for lv in aredlapi.aredllevels] == [7]
+        assert stub_requests.calls == []
+
     def test_rebuilds_globals_in_place(
         self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
     ) -> None:

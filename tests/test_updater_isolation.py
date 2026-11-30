@@ -61,7 +61,7 @@ class TestReloadIsolatesPerSource:
 
         monkeypatch.setattr(nlwapi, "reload", boom)
         monkeypatch.setattr(platapi, "reload", lambda: called.append("plat"))
-        monkeypatch.setattr(aredlapi, "reload", lambda: called.append("aredl"))
+        monkeypatch.setattr(aredlapi, "reload", lambda **kw: called.append("aredl"))
 
         gdlevelsearch.reload_all()  # 不该抛
 
@@ -238,7 +238,7 @@ class TestBotWorksWithBrokenData:
 
         monkeypatch.setattr(nlwapi, "reload", boom)
         monkeypatch.setattr(platapi, "reload", lambda: None)
-        monkeypatch.setattr(aredlapi, "reload", lambda: None)
+        monkeypatch.setattr(aredlapi, "reload", lambda **kw: None)
 
         gdlevelsearch.reload_all()  # reload_all 会把每个源的异常吃掉
 
@@ -361,6 +361,56 @@ class TestSchedulerRegistration:
                 },
             )
         ]
+
+    def test_注册失败时启动钩子不抛异常(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """回归：以前这里 raise RuntimeError。
+
+        缺 APScheduler 时 `require()` 已经会让插件加载失败，启动钩子再抛一次
+        只会把「自动更新不可用」升级成「整个 gdlevelsearch 消失」。
+        """
+        from xiaozu_bot.plugins.gdlevelsearch import updater
+
+        monkeypatch.setattr(updater, "register_daily_update_job", lambda: False)
+        monkeypatch.setattr(
+            updater, "register_gddl_snapshot_refresh_job", lambda: False
+        )
+
+        updater._register_daily_update_job_on_startup()
+
+    def test_没有apscheduler时插件仍能加载并注册命令(self) -> None:
+        """回归：require() 是硬依赖时整个插件会静默消失。
+
+        load_plugin 只把 ImportError 记日志，bot 照常起来，用户看到的是
+        「机器人活着但不理我」。用子进程隔离，避免影响本进程已加载的插件。
+        """
+        import subprocess
+        import sys
+
+        script = """
+import sys
+sys.path.insert(0, ".")
+import nonebot
+nonebot.init(driver="~none", command_start={"*"})
+sys.modules["nonebot_plugin_apscheduler"] = None
+nonebot.load_plugin("xiaozu_bot.plugins.gdlevelsearch")
+loaded = [p.name for p in nonebot.get_loaded_plugins()]
+assert "gdlevelsearch" in loaded, loaded
+from nonebot.matcher import matchers
+assert matchers, "no matchers registered"
+print("OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).resolve().parent.parent,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "OK" in proc.stdout
 
     async def test_gddl_快照刷新运行中跳过重复触发(
         self, monkeypatch: pytest.MonkeyPatch,

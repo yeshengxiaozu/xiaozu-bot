@@ -194,6 +194,11 @@ python -m pytest --cov=xiaozu_bot --cov-report=term-missing  # 覆盖率 + 没�
 python -m pip install -e ".[dev]"
 ```
 
+CI 的测试工具版本钉在 `.github/workflows/ci.yml`（pytest / pytest-asyncio /
+pytest-cov），lint 版本钉在 `requirements-lint.txt`（ruff）。它们不会自己跟着
+PyPI 走，所以升级时要先按上面的命令在本地跑一遍，再改钉住的版本号 —— 否则
+「本地绿 = CI 绿」只是碰巧。
+
 ### `nb run` 说找不到 python / `No Python at '"...\python.exe'`
 
 症状（Windows，根目录直接 `nb run`）：
@@ -284,6 +289,8 @@ GDDL 是独立于主流水线的后台任务，快照发布为
 `xiaozu_bot/plugins/gdlevelsearch/data/gddl_levels.json`。它每天凌晨 3 点和主更新
 同时启动（`updater/__init__.py` 里的 `gddl_update_job`），每天 07:00 还会运行
 `gddl_snapshot_refresh_job` 刷新快照；GDDL 失败只上报管理员，不影响主流水线。
+两个 job 都**直写 `data/`**、不走 `data/.staging/`：这份快照比主流水线慢十几分钟，
+走 staging 时永远赶不上那一次 `publish()`，要等下一轮 `clear_staging()` 被删掉。
 快照扫描允许非首页失败：已抓到的页会与旧快照按 ID 合并后发布，失败页记录在
 `failedPages`，`partial` 标记本轮是否为部分成功。`gddlapi.py` 的名称/搜索查询
 会回退到这份快照；按 ID 查询需要显式传 `fallback=True` 才返回降级的
@@ -341,11 +348,11 @@ python scripts/run_updater.py tpl
 - `updater/jobs/sfh.py`（以及 `tpl.py` / `pemonlist.py`）—— 拿到非 200 会静默
   return，不写文件。runner 现在会在任务结束后校验 `OUTPUTS`：没落盘就记
   `MissingOutputError` 并跳过直接下游，但 job 内部的日志仍是排查第一手信息。
-- `nong_index.json` 发布了但没人 reload 它 —— `draw.py` 的 `nong_index` 是 import 期读一次，
-  要等重启 bot 才生效
 
 ### 已经修掉的（别再照着老文档怀疑它们）
 
+- ~~`nong_index.json` 发布了但没人 reload 它~~ —— 现在是 `draw.reload_nong_index()`，
+  挂在 `reload_all()` 的源列表里，每天更新后跟着重载；文件读不到时保留旧索引。
 - ~~单个任务失败就整轮不发布、连 aredl 重载都跳过~~ —— 现在按直接依赖闭包隔离；
   `getmetadata` 按可用上游逐个处理，`platbatch` 保持三个上游全绿的硬门槛。
 - ~~`getmetadata` 写回失败只记日志~~ —— `save_json_file` 现在让异常上抛，
@@ -359,6 +366,14 @@ python scripts/run_updater.py tpl
 `tests/test_updater_isolation.py` 和 `tests/test_updater.py::TestDependencyIsolation`
 专门盯「更新器出事会不会连累 bot、会不会连累互不相关的分支」，删了任何一个
 都等于把对应的坑重新挖开。
+
+### GD 服务器返回 error 1005
+
+`*gduser` 之类的命令直接打 boomlings。若服务器出口 IP / ASN 被 Cloudflare 拦掉，
+响应是 `1005` 或一个带 `Error 1005` 的 HTML 页，而不是 RobTop 的 `key:value`。
+`gdapi._raise_if_blocked()` 会把它抛成 `GDAPIBlocked`，命令明确回「当前 IP 被拦截」，
+不再误报「没有找到对应的用户」。这是网络层封锁，改代码绕不过去：换出口网络或
+等封锁解除才能恢复；只改 UA 没用（空 UA 只是绕过 1020，不解决 1005）。
 
 ---
 
@@ -387,10 +402,25 @@ python scripts/run_updater.py tpl
 | 编号 | 问题 | 为什么还没修 | 详情 |
 |---|---|---|---|
 | C-1 / C-2 | GDDL、Google Sheets 两个 API key 硬编码进源码并进了 Git 历史 | 按「两个 key 没有半分钱」有意保留；但**想把仓库公开前必须先吊销并清理历史** | `AUDIT_REPORT.md` §2.1 |
-| H-5 | 五个模块级内存索引「清空 + 重建」，与并发读线程存在数据竞争（搜索偶发空结果） | 需按 `listsapi` 的路子逐个加 RLock，属结构改动 | §6.1（含对第二节错误方案的更正） |
-| M-9 | GDDL 快照偶尔发布不出去 ——「偶尔新、偶尔是几天前」的玄学 | 03:00 主流水线（~5min）与 20min 的 GDDL 任务竞态，且 `reload_after=False` | §6.3 |
 | L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手 | §6.4 |
-| M-20 | 管理员 / 禁用群 ID 硬编码且重复；**OneBot 数字号在 QQ 适配器下永远匹配不上** | 只跑 OneBot 时是整洁问题，跑 QQ 适配器时是功能失效（禁言群、白名单、500 字豁免全失效） | §6.5 |
+| M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.5 |
+
+「主人」不再写死：`ai` 的清空指令、`say` 的 500 字豁免和 `*say_i` 白名单都改判
+`SUPERUSER`，也就是 `.env` 的 `SUPERUSERS`。现在只跑 QQ 适配器，填 openid 就行；
+哪天又接回 OneBot，再把数字号加进去（`SuperUser` 比的是 `event.get_user_id()`）。
+`.env` 已被 `.gitignore` 盖住，换机器记得自己补。
+
+错误上报的收件人也跟着改成 `SUPERUSERS`（`updater/notify.py`），并补了 `qq:c2c:`
+前缀 —— 原来是裸 openid 交给 `send_private`，QQ 适配器第一步就抛
+`AdapterFeatureUnsupported`，所以「发过通知」只体现在日志里，人从来没收到过。
+
+2026-11-26 复核时关掉了两项：
+
+- **H-5**：`gddl_store` / `nlwapi` / `ratedplusapi` / `unratedlevels` / `aredlapi`
+  都改成「锁外建新表 → 锁内原地替换」，读侧取快照或整体走同一把 `RLock`。
+  原地替换这一点不能改成重新赋值：别的模块可能拿着 `nlwlevels` 这类引用。
+- **M-9**：`updater/jobs/gddl.py` 改为直写 `data/gddl_levels.json` 并
+  `reload_after=True`，不再依赖主流水线的 `publish()`。
 
 两条小项也还没动：
 

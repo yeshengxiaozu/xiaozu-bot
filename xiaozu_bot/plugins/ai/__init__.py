@@ -8,18 +8,19 @@ import httpx
 from nonebot import logger, on_command
 from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.params import CommandArg
+from nonebot.permission import SUPERUSER
 
-from xiaozu_bot.plugins.gdlevelsearch.api.http import async_request
 from xiaozu_bot.utils.adapter_compat import (
     get_context_id,
     get_group_id,
-    get_user_id,
     is_group_event,
     react,
 )
+from xiaozu_bot.utils.http_client import async_request
 
-PROHIBITED_GROUP = [569801410]
-MASTER_ID = 3251605531
+# 不接娱乐功能的生产群（QQ group_openid）。测试环境没有这个群的访问权，
+# 所以照旧写死；joy / say 里各有一份同样的判断。
+PROHIBITED_GROUP = ["81E7771CC0429DD4FE726EC2B0234D0E"]
 
 
 def remove_emoji(text: str) -> str:
@@ -112,20 +113,18 @@ def _evict_idle_sessions() -> None:
     删过（只有管理员手动 clear），跑得久了一直涨。每轮顺便扫一次，成本是
     O(会话数)，比让它无界增长划算。
     """
-    if len(context_map) <= CONTEXT_MAX_SESSIONS:
-        cutoff = time.time() - CONTEXT_IDLE_TTL
-    else:
-        # 会话数超过上限时不再等 TTL，直接按最久没说话的顺序砍到上限
-        cutoff = time.time()
-    stale = [key for key, seen in _last_seen.items() if seen < cutoff]
-    if len(context_map) > CONTEXT_MAX_SESSIONS:
-        by_age = sorted(_last_seen.items(), key=lambda item: item[1])
-        extra = [
-            key
-            for key, _ in by_age[: len(context_map) - CONTEXT_MAX_SESSIONS]
-            if key not in stale
-        ]
-        stale.extend(extra)
+    cutoff = time.time() - CONTEXT_IDLE_TTL
+    stale = {key for key, seen in _last_seen.items() if seen < cutoff}
+
+    # Over the cap, drop least-recently-seen sessions until it fits. Using a
+    # cutoff of "now" here would make every session stale, including the one
+    # whose turn just finished, so keep TTL and cap as separate rules.
+    live = [key for key in context_map if key not in stale]
+    overflow = len(live) - CONTEXT_MAX_SESSIONS
+    if overflow > 0:
+        ordered = sorted(live, key=lambda key: _last_seen.get(key, 0.0))
+        stale.update(ordered[:overflow])
+
     for key in stale:
         context_map.pop(key, None)
         _last_seen.pop(key, None)
@@ -153,7 +152,10 @@ async def handle_ai(
     session_id = get_context_id(event)
 
     # ===== 清空上下文 =====
-    if user_input.lower() in ["clear", "清空"] and get_user_id(event) == str(MASTER_ID):
+    # 主人号原先写死成 QQ 号（3251605531）。QQ 适配器下 get_user_id() 给的是
+    # openid，数字串永远对不上，等于这条命令在 QQ 侧只有主人自己用不了。
+    # 走 nonebot 自己的 SUPERUSER，把「谁是主人」交给 .env 的 SUPERUSERS。
+    if user_input.lower() in ["clear", "清空"] and await SUPERUSER(bot, event):
         context_map.pop(session_id, None)
         _last_seen.pop(session_id, None)
         await ai_cmd.finish("上下文已清空")

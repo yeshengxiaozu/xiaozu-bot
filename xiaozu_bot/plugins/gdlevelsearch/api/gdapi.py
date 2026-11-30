@@ -36,6 +36,22 @@ class GDAPIUnavailable(RuntimeError):
     """Raised when the Geometry Dash level endpoint stays unreachable."""
 
 
+class GDAPIBlocked(GDAPIUnavailable):
+    """Raised when boomlings/Cloudflare rejects the server IP (error 1005)."""
+
+
+def _raise_if_blocked(text: str, endpoint: str) -> None:
+    """Distinguish an IP block from a normal "not found" response."""
+    payload = text.strip()
+    blocked = payload == "1005" or (
+        "1005" in payload and "cloudflare" in payload.lower()
+    )
+    if blocked:
+        raise GDAPIBlocked(
+            f"{endpoint}: GD server blocked this IP (error 1005)"
+        )
+
+
 OFFICIAL_SONG_MAP = {
     -1: ("Practice: Stay Inside Me", "OcularNebula"),
     0: ("Stereo Madness", "Foreverbound"),
@@ -776,6 +792,7 @@ def get_user_info(
         return None
     text = resp.text.strip()
     logger.info(f"get_user_info({user_id}): {text}")
+    _raise_if_blocked(text, f"get_user_info({user_id})")
     return _parse_user_response(text, endpoint=f"get_user_info({user_id})")
 
 def search_user(
@@ -803,6 +820,7 @@ def search_user(
         return None
     text = resp.text.strip()
     logger.info(f"search_user({name}): {text}")
+    _raise_if_blocked(text, f"search_user({name})")
     return _parse_user_response(
         text,
         endpoint=f"search_user({name})",

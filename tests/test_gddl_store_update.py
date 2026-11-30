@@ -131,6 +131,34 @@ def test_refresh_merges_old_data_for_failed_page_by_id(
     assert gddl_store.get_by_id(5)["name"] == "new"
 
 
+def test_failed_page_keeps_old_ids_from_other_id_ranges(tmp_path: Path) -> None:
+    """分页是按名次切的，不是按 id 区间，所以不能用 id // PAGE_SIZE 猜页码。
+
+    这里旧快照里的 id 都不在 failed_pages 对应区间里；按旧的猜法会被全部
+    丢掉，等于一次部分失败就把快照清空。
+    """
+    snapshot_path = tmp_path / "gddl_levels.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "fetchedAt": "old",
+                "levels": [
+                    {"id": 1001, "name": "old high id"},
+                    {"id": 99999, "name": "old sparse id"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merged, retained = gddl_store._merge_old_data_for_failed_pages(
+        [{"id": 1, "name": "new"}], [2], snapshot_path
+    )
+
+    assert retained == 2
+    assert {level["id"] for level in merged} == {1, 1001, 99999}
+
+
 async def test_gddl_store_update_job_refreshes_under_shared_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

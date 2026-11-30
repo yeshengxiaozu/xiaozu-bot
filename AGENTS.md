@@ -29,11 +29,13 @@ OneBot V11 和 QQ 适配器，并从 `pyproject.toml` 加载 `xiaozu_bot/plugins
 命令默认从项目根目录执行：
 
 ```bash
-nb run --reload
 python bot.py
 python scripts/run_updater.py
 python scripts/try_search.py Tartarus
 ```
+
+`nb run --reload` 也可以，但 `nb` 来自 `nb-cli`，不在项目依赖里，需先
+`python -m pip install nb-cli`；没装时用 `python bot.py`。
 
 `python bot.py` 会加载所有插件并启动 bot；加载失败会在启动阶段暴露。`run_updater.py`
 需要网络，并将关卡缓存写入被忽略的 `gdlevelsearch/data/`；`try_search.py` 需要已有缓存，

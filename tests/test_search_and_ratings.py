@@ -536,23 +536,36 @@ class TestResolveLevel:
 
         assert ratings.resolve_level("10565740") == (10565740, None, "")
 
-    def test_exactly_min_id_len_digits_is_treated_as_a_name(
+    def test_exactly_min_id_len_digits_is_treated_as_an_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """判定是 `len > MIN_ID_LEN`，所以 4 位纯数字走的是按名字搜。
+        """判定是 `len >= MIN_ID_LEN`，所以 4 位纯数字也按 id 查。
 
-        GD 上确实存在 4 位数 id 的老关卡，这个边界看起来偏严（见返回值里的说明）。
+        GD 上存在 1000-9999 的合法 id，写成 `>` 会把这些关卡当名字去搜。
         """
         assert ratings.MIN_ID_LEN == 4
-        fake = FakeGddl(by_name=[])
+        fake = FakeGddl(by_id=_gddl_detail(1234, "Old Level"))
         monkeypatch.setattr(ratings, "Gddl", fake)
 
         level_id, name, err = ratings.resolve_level("1234")
 
+        assert (level_id, name, err) == (1234, "Old Level", "")
+        assert fake.id_queries == [1234]
+        assert fake.name_queries == []
+
+    def test_shorter_than_min_id_len_digits_go_to_name_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """3 位纯数字仍然按名字搜：短 id 太少，当名字更可能是本意。"""
+        fake = FakeGddl(by_name=[])
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, _name, err = ratings.resolve_level("123")
+
         assert level_id is None
-        assert fake.name_queries == ["1234"]
+        assert fake.name_queries == ["123"]
         # 走的是「按名字搜、搜不到」这一支，提示里要把用户输的东西回显出来
-        assert "1234" in err
+        assert "123" in err
 
     def test_digits_mixed_with_letters_go_to_name_lookup(
         self, monkeypatch: pytest.MonkeyPatch

@@ -32,7 +32,8 @@ __plugin_meta__ = PluginMetadata(
 
 
 def banned(event: Event):
-    return is_group_event(event) and get_group_id(event) == "569801410"
+    # 与 ai.PROHIBITED_GROUP / say 里的是同一个群（QQ group_openid）。
+    return is_group_event(event) and get_group_id(event) == "81E7771CC0429DD4FE726EC2B0234D0E"
 
 
 def notbanned(event: Event):

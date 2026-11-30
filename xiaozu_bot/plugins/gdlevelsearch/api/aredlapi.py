@@ -1,6 +1,7 @@
 # https://api.aredl.net/v2/docs
 # get /api/aredl/levels/{level_id}
 import json
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -16,6 +17,11 @@ from .http import request as http_request
 # 外网请求超时。不设的话客户端会一直等，
 # 而这个模块在 import 期就会去抓，等于能把 bot 卡死在启动阶段。
 AREDL_TIMEOUT = 15
+
+# Reject a refresh that lost most of its rows. Kept in sync with
+# updater.paths.MIN_KEEP_RATIO; importing that module here would pull in the
+# updater package (and its scheduler setup) from an api module.
+MIN_KEEP_RATIO = 0.5
 
 """get /api/aredl/levels SCHEMA
 [{
@@ -220,6 +226,15 @@ def _load_levels(
         logger.warning(f"[aredlapi] 刷新失败，继续使用过期的 {label} 缓存")
         return cached_levels
     if fetched_levels:
+        # Same guard as updater.paths.publish(): a snapshot that lost most of
+        # its rows is almost always an upstream format change, not a real
+        # shrink. Keep the old file instead of overwriting it with a stub.
+        if cached_levels and len(fetched_levels) < len(cached_levels) * MIN_KEEP_RATIO:
+            logger.error(
+                f"[aredlapi] {label} 新数据只有 {len(fetched_levels)} 条，"
+                f"旧缓存有 {len(cached_levels)} 条，拒绝覆写，继续使用旧缓存"
+            )
+            return cached_levels
         levels_data = [level.to_dict() for level in fetched_levels]
         with path.open("w", encoding="utf-8") as f:
             json.dump({"timestamp": time.time(), "levels": levels_data}, f, indent=4)
@@ -253,47 +268,65 @@ aredl_position_dict: dict[int, AREDLLevel] = {}
 # Commands use it to reject out-of-range input without touching the dict.
 aredl_max_position: int = 0
 
+# The updater reloads these tables on a worker thread while searches read them.
+# New tables are built outside the lock and swapped in place under it; readers
+# take the same lock so they never observe an empty or half-built index.
+_lock = threading.RLock()
 
-def _rebuild_indexes() -> None:
-    """Rebuild the rank indexes in place from aredllevels."""
+
+def _publish(new_aredl: list[AREDLLevel], new_arepl: list[AREDLLevel]) -> None:
+    """Build every index from fresh lists, then swap them in under the lock."""
     global aredl_max_position
 
-    aredl_position_dict.clear()
-    aredl_solo_dict.clear()
-    aredl_two_player_dict.clear()
-    for level in aredllevels:
+    by_id: dict[int, AREDLLevel] = {}
+    positions: dict[int, AREDLLevel] = {}
+    solo: dict[int, AREDLLevel] = {}
+    two_player: dict[int, AREDLLevel] = {}
+    for level in new_aredl:
         # Keep the first entry per position, same tie-break as aredl_dict.
-        aredl_position_dict.setdefault(level.position, level)
-        target = aredl_two_player_dict if level.two_player else aredl_solo_dict
+        by_id.setdefault(level.level_id, level)
+        positions.setdefault(level.position, level)
+        target = two_player if level.two_player else solo
         target.setdefault(level.level_id, level)
-    aredl_max_position = max(aredl_position_dict, default=0)
+    for level in new_arepl:
+        by_id.setdefault(level.level_id, level)
+
+    with _lock:
+        aredllevels[:] = new_aredl
+        arepllevels[:] = new_arepl
+        aredl_dict.clear()
+        aredl_dict.update(by_id)
+        aredl_position_dict.clear()
+        aredl_position_dict.update(positions)
+        aredl_solo_dict.clear()
+        aredl_solo_dict.update(solo)
+        aredl_two_player_dict.clear()
+        aredl_two_player_dict.update(two_player)
+        aredl_max_position = max(positions, default=0)
 
 
-def reload() -> None:
+def reload(allow_network: bool = True) -> None:
     """重新拉取 AREDL / AREPL 数据并重建查询字典。
 
     注意这里必须原地改 list/dict（clear + extend/update）而不是重新赋值：
     别的模块是 `from .aredlapi import aredllevels` 拿走引用的，重新赋值它们看不到。
+    新数据先在局部变量里建好（抓取可能很慢，全程不碰共享状态），再在锁内一次性替换。
+
+    ``allow_network=False`` 只读本地缓存，缓存缺失/损坏时保留内存里的旧数据。
     """
-    new_aredl = get_aredl_levels()
-    new_arepl = get_arepl_levels()
+    if allow_network:
+        new_aredl = get_aredl_levels()
+        new_arepl = get_arepl_levels()
+    else:
+        new_aredl, _ = _load_cached_levels(WORK_FOLDER / "aredl_levels.json")
+        new_arepl, _ = _load_cached_levels(WORK_FOLDER / "arepl_levels.json")
+        # An empty read is not evidence that the chart is empty; keep memory.
+        if not new_aredl:
+            new_aredl = list(aredllevels)
+        if not new_arepl:
+            new_arepl = list(arepllevels)
 
-    aredllevels.clear()
-    aredllevels.extend(new_aredl)
-    arepllevels.clear()
-    arepllevels.extend(new_arepl)
-
-    aredl_dict.clear()
-    for level in aredllevels:
-        if level.level_id not in aredl_dict:
-            aredl_dict[level.level_id] = level
-        # 同关卡保留第一个也就是排位高的，用于兼容2p
-
-    for level in arepllevels:
-        if level.level_id not in aredl_dict:
-            aredl_dict[level.level_id] = level
-
-    _rebuild_indexes()
+    _publish(new_aredl, new_arepl)
 
     logger.info(
         f"[aredlapi] 已加载 {len(aredl_dict)} 条关卡，"
@@ -316,17 +349,9 @@ def load_from_cache_only() -> None:
         logger.warning("[aredlapi] 启动时没读到可用缓存，等后台刷新")
         return
 
-    aredllevels.clear()
-    aredllevels.extend(AREDLLevel(d) for d in aredl_data)
-    arepllevels.clear()
-    arepllevels.extend(AREDLLevel(d) for d in arepl_data)
-
-    aredl_dict.clear()
-    for level in (*aredllevels, *arepllevels):
-        if level.level_id not in aredl_dict:
-            aredl_dict[level.level_id] = level
-
-    _rebuild_indexes()
+    aredl_data_levels = [AREDLLevel(d) for d in aredl_data]
+    arepl_data_levels = [AREDLLevel(d) for d in arepl_data]
+    _publish(aredl_data_levels, arepl_data_levels)
     logger.info(f"[aredlapi] 启动时从缓存载入 {len(aredl_dict)} 条关卡")
 
 
@@ -340,22 +365,23 @@ load_from_cache_only()
 class Aredl:
     @staticmethod
     def getlevelbyid(level_id: int) -> AREDLLevel | None:
-        if level_id in aredl_dict:
-            logger.trace(
-                f"Level ID {level_id} found in aredl_dict as #{aredl_dict[level_id].position}"
-            )
-            return aredl_dict[level_id]
-        return None
+        with _lock:
+            level = aredl_dict.get(level_id)
+        if level is not None:
+            logger.trace(f"Level ID {level_id} found in aredl_dict as #{level.position}")
+        return level
 
     @staticmethod
     def getlevelbyposition(position: int) -> AREDLLevel | None:
         """Look a level up by its AREDL rank (1-based)."""
-        return aredl_position_dict.get(position)
+        with _lock:
+            return aredl_position_dict.get(position)
 
     @staticmethod
     def getmaxposition() -> int:
         """Highest AREDL rank currently loaded; 0 when the list is empty."""
-        return aredl_max_position
+        with _lock:
+            return aredl_max_position
 
     @staticmethod
     def getrankpair(level_id: int) -> tuple[AREDLLevel | None, AREDLLevel | None]:
@@ -364,7 +390,8 @@ class Aredl:
         Either side is None when that version is not on the list. Only the
         AREDL chart feeds these indexes; AREPL entries are unreachable here.
         """
-        return aredl_solo_dict.get(level_id), aredl_two_player_dict.get(level_id)
+        with _lock:
+            return aredl_solo_dict.get(level_id), aredl_two_player_dict.get(level_id)
 
 # 这里原本自己挂了一个 3 点的 scheduled_job，但它是坏的：赋值的是局部变量，
 # 没有 global，抓完数据就丢了，模块全局一直是启动时那份。

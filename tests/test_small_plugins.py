@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import random
 import re
@@ -36,17 +37,25 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import PokeNotifyEvent
 from PIL import Image
 
-from tests.conftest import BOT_SELF_ID, DEFAULT_GROUP_ID, DEFAULT_USER_ID, FakeBot
+from tests.conftest import (
+    BOT_SELF_ID,
+    DEFAULT_GROUP_ID,
+    DEFAULT_USER_ID,
+    SUPERUSER_ID,
+    FakeBot,
+)
 from xiaozu_bot.plugins import ai, guess, joy, jrrp, roulette, say, zhua
 
 # ==========================================================================
 # 公共工具
 # ==========================================================================
 
-#: joy 里 `banned()` 硬编码的被禁群号，say / ai 里也是同一个
-BANNED_GROUP = 569801410
-#: say / ai 里硬编码的“主人”QQ 号
-MASTER_ID = 3251605531
+#: joy / say / ai 里硬编码的“不接娱乐功能”群（QQ group_openid）
+BANNED_GROUP = "81E7771CC0429DD4FE726EC2B0234D0E"
+#: 只差最后一位的另一个群，用来确认判定不是“有群就拦”
+OTHER_GROUP = "81E7771CC0429DD4FE726EC2B0234D0F"
+#: 主人的身份现在来自 `.env` 的 SUPERUSERS，测试里对应 conftest 的 SUPERUSER_ID
+MASTER_ID = int(SUPERUSER_ID)
 
 
 # 驱动 handler 的那几个工具（run_handler / sent_texts / only_text ...）现在住在
@@ -298,20 +307,27 @@ class TestJrrp:
 # joy
 # ==========================================================================
 class TestJoyRules:
-    """joy 里的 banned / notbanned 两个 Rule 判定函数"""
+    """joy 里的 banned / notbanned 两个 Rule 判定函数
 
-    def test_banned_only_matches_the_one_group(self, make_group_event):
-        assert joy.banned(make_group_event(group_id=BANNED_GROUP)) is True
-        assert joy.banned(make_group_event(group_id=BANNED_GROUP + 1)) is False
+    被禁群是 QQ 的 32 位 group_openid，OneBot 事件塞不进这种 group_id，
+    所以这里直接换掉模块里的 get_group_id。
+    """
+
+    def test_banned_only_matches_the_one_group(self, make_group_event, monkeypatch):
+        monkeypatch.setattr(joy, "get_group_id", lambda event: BANNED_GROUP)
+        assert joy.banned(make_group_event()) is True
+        monkeypatch.setattr(joy, "get_group_id", lambda event: OTHER_GROUP)
+        assert joy.banned(make_group_event()) is False
 
     def test_private_chat_is_never_banned(self, make_private_event):
         """banned 先判 isinstance(GroupMessageEvent)，私聊一律放行"""
         assert joy.banned(make_private_event()) is False
         assert joy.notbanned(make_private_event()) is True
 
-    def test_notbanned_is_the_exact_negation(self, make_group_event):
-        for gid in (BANNED_GROUP, BANNED_GROUP + 1):
-            event = make_group_event(group_id=gid)
+    def test_notbanned_is_the_exact_negation(self, make_group_event, monkeypatch):
+        for gid in (BANNED_GROUP, OTHER_GROUP):
+            monkeypatch.setattr(joy, "get_group_id", lambda event, g=gid: g)
+            event = make_group_event()
             assert joy.notbanned(event) is (not joy.banned(event))
 
 
@@ -923,8 +939,11 @@ def no_mlx_audio(monkeypatch):
 class TestSay:
     """*say：文字转语音"""
 
-    async def test_banned_group_gets_only_an_emoji(self, fake_bot, make_group_event):
-        event = make_group_event(group_id=BANNED_GROUP, message_id=3)
+    async def test_banned_group_gets_only_an_emoji(
+        self, fake_bot, make_group_event, monkeypatch
+    ):
+        monkeypatch.setattr(say, "get_group_id", lambda event: BANNED_GROUP)
+        event = make_group_event(message_id=3)
         assert await run_handler(say.say, fake_bot, event, arg="喵") is True
         assert emoji_likes(fake_bot) == [(3, "424")]
         assert sent_messages(fake_bot) == []
@@ -965,6 +984,15 @@ class TestSay:
         event = make_group_event(user_id=MASTER_ID)
         await run_handler(say.say, fake_bot, event, arg="a" * 501)
         assert "send_msg" in fake_bot.called_apis
+
+    async def test_old_hardcoded_qq_number_is_not_privileged_anymore(
+        self, fake_bot, make_group_event
+    ):
+        """3251605531 以前是写死的主人号，现在只看 SUPERUSERS，普通号照样拦。"""
+        event = make_group_event(user_id=3251605531, message_id=9)
+        await run_handler(say.say, fake_bot, event, arg="a" * 501)
+        assert emoji_likes(fake_bot) == [(9, "424")]
+        assert "send_group_msg" not in fake_bot.called_apis
 
     async def test_without_mlx_audio_it_reports_a_failure(
         self, fake_bot, make_group_event, no_mlx_audio
@@ -1053,7 +1081,7 @@ class TestSay:
 
 
 class TestSayInstructed:
-    """*say_i：带音色指令的 TTS，只有白名单里两个人能用"""
+    """*say_i：带音色指令的 TTS，只有 SUPERUSER 能用"""
 
     async def test_unauthorized_user_gets_an_emoji_and_returns(
         self, fake_bot, make_group_event
@@ -1066,11 +1094,18 @@ class TestSayInstructed:
         assert emoji_likes(fake_bot) == [(4, "424")]
         assert sent_messages(fake_bot) == []
 
-    @pytest.mark.parametrize("user_id", [3251605531, 2638056139])
-    async def test_whitelisted_users(
-        self, user_id, fake_bot, make_group_event, fake_mlx_audio
+    async def test_the_old_extra_whitelist_id_is_gone(
+        self, fake_bot, make_group_event
     ):
-        event = make_group_event(user_id=user_id)
+        """2638056139 原来是第二个白名单号，现在已经删掉，只剩 SUPERUSER。"""
+        event = make_group_event(user_id=2638056139, message_id=5)
+        assert (
+            await run_handler(say.say_instructed, fake_bot, event, arg="a b") is False
+        )
+        assert emoji_likes(fake_bot) == [(5, "424")]
+
+    async def test_whitelisted_users(self, fake_bot, make_group_event, fake_mlx_audio):
+        event = make_group_event(user_id=MASTER_ID)
         await run_handler(say.say_instructed, fake_bot, event, arg="指令 正文")
         assert fake_mlx_audio["generate_audio"][0]["instruct"] == "指令"
         assert fake_mlx_audio["generate_audio"][0]["text"] == "正文"
@@ -1162,9 +1197,10 @@ class TestAiPureHelpers:
         assert ai.remove_emoji("纯文本") == "纯文本"
 
     def test_constants_match_what_the_tests_assume(self):
-        """本文件里硬编码的群号/主人号得和插件里的一致，不然下面几十条用例全在测空气"""
+        """本文件里硬编码的群号得和插件里的一致，不然下面几十条用例全在测空气"""
         assert ai.PROHIBITED_GROUP == [BANNED_GROUP]
-        assert ai.MASTER_ID == MASTER_ID
+        # 主人身份走 SUPERUSER，插件里不该再有写死的号
+        assert not hasattr(ai, "MASTER_ID")
         # 改端口、改路径都行，指到外网就不行
         assert ai.API_URL.startswith("http://127.0.0.1")
 
@@ -1186,8 +1222,9 @@ AI_PRIVATE_SESSION = f"ob11:private:{DEFAULT_USER_ID}"
 class TestAiGuards:
     """还没轮到发请求就被挡下来的几条路径"""
 
-    async def test_prohibited_group(self, ai_context, fake_bot, make_group_event):
-        event = make_group_event(group_id=BANNED_GROUP, message_id=2)
+    async def test_banned_group(self, ai_context, fake_bot, make_group_event, monkeypatch):
+        monkeypatch.setattr(ai, "get_group_id", lambda event: BANNED_GROUP)
+        event = make_group_event(message_id=2)
         assert await run_handler(ai.ai_cmd, fake_bot, event, arg="你好") is True
         assert emoji_likes(fake_bot) == [(2, "424")]
         assert sent_messages(fake_bot) == []
@@ -1512,6 +1549,32 @@ class TestAiErrors:
             assert "old" not in ai.context_map
             assert "old" not in ai._last_seen
             assert "fresh" in ai.context_map
+        finally:
+            ai.context_map.clear()
+            ai._last_seen.clear()
+
+    async def test_超出会话上限时只裁掉最旧的而不是全删(self) -> None:
+        """回归：超上限分支以前把 cutoff 设成 time.time()。
+
+        真实调用里 `_last_seen` 的时间戳必然早于回收时刻，于是 `seen < cutoff`
+        对整个表都成立，一次回收会把所有会话（含刚说完话的这个群）清空，
+        表现是每轮都失忆。这里用略早的时间戳复现真实时序，避免浮点相等掩盖问题。
+        """
+        ai.context_map.clear()
+        ai._last_seen.clear()
+        try:
+            now = time.time()
+            for i in range(ai.CONTEXT_MAX_SESSIONS + 20):
+                ai.context_map[f"g{i}"] = []
+                ai._last_seen[f"g{i}"] = now - 1.0 + i * 0.0001
+
+            ai._evict_idle_sessions()
+
+            assert len(ai.context_map) == ai.CONTEXT_MAX_SESSIONS
+            # 最新的会话必须留着，被裁的是最久没说话的那批
+            newest = f"g{ai.CONTEXT_MAX_SESSIONS + 19}"
+            assert newest in ai.context_map
+            assert "g0" not in ai.context_map
         finally:
             ai.context_map.clear()
             ai._last_seen.clear()
@@ -1937,6 +2000,50 @@ class TestGuessStart:
         await run_handler(guess.guess_start_ultra, fake_bot, make_private_event())
         assert (pictures_dir / f"{DEFAULT_USER_ID}.png").exists()
         assert store.hget(guess.ANSWER_KEY, str(DEFAULT_USER_ID)) == "假图 Fake Level"
+
+    async def test_two_concurrent_starts_in_one_group_are_serialized(
+        self, guess_env, fake_bot, make_group_event, monkeypatch
+    ):
+        """同群两人同时出题：检查与写答案必须成对，不能交叉。
+
+        出题中间有好几个 await，谁都能在对方写答案前通过 can_start，
+        后写的那次会覆盖先出的那道题 —— 群里两张题图只有一个答案。
+        """
+        order: list[str] = []
+        finished_texts: list[str | None] = []
+
+        from nonebot.exception import FinishedException
+
+        async def fake_can_start(matcher, event):
+            order.append("check")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def fake_start(bot, size, matcher, event):
+            order.append("start")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def fake_finish(text=None, **kwargs):
+            finished_texts.append(text)
+            raise FinishedException
+
+        monkeypatch.setattr(guess, "can_start", fake_can_start)
+        monkeypatch.setattr(guess, "guessstart", fake_start)
+        monkeypatch.setattr(guess.guess_start, "finish", fake_finish)
+
+        handler = guess.guess_start.handlers[0].call
+        event = make_group_event()
+
+        await asyncio.gather(
+            handler(fake_bot, event), handler(fake_bot, event), return_exceptions=True
+        )
+
+        # 第二个请求在 can_start 之前就被挡掉，不会再出一张图
+        assert order == ["check", "start"]
+        assert guess.OPEN_QUESTION_MESSAGE in finished_texts
+        # 占位必须释放，否则这个群以后都出不了题
+        assert guess.getid(event) not in guess._starting
 
     @staticmethod
     def _empty_bank(monkeypatch, entries: int = 40) -> list:

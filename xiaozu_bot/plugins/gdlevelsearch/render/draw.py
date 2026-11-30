@@ -165,7 +165,12 @@ CARD_BG_COLOR = (28, 28, 28, 220)
 RIGHT_BG_SPACING = 20
 
 # ---------- 配置 ----------
-os.environ["NO_PROXY"] = "history.geometrydash.eu,geometrydash.eu"
+# Append instead of overwrite: the user may already route other hosts through
+# NO_PROXY, and replacing the whole variable silently breaks their setup.
+_no_proxy = os.environ.get("NO_PROXY", "")
+os.environ["NO_PROXY"] = ",".join(
+    filter(None, [_no_proxy, "history.geometrydash.eu,geometrydash.eu"])
+)
 
 # ---------------------------------------------------------------------
 def draw_outlined_text(draw: ImageDraw.ImageDraw, xy: tuple[float, float], text: str, font: ImageFont.FreeTypeFont,
@@ -257,11 +262,28 @@ import json
 # 不该因为一个缓存文件坏了就让整个插件加载失败。
 nong_index: dict = {}
 NONG_PATH = PLUGIN_DIR / "data" / "nong_index.json"
-try:
-    with NONG_PATH.open(encoding="utf-8") as f:
-        nong_index = json.load(f)
-except (OSError, json.JSONDecodeError):
-    logger.warning(f"NONG index not available: {NONG_PATH}")
+
+
+def reload_nong_index() -> None:
+    """Reload the NONG song index from disk.
+
+    The updater rewrites this file daily; without a reload hook the bot keeps
+    the version it read at import time until the next restart.
+    """
+    global nong_index
+    try:
+        with NONG_PATH.open(encoding="utf-8") as f:
+            nong_index = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        logger.warning(f"NONG index not available: {NONG_PATH}")
+
+
+def reload() -> None:
+    """Reload every on-disk asset draw.py caches in memory."""
+    reload_nong_index()
+
+
+reload_nong_index()
 
 T = TypeVar("T")
 
@@ -445,7 +467,9 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
             img.paste(fx_img, (diff_x, diff_y), fx_img)
             draw = ImageDraw.Draw(img)
         except Exception:
-            pass
+            logger.opt(exception=True).warning(
+                f"[draw] featured 特效贴图贴不上，跳过: {data.featured_fx_path}"
+            )
     if diff_icon_img is not None:
         try:
             diff_icon_img = diff_icon_img.resize(diff_target_size, Image.Resampling.LANCZOS)
@@ -470,7 +494,7 @@ def _draw_thumbnail(img: Image.Image, data: LevelRenderData) -> Image.Image:
         try:
             thumb_img = Image.open(io.BytesIO(data.thumb_bytes)).convert("RGBA").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
         except Exception:
-            logger.warning("缂╃暐鍥炬嬁鍒颁簡浣嗚В涓嶅紑锛岄€€鍥炲崰浣嶅浘")
+            logger.warning("缩略图拿到了但解不开，退回占位图")
     if thumb_img is None:
         try:
             thumb_img = Image.open(RES_DIR / "noThumb.png").convert("RGBA").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)

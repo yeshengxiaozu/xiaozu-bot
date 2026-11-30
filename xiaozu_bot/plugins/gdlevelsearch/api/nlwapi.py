@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 from typing import Any
 
@@ -86,6 +87,10 @@ idslevel_dict = {}
 lwlevel_dict = {}
 hdslevel_dict = {}
 
+# 读侧在搜索/出图线程上跑，写侧是 updater 的 reload()。重建必须是
+# 「先在外面把新表建好，再在锁里一次性换掉」，否则读者会看到空表或半张表。
+_lock = threading.RLock()
+
 
 # 数据目录。以前写的是相对当前工作目录的 "xiaozu_bot/plugins/..."，
 # 换个目录启动就读不到；改成相对本文件。
@@ -102,16 +107,18 @@ STALE_AFTER = 7 * 24 * 3600
 
 
 # 抓取逻辑现在统一由 updater/jobs/{nlw,ids,lw,hds}.py 负责，这里只负责读缓存。
-def get_nlw_levels() -> None:
-    """从各路 json 里读数据进内存。
+def _load_sources() -> dict[str, list[Level]]:
+    """从各路 json 里读数据，返回全新的表，不改动正在用的模块级 list。
 
     每个源单独判断存在、单独 try —— 以前是只判断 nlw 一个文件存在就
     无条件打开另外三个，而且四个 json.load 都没有保护：
     任何一个文件损坏或缺失都会让异常冒到插件加载器，
     整个 gdlevelsearch（包括跟这些文件无关的命令）一起下线。
     """
-    for filename, label, cls, target in _SOURCES:
+    built: dict[str, list[Level]] = {label: [] for _, label, _, _ in _SOURCES}
+    for filename, label, cls, _target in _SOURCES:
         path = WORK_FOLDER / filename
+        target = built[label]
         if not path.exists():
             logger.warning(f"[nlwapi] {label} 缓存不存在，跳过: {path}")
             continue
@@ -133,10 +140,11 @@ def get_nlw_levels() -> None:
         timestamp = data.get("timestamp")
         if timestamp and time.time() - timestamp > STALE_AFTER:
             logger.warning(f"{label}本地缓存已经使用超过一周，建议再次fetch获取关卡")
+    return built
 
 
 def _rebuild_dicts() -> None:
-    """按 id 重建四张查询表"""
+    """按 id 重建四张查询表（调用方持锁）"""
     for dct, levels in (
         (nlwlevel_dict, nlwlevels),
         (idslevel_dict, idslevels),
@@ -151,15 +159,17 @@ def _rebuild_dicts() -> None:
 def reload() -> None:
     """重新从本地缓存加载 NLW/IDS/LW/HDS 数据。
 
-    get_nlw_levels() 是往 list 里 append 的，所以必须先 clear，
-    否则每更新一次条目就翻一倍。
-    也正因为要保持 `from .nlwapi import nlwlevels` 那种引用有效，
-    这里全部原地清空而不是重新赋值。
+    新数据先在局部变量里完整读好，再在锁内原地替换模块级 list ——
+    原地替换是因为别的模块可能拿着 `nlwapi.nlwlevels` 的引用；
+    锁则保证读者不会在 clear 和填充之间看到空表或半张表。
     """
-    for levels in (nlwlevels, idslevels, lwlevels, hdslevels):
-        levels.clear()
-    get_nlw_levels()
-    _rebuild_dicts()
+    built = _load_sources()
+    with _lock:
+        nlwlevels[:] = built["NLW"]
+        idslevels[:] = built["IDS"]
+        lwlevels[:] = built["LW"]
+        hdslevels[:] = built["HDS"]
+        _rebuild_dicts()
 
 
 reload()
@@ -170,29 +180,37 @@ class Nlw:
     @staticmethod
     def nlw_query_level(level_id: str | int) -> NLWlevel | None:
         """从NLW表格中查询指定id的关卡"""
-        return nlwlevel_dict.get(level_id)
+        with _lock:
+            return nlwlevel_dict.get(level_id)
 
     @staticmethod
     def ids_query_level(level_id: str | int) -> IDSlevel | None:
         """从IDS表格中查询指定id的关卡"""
-        return idslevel_dict.get(level_id)
+        with _lock:
+            return idslevel_dict.get(level_id)
 
     @staticmethod
     def lw_query_level(level_id: str | int) -> LWlevel | None:
         """从LW表格中查询指定id的关卡"""
-        return lwlevel_dict.get(level_id)
+        with _lock:
+            return lwlevel_dict.get(level_id)
 
     @staticmethod
     def hds_query_level(level_id: str | int) -> HDSlevel | None:
         """从HDS表格中查询指定id的关卡"""
-        return hdslevel_dict.get(level_id)
+        with _lock:
+            return hdslevel_dict.get(level_id)
 
     @staticmethod
     def getlevelbyname(name: str) -> list[Level]:
         """从所有表格中查询指定名称的关卡"""
         levels = []
         normalized = name.strip().lower()
-        for level in (*nlwlevels, *idslevels, *lwlevels, *hdslevels):
+        with _lock:
+            # Iterating a snapshot keeps a concurrent reload from truncating
+            # the four lists mid-loop.
+            candidates = (*nlwlevels, *idslevels, *lwlevels, *hdslevels)
+        for level in candidates:
             if not level or not getattr(level, "name", None):
                 continue
             # The spreadsheets are maintained by hand; a name cell that came

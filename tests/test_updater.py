@@ -3546,12 +3546,23 @@ class TestNotify:
         assert notify._error_key(ValueError("boom")) == "ValueError:boom"
         assert notify._error_key(KeyError("k")) == "KeyError:'k'"
 
+    def test_qq_的裸_openid_要补_c2c_前缀(self) -> None:
+        """原来 ADMIN_ID 是裸 openid，send_private 会直接抛 AdapterFeatureUnsupported，
+        通知永远发不出去 —— 这里把翻译规则钉住。"""
+        openid = "F64625024CCE65B4A389808F50896488"
+        assert notify._private_target(openid, qq=True) == f"qq:c2c:{openid}"
+        # OneBot 是数字号，原样交给 send_private
+        assert notify._private_target("3251605531", qq=False) == "3251605531"
+        # 已经是适配器中立键的不要再套一层
+        assert notify._private_target("qq:dms:42", qq=True) == "qq:dms:42"
+
     async def test_把错误私聊给管理员(self, notify_env: Any) -> None:
         await notify.report_error("数据更新失败", ValueError("boom"), {"job": "nlw"})
 
         assert notify_env.called_apis == ["send_private_msg"]
         api, payload = notify_env.calls[0]
-        assert payload["user_id"] == notify.ADMIN_ID
+        # 收件人来自 SUPERUSERS（conftest 里是 10000），不再有单独的 ADMIN_ID
+        assert payload["user_id"] == "10000"
         # 只认「这条通知说的是哪件事」：标题、异常类型、异常消息、上下文都带上了
         # 就行，模板怎么排版、怎么措辞不管
         msg = payload["message"]
@@ -3645,6 +3656,32 @@ class TestGddlUpdateJob:
             lock.release()
 
         assert called == []
+
+    def test_fetch_直接写正式快照并重载索引(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """03:00 的 GDDL 抓取比主流水线慢十几分钟，走 staging 永远发不出去。
+
+        必须默认写到 data/ 并顺手 reload，否则这 20 分钟白跑、内存索引还是
+        前一天的数据。
+        """
+        calls: list[tuple[tuple, dict]] = []
+
+        def fake_refresh(*args: Any, **kwargs: Any) -> bool:
+            calls.append((args, kwargs))
+            return True
+
+        monkeypatch.setattr(gddl.gddl_store, "refresh", fake_refresh)
+
+        gddl.fetch()
+
+        assert calls == [((), {})]
+
+    def test_fetch_失败时抛错让上层上报(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(gddl.gddl_store, "refresh", lambda *a, **k: False)
+
+        with pytest.raises(RuntimeError):
+            gddl.fetch()
 
 
 class TestDailyUpdateJob:

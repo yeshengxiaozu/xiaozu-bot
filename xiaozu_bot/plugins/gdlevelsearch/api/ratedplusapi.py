@@ -8,6 +8,7 @@ never touches the disk. ``reload()`` re-reads it after the updater publishes.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,11 @@ levels: list[RatedplusLevel] = []
 by_name: dict[str, list[RatedplusLevel]] = {}
 by_id: dict[int, RatedplusLevel] = {}
 
+# The updater reloads this index on a worker thread while searches read it.
+# Build the new tables outside the lock, then swap them in place under it so a
+# reader never sees an empty or half-built index.
+_lock = threading.RLock()
+
 
 def _read_payload(path: Path) -> dict[str, Any] | None:
     """Return the snapshot payload, or None when it is missing or unreadable."""
@@ -85,17 +91,24 @@ def _rebuild(payload: dict[str, Any]) -> int:
         except (AttributeError, KeyError, TypeError, ValueError):
             logger.warning(f"[ratedplus] 有一条数据格式不对，跳过: {row!r}")
 
-    levels[:] = parsed
-    by_name.clear()
-    by_id.clear()
-    for level in levels:
-        by_name.setdefault(level.name.strip().lower(), []).append(level)
-        by_id[level.id] = level
-    return len(levels)
+    fresh_by_name: dict[str, list[RatedplusLevel]] = {}
+    fresh_by_id: dict[int, RatedplusLevel] = {}
+    for level in parsed:
+        fresh_by_name.setdefault(level.name.strip().lower(), []).append(level)
+        fresh_by_id[level.id] = level
+
+    with _lock:
+        levels[:] = parsed
+        by_name.clear()
+        by_name.update(fresh_by_name)
+        by_id.clear()
+        by_id.update(fresh_by_id)
+        return len(levels)
 
 
 def _unrated_count() -> int:
-    return sum(1 for level in levels if not level.rated)
+    with _lock:
+        return sum(1 for level in levels if not level.rated)
 
 
 def load() -> None:
@@ -139,7 +152,8 @@ class Ratedplus:
         key = (name or "").strip().lower()
         if not key:
             return []
-        return list(by_name.get(key, []))
+        with _lock:
+            return list(by_name.get(key, []))
 
     @staticmethod
     def get_position(level_id: int) -> int | None:
@@ -148,5 +162,6 @@ class Ratedplus:
             level_id = int(level_id)
         except (TypeError, ValueError):
             return None
-        level = by_id.get(level_id)
+        with _lock:
+            level = by_id.get(level_id)
         return level.position if level is not None else None

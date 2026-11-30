@@ -6,7 +6,7 @@ from nonebot import on_command
 from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.params import CommandArg
 
-from ..api.gdapi import get_user_by_name
+from ..api.gdapi import GDAPIBlocked, get_user_by_name
 
 gduser = on_command("gduser")
 
@@ -16,7 +16,10 @@ async def handle_gduser(bot: Bot, event: Event, arg: Message = CommandArg()) -> 
     name = arg.extract_plain_text().strip()
     if not name:
         await gduser.finish("请输入想要搜索的用户名")
-    user = await asyncio.to_thread(get_user_by_name, name)
+    try:
+        user = await asyncio.to_thread(get_user_by_name, name)
+    except GDAPIBlocked:
+        await gduser.finish("GD 服务器返回 1005（当前 IP 被拦截），请换网络或稍后再试")
     if user is None:
         await gduser.finish("没有找到对应的用户")
     user_basic_info = f"{user.user_name}\n{user.stars}⭐ {user.moons}🌙 {user.demons_count}👿 {str(user.follower_count) + '👤' if user.follower_count else ''} {str(user.creator_points) + '🔧' if user.creator_points else ''}"

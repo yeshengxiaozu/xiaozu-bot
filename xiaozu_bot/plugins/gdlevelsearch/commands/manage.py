@@ -167,7 +167,7 @@ async def _process_input(event: Event, text: str) -> str | None:
     # 于是「清单是空的」这种最常见的时刻反而重载不了。
     if text in RELOAD_WORDS:
         try:
-            await asyncio.to_thread(reload_all)
+            await asyncio.to_thread(reload_all, offline=True)
         except Exception:
             logger.exception("[gdsearch_manage] 重载本地缓存失败")
             return "重载失败，详情见日志（内存里仍是旧数据）"
