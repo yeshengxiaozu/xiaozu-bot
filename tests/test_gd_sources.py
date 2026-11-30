@@ -1611,6 +1611,8 @@ class TestNlwQueries:
         level = cls(row)
         bucket.append(level)
         dct[level.id] = level
+        # getlevelbyname reads the name index, so refresh it like reload() does.
+        nlwapi._rebuild_dicts()
         return level
 
     def test_query_by_id_per_source(self) -> None:

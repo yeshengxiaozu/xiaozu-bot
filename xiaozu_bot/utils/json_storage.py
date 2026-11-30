@@ -10,6 +10,26 @@ from typing import Any
 
 from nonebot import logger
 
+# Expiry sweep cadence in seconds. Reads enforce expiry for the keys they
+# touch, so the full scan only has to collect garbage periodically.
+_SWEEP_INTERVAL = 1.0
+
+
+def _monotonic() -> float:
+    """Return the duration clock that paces the expiry sweep.
+
+    ``time.monotonic`` measures elapsed time, unlike the wall clock used by
+    ``_exp``. Tests replace the module-level ``time`` name with a stub that
+    only implements ``time()``, so fall back to it.
+    """
+    clock = getattr(time, "monotonic", None)
+    return clock() if clock is not None else time.time()
+
+
+def _is_expired(value: Any, now: float) -> bool:
+    """Report whether a stored value is an expired ``_exp`` wrapper."""
+    return isinstance(value, dict) and "_exp" in value and now >= value["_exp"]
+
 
 def plugin_storage(plugin_file: str | Path, name: str = "storage.json") -> Path:
     """Return a plugin-owned storage path resolved from the plugin file.
@@ -75,6 +95,9 @@ class JsonRedis:
         # stay off in that case so a transient lock cannot be answered by
         # saving an empty snapshot over a file we never managed to read.
         self._write_disabled = False
+        # Monotonic deadline of the next full expiry scan; 0 forces one on the
+        # first read. Reads check the keys they report themselves.
+        self._next_sweep: float = 0.0
         self._load()
 
     def _load(self) -> None:
@@ -150,14 +173,24 @@ class JsonRedis:
             logger.exception(f"[JsonRedis] 写入失败：{self.file_path}")
 
     def _clean_expired(self) -> bool:
-        """Remove expired values and report whether anything was deleted."""
+        """Remove expired values and report whether anything was deleted.
+
+        Reads hide expired values for the keys they report, so this sweep is
+        garbage collection only. Its cost grows with the total key count, so
+        it runs at most once per ``_SWEEP_INTERVAL`` instead of on every read.
+        """
+        started = _monotonic()
+        if started < self._next_sweep:
+            return False
         now = time.time()
-        to_delete = []
-        for key, value in self.data.items():
-            if isinstance(value, dict) and "_exp" in value and now >= value["_exp"]:
-                to_delete.append(key)
+        to_delete = [
+            key for key, value in self.data.items() if _is_expired(value, now)
+        ]
         for key in to_delete:
             del self.data[key]
+        # Arm the deadline only after a complete scan: a scan that raises
+        # (e.g. on a non-numeric ``_exp``) must not be treated as done.
+        self._next_sweep = started + _SWEEP_INTERVAL
         return bool(to_delete)
 
     def get(self, key: str) -> Any | None:
@@ -166,6 +199,9 @@ class JsonRedis:
             self._clean_expired()
             value = self.data.get(key)
             if isinstance(value, dict) and "_exp" in value:
+                if _is_expired(value, time.time()):
+                    # An expired wrapper may linger until the next sweep.
+                    return None
                 return value["_val"]
             return value
 
@@ -274,6 +310,9 @@ class JsonRedis:
             self._clean_expired()
             hash_map = self.data.get(name)
             if isinstance(hash_map, dict):
+                if _is_expired(hash_map, time.time()):
+                    # An expired wrapper may linger until the next sweep.
+                    return None
                 return hash_map.get(key)
             return None
 
@@ -286,7 +325,11 @@ class JsonRedis:
             self._save()
 
     def _as_hash(self, name: str) -> dict[str, Any]:
-        """Return a hash while excluding the internal expiring-value wrapper."""
+        """Return a hash while excluding the internal expiring-value wrapper.
+
+        Wrappers are hidden whether or not their ``_exp`` has passed, so
+        ``hkeys`` / ``hexists`` stay correct between sweeps.
+        """
         value = self.data.get(name)
         if isinstance(value, dict) and "_exp" not in value:
             return value
@@ -308,13 +351,21 @@ class JsonRedis:
         """Return keys matching a glob pattern, like Redis ``KEYS``."""
         with self.lock:
             self._clean_expired()
-            return fnmatch.filter(list(self.data.keys()), pattern)
+            now = time.time()
+            live = [
+                key
+                for key, value in self.data.items()
+                if not _is_expired(value, now)
+            ]
+            return fnmatch.filter(live, pattern)
 
     def exists(self, key: str) -> bool:
         """Return whether a key exists and has not expired."""
         with self.lock:
             self._clean_expired()
-            return key in self.data
+            if key not in self.data:
+                return False
+            return not _is_expired(self.data[key], time.time())
 
     def delete(self, key: str) -> None:
         """Delete a key when it exists."""

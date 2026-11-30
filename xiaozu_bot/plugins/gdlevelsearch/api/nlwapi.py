@@ -87,6 +87,11 @@ idslevel_dict = {}
 lwlevel_dict = {}
 hdslevel_dict = {}
 
+# Exact-name index for getlevelbyname: name.strip().lower() -> levels in
+# concatenation order (nlw, ids, lw, hds). Duplicate names across the four
+# tables are real, so every value is a list that keeps that walk's order.
+namelevel_dict: dict[str, list[Level]] = {}
+
 # 读侧在搜索/出图线程上跑，写侧是 updater 的 reload()。重建必须是
 # 「先在外面把新表建好，再在锁里一次性换掉」，否则读者会看到空表或半张表。
 _lock = threading.RLock()
@@ -144,16 +149,34 @@ def _load_sources() -> dict[str, list[Level]]:
 
 
 def _rebuild_dicts() -> None:
-    """按 id 重建四张查询表（调用方持锁）"""
-    for dct, levels in (
-        (nlwlevel_dict, nlwlevels),
-        (idslevel_dict, idslevels),
-        (lwlevel_dict, lwlevels),
-        (hdslevel_dict, hdslevels),
-    ):
-        dct.clear()
+    """Rebuild the id tables and the exact-name index.
+
+    The fresh index is built first and swapped in place under _lock
+    (re-entrant, so reload() holding it is fine): callers may hold a
+    reference to the module-level dicts, and readers must never observe a
+    half-filled table.
+    """
+    fresh_names: dict[str, list[Level]] = {}
+    for levels in (nlwlevels, idslevels, lwlevels, hdslevels):
         for level in levels:
-            dct[level.id] = level
+            # Same rows the old linear scan skipped. A hand-maintained name
+            # cell may not be a str, so index str(level.name) like it did.
+            if not level or not getattr(level, "name", None):
+                continue
+            fresh_names.setdefault(str(level.name).strip().lower(), []).append(level)
+
+    with _lock:
+        for dct, levels in (
+            (nlwlevel_dict, nlwlevels),
+            (idslevel_dict, idslevels),
+            (lwlevel_dict, lwlevels),
+            (hdslevel_dict, hdslevels),
+        ):
+            dct.clear()
+            for level in levels:
+                dct[level.id] = level
+        namelevel_dict.clear()
+        namelevel_dict.update(fresh_names)
 
 
 def reload() -> None:
@@ -204,20 +227,12 @@ class Nlw:
     @staticmethod
     def getlevelbyname(name: str) -> list[Level]:
         """从所有表格中查询指定名称的关卡"""
-        levels = []
         normalized = name.strip().lower()
         with _lock:
-            # Iterating a snapshot keeps a concurrent reload from truncating
-            # the four lists mid-loop.
-            candidates = (*nlwlevels, *idslevels, *lwlevels, *hdslevels)
-        for level in candidates:
-            if not level or not getattr(level, "name", None):
-                continue
-            # The spreadsheets are maintained by hand; a name cell that came
-            # through as a number must not raise AttributeError here.
-            if str(level.name).strip().lower() == normalized:
-                levels.append(level)
-        return levels
+            # Copy: the indexed list is shared module state, callers own the
+            # result and may mutate it.
+            matches = namelevel_dict.get(normalized)
+            return list(matches) if matches else []
 
     @staticmethod
     def getlevelbyid(level_id: str | int) -> Level | None:

@@ -94,6 +94,30 @@ def _load_font(path: Path, size: int) -> ImageFont.FreeTypeFont:
         except TypeError:  # Pillow < 10.1 的 load_default 不吃 size
             return cast("ImageFont.FreeTypeFont", ImageFont.load_default())
 
+@lru_cache(maxsize=16)
+def _load_static_rgba(path: Path) -> Image.Image | None:
+    """Decode a build-time asset once and share it.
+
+    These files are shipped with the resources and never change at runtime, so
+    re-decoding them on every card is pure waste (left_bg alone is ~18 ms).
+    Callers must treat the result as read-only: paste from it, never into it.
+    """
+    try:
+        return Image.open(path).convert("RGBA")
+    except (OSError, ValueError) as exc:
+        logger.error("[gdlevelsearch.draw] 静态资源读不了 %s: %s", path, exc)
+        return None
+
+
+@lru_cache(maxsize=1)
+def _no_thumb_image(size: tuple[int, int]) -> Image.Image | None:
+    """Pre-scaled placeholder for levels with no thumbnail. Cached read-only."""
+    source = _load_static_rgba(RES_DIR / "noThumb.png")
+    if source is None:
+        return None
+    return source.resize(size, Image.Resampling.LANCZOS)
+
+
 CANVAS_W = 1280
 CANVAS_H = 720
 
@@ -190,7 +214,9 @@ def rounded_image(im: Image.Image, radius: int) -> Image.Image:
     return im
 
 
+@lru_cache(maxsize=4)
 def create_vertical_gradient(size: tuple[int,int], top_color: tuple[int,int,int], bottom_color: tuple[int,int,int]) -> Image.Image:
+    """Build a vertical gradient. Cached: callers must not mutate the result."""
     w, h = size
     grad = Image.new("RGB", (w, h))
     draw_grad = ImageDraw.Draw(grad)
@@ -221,37 +247,57 @@ def wrap_text_by_width(text: str, max_width: int, font: ImageFont.FreeTypeFont) 
     - 单个词超过 max_width 时逐字符拆。max_width 连一个字符都放不下时
       每行只能放一个字符（必然溢出），但不会因此吐出空行。
     """
+    def _width(value: str) -> int:
+        bbox = font.getbbox(value)
+        return bbox[2] - bbox[0]
+
     if not text:
         return []
-    paragraphs = text.split("\n")
+    # Measure each word once and carry a running total. Re-measuring the whole
+    # growing line on every word is quadratic in words, and this ran once per
+    # font size while the sidebar searched for a size that fits. Summing word
+    # widths ignores inter-word kerning, which can move a wrap point by a
+    # pixel or two; the fit check afterwards still runs.
+    space_width = _width(" ")
     result = []
-    for para in paragraphs:
+    for para in text.split("\n"):
         if not para.strip():
             result.append("")
             continue
-        words = para.split(" ")
         current_line = ""
-        for word in words:
-            test_line = f"{current_line} {word}".strip() if current_line else word
-            bbox = font.getbbox(test_line)
-            if bbox[2] - bbox[0] <= max_width:
-                current_line = test_line
-            else:
-                if current_line:
-                    result.append(current_line)
-                if font.getbbox(word)[2] - font.getbbox(word)[0] > max_width:
-                    sub_line = ""
-                    for ch in word:
-                        sub_test = sub_line + ch
-                        if font.getbbox(sub_test)[2] - font.getbbox(sub_test)[0] <= max_width:
-                            sub_line = sub_test
-                        else:
-                            if sub_line:  # 宽度连一个字符都放不下时 sub_line 还是空的，别吐空行
-                                result.append(sub_line)
-                            sub_line = ch
-                    current_line = sub_line
+        current_width = 0
+        for word in para.split(" "):
+            # An empty word contributes nothing once the line is stripped, which
+            # is what collapses runs of spaces.
+            if not word:
+                continue
+            word_width = _width(word)
+            if current_line:
+                joined_width = current_width + space_width + word_width
+                if joined_width <= max_width:
+                    current_line = f"{current_line} {word}"
+                    current_width = joined_width
+                    continue
+                result.append(current_line)
+                current_line = ""
+                current_width = 0
+            if word_width <= max_width:
+                current_line = word
+                current_width = word_width
+                continue
+            # The word alone overflows: fill line by line, one character at a
+            # time, so a pathological token still gets broken somewhere.
+            for ch in word:
+                candidate = current_line + ch
+                candidate_width = _width(candidate)
+                if candidate_width <= max_width:
+                    current_line = candidate
+                    current_width = candidate_width
                 else:
-                    current_line = word
+                    if current_line:  # 宽度连一个字符都放不下时别吐空行
+                        result.append(current_line)
+                    current_line = ch
+                    current_width = _width(ch)
         if current_line:
             result.append(current_line)
     return result
@@ -383,13 +429,14 @@ def _draw_background(data: LevelRenderData) -> Image.Image:
     ImageDraw.Draw(sidebar_mask).rounded_rectangle(_sidebar_rect(), radius=PANEL_RADIUS, fill=255)
 
     left_bg_layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    try:
-        left_bg = Image.open(data.left_bg_path).convert("RGBA")
-        if left_bg.size != (W, H):
-            left_bg = left_bg.resize((W, H), Image.Resampling.LANCZOS)
-        left_bg_layer.paste(left_bg, (0, 0), left_bg)
-    except Exception as e:
-        logger.error("[gdlevelsearch.draw] ERROR: %s", e)
+    left_bg = _load_static_rgba(data.left_bg_path)
+    if left_bg is not None:
+        try:
+            if left_bg.size != (W, H):
+                left_bg = left_bg.resize((W, H), Image.Resampling.LANCZOS)
+            left_bg_layer.paste(left_bg, (0, 0), left_bg)
+        except Exception as e:
+            logger.error("[gdlevelsearch.draw] ERROR: %s", e)
     left_bg_masked = Image.composite(left_bg_layer, Image.new("RGBA", (W, H), (0, 0, 0, 0)), panel_mask)
 
     right_bg_layer = Image.new("RGBA", (W, H), (255, 255, 255, 255))
@@ -457,12 +504,11 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
     y += SPACING_SONG_LINE
     draw_outlined_text(draw, (x, y), data.song_line2, font_small, fill="black", outline="white", outline_width=skillset_outline_width)
 
-    diff_icon_img = None
-    try:
-        diff_icon_img = Image.open(data.diff_icon_path).convert("RGBA")
+    diff_icon_img = _load_static_rgba(data.diff_icon_path)
+    if diff_icon_img is not None:
         orig_w, orig_h = diff_icon_img.size
         diff_target_size = (max(1, int(orig_w)), max(1, int(orig_h)))
-    except Exception:
+    else:
         diff_target_size = (320, 280)
     diff_w, diff_h = diff_target_size
     diff_x = panel[2] - PANEL_PAD - diff_w
@@ -478,8 +524,8 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
                 f"[draw] featured 特效贴图贴不上，跳过: {data.featured_fx_path}"
             )
     if diff_icon_img is not None:
+        # diff_target_size is the icon's own size, so resampling it was a no-op.
         try:
-            diff_icon_img = diff_icon_img.resize(diff_target_size, Image.Resampling.LANCZOS)
             img.paste(diff_icon_img, (diff_x, diff_y), diff_icon_img)
             draw = ImageDraw.Draw(img)
         except Exception:
@@ -503,20 +549,36 @@ def _draw_thumbnail(img: Image.Image, data: LevelRenderData) -> Image.Image:
         except Exception:
             logger.warning("缩略图拿到了但解不开，退回占位图")
     if thumb_img is None:
-        try:
-            thumb_img = Image.open(RES_DIR / "noThumb.png").convert("RGBA").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
-        except Exception:
+        thumb_img = _no_thumb_image((thumb_w, thumb_h))
+        if thumb_img is None:
             thumb_img = Image.new("RGBA", (thumb_w, thumb_h), (220, 220, 220, 255))
 
     thumb_round = rounded_image(thumb_img, THUMB_RADIUS)
-    tshadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(tshadow).rounded_rectangle(
-        [thumb_x + THUMB_SHADOW_OFFSET, thumb_y + THUMB_SHADOW_OFFSET,
-         thumb_x + thumb_w + THUMB_SHADOW_OFFSET, thumb_y + thumb_h + THUMB_SHADOW_OFFSET],
-        radius=THUMB_RADIUS, fill=(0, 0, 0, THUMB_SHADOW_ALPHA),
+    # Blur the shadow inside its own box, in L mode. A full-canvas RGBA blur
+    # costs ~25 ms to soften a 480x270 region that covers ~5% of the canvas,
+    # and it would be blurring four channels instead of one. The pad keeps the
+    # blur from clipping at the crop edge.
+    blur_pad = THUMB_SHADOW_BLUR * 3
+    shadow_size = (thumb_w + blur_pad * 2, thumb_h + blur_pad * 2)
+    shadow_alpha = Image.new("L", shadow_size, 0)
+    ImageDraw.Draw(shadow_alpha).rounded_rectangle(
+        [blur_pad, blur_pad, blur_pad + thumb_w, blur_pad + thumb_h],
+        radius=THUMB_RADIUS, fill=THUMB_SHADOW_ALPHA,
     )
-    tshadow = tshadow.filter(ImageFilter.GaussianBlur(THUMB_SHADOW_BLUR))
-    img = Image.alpha_composite(img, tshadow)
+    shadow_alpha = shadow_alpha.filter(ImageFilter.GaussianBlur(THUMB_SHADOW_BLUR))
+    # Black tile carrying the blurred alpha, pasted into a full-canvas layer so
+    # the result still goes through alpha_composite (paste with a mask would
+    # replace pixels instead of blending them).
+    shadow_tile = Image.merge(
+        "RGBA",
+        (Image.new("L", shadow_size, 0),) * 3 + (shadow_alpha,),
+    )
+    shadow_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    shadow_layer.paste(
+        shadow_tile,
+        (thumb_x + THUMB_SHADOW_OFFSET - blur_pad, thumb_y + THUMB_SHADOW_OFFSET - blur_pad),
+    )
+    img = Image.alpha_composite(img, shadow_layer)
     img.paste(thumb_round, (thumb_x, thumb_y), thumb_round)
     return img
 
@@ -581,9 +643,9 @@ def _draw_sidebar(img: Image.Image, data: LevelRenderData) -> Image.Image:
     bg_height = H - PANEL_BOTTOM_OFFSET - bg_y_top
     img_before_sidebar = img.copy()
 
-    if bg_height > 0:
+    right_bg_img = _load_static_rgba(data.right_bg_path) if bg_height > 0 else None
+    if right_bg_img is not None:
         try:
-            right_bg_img = Image.open(data.right_bg_path).convert("RGBA")
             crop_w = min(right_bg_img.width, sb_w + 1)
             crop_h = min(right_bg_img.height, bg_height + 20)
             cropped = right_bg_img.crop((0, 0, crop_w, crop_h))
