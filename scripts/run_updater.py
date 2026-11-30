@@ -19,14 +19,19 @@ import sys
 import time
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS_DIR))
 
-# 把 gdlevelsearch/ 放进 sys.path，让 updater 变成一个顶层包。
-# 这样就不会去 import gdlevelsearch/__init__.py（那玩意要拉 onebot 适配器和
-# 一堆插件依赖），jobs/ 里那些 `except ImportError: from updater.paths import ...`
-# 的兜底分支也正好是为这个场景写的。
-sys.path.insert(0, str(PLUGIN_DIR))
+# Load the updater through its real package name. Adding gdlevelsearch/ to
+# sys.path and importing a top-level `updater` used to break inside
+# jobs/metadata.py, whose `from ...api.http` needs a package that deep:
+# `updater.jobs.metadata` is only three levels, so the import fails before any
+# job is selected. _bootstrap installs the package shells so the import works
+# without executing gdlevelsearch/__init__.py (which needs the whole bot).
+from _bootstrap import REPO_ROOT, load_gdlevelsearch
+
+PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
+UPDATER_PACKAGE = "xiaozu_bot.plugins.gdlevelsearch.updater"
 
 
 def main() -> int:
@@ -50,8 +55,14 @@ def main() -> int:
 
     import asyncio
 
-    from updater import runner
-    from updater.paths import DATA_DIR, STAGING_DIR, ensure_dirs, publish
+    load_gdlevelsearch()
+    from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+    from xiaozu_bot.plugins.gdlevelsearch.updater.paths import (
+        DATA_DIR,
+        STAGING_DIR,
+        ensure_dirs,
+        publish,
+    )
 
     ensure_dirs()
     started = time.time()

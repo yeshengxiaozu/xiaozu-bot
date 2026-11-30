@@ -988,13 +988,17 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
         is_two_player = getattr(gdlevel, "is_two_player", False) or getattr(gddl_meta, "IsTwoPlayer", False)
         if isinstance(gddl_info, GDDLLevel):
             # this logic is to prevent nine circles display 2p ratings
-            rating_suffix = f"/{round(gddl_info.TwoPlayerRating, 2)}(2p)" if is_two_player and gddl_info.TwoPlayerRating else f"({gddl_info.RatingCount})" if gddl_info.RatingCount else ""
-            enj_suffix = f"/{round(gddl_info.TwoPlayerEnjoyment, 2)}(2p)" if is_two_player and gddl_info.TwoPlayerEnjoyment else f"({gddl_info.EnjoymentCount})" if gddl_info.EnjoymentCount else ""
+            # `is not None`, not truthiness: enjoyment 0 is a real score
+            # (someone rated it zero) and must not render as "no data".
+            two_player_rating = getattr(gddl_info, "TwoPlayerRating", None)
+            two_player_enjoyment = getattr(gddl_info, "TwoPlayerEnjoyment", None)
+            rating_suffix = f"/{round(two_player_rating, 2)}(2p)" if is_two_player and two_player_rating is not None else f"({gddl_info.RatingCount})" if gddl_info.RatingCount else ""
+            enj_suffix = f"/{round(two_player_enjoyment, 2)}(2p)" if is_two_player and two_player_enjoyment is not None else f"({gddl_info.EnjoymentCount})" if gddl_info.EnjoymentCount else ""
         else:
             rating_suffix = ""
             enj_suffix = ""
-        line1 = f"Tier: {round(rating, 2) if rating else 'N/A'}{rating_suffix}"
-        line2 = f"Enj: {round(enjoyment, 2) if enjoyment else 'N/A'}{enj_suffix}"
+        line1 = f"Tier: {round(rating, 2) if rating is not None else 'N/A'}{rating_suffix}"
+        line2 = f"Enj: {round(enjoyment, 2) if enjoyment is not None else 'N/A'}{enj_suffix}"
     else:
         title_text = "No info"
         line1 = "sorry :("

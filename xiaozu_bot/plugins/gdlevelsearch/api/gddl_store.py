@@ -129,6 +129,25 @@ def search_levels(
         return None
 
     result = [level for level in _snapshot() if _matches(level, filters)]
+
+    # Submission counts are not part of the snapshot rows, so a query that
+    # requires a minimum cannot be answered from it. Saying "no answer" is the
+    # only honest reply: returning the unfiltered pool made *dailydemon cache a
+    # level with a handful of submissions, and that answer stuck for the day.
+    minimum_submissions = filters.get("minSubmissionCount")
+    if minimum_submissions is not None:
+        minimum = _number(minimum_submissions)
+        if minimum is None:
+            return None
+        filtered = []
+        for level in result:
+            submissions = _number(level.get("submissionCount"))
+            if submissions is None:
+                return None
+            if submissions >= minimum:
+                filtered.append(level)
+        result = filtered
+
     direction = (sort_direction or "asc").lower()
     if not result:
         return None

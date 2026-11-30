@@ -484,3 +484,37 @@ async def test_qq_channel_image_keeps_channel_multipart_route(tmp_path) -> None:
     assert data["channel_id"] == "channel-1"
     assert data["content"] == "caption"
     assert data["file_image"] == b"channel-image"
+
+
+async def test_meow_in_a_qq_channel_goes_to_the_channel_api() -> None:
+    """频道消息也通过 is_group_event()，但它的 id 是 channel_id。
+
+    以前 handler 一律拼 "qq:group:" + get_group_id()，于是频道 id 被当成
+    group_openid 发给群接口。目标类型必须由 get_group_target() 决定。
+    """
+    from tests.conftest import run_handler
+    from xiaozu_bot.plugins import joy
+
+    bot = RecordingQQBot()
+    channel_event = MessageCreateEvent.model_construct(
+        id="channel-message-1", channel_id="channel-1", guild_id="guild-1"
+    )
+
+    await run_handler(joy.meow, bot, channel_event, arg="")
+
+    assert bot.calls == [("send_to_channel", {"channel_id": "channel-1", "message": "喵"})]
+
+
+async def test_meow_in_a_qq_group_still_uses_the_group_api() -> None:
+    from tests.conftest import run_handler
+    from xiaozu_bot.plugins import joy
+
+    bot = RecordingQQBot()
+    group_event = GroupMessageCreateEvent.model_construct(
+        id="group-message-1", group_openid="group-1"
+    )
+
+    await run_handler(joy.meow, bot, group_event, arg="")
+
+    assert bot.calls[-1][0] == "post_group_messages"
+    assert bot.calls[-1][1]["group_openid"] == "group-1"

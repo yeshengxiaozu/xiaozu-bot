@@ -34,6 +34,17 @@ python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 不再依赖 Redis——持久化改用 `JsonRedis`（`xiaozu_bot/utils/json_storage.py`），数据落在
 各插件的 `data/storage.json`。
 
+## 配置
+
+`.env` 里除了 NoneBot 自己的 `SUPERUSERS`、`COMMAND_START`，还要看用哪些功能：
+
+| 变量 | 缺了会怎样 |
+| --- | --- |
+| `GDDL_API_KEY` | GDDL 在线接口 401，`*gdsearch` / `*gdratings` 的在线查询退化到本地快照（会少 tier 细节），日志有一条 warning |
+| `GOOGLE_SHEETS_API_KEY` | 榜单表格抓取直接报错，`run_updater.py` 里 `tpl` / `pemonlist` / `platdiff` 那几条会失败，其它任务照常发布 |
+
+两个 key 都只在运行时从环境变量读，源码里没有任何回退值。
+
 ## 跑起来
 
 ```bash

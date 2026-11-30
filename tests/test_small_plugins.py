@@ -22,6 +22,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import types
 import wave
@@ -652,23 +653,51 @@ class TestZhuaDescriptions:
         """图库路径必须相对本文件，不能相对 cwd"""
         assert Path(zhua.__file__).resolve().parent / "data" == zhua.DATA_DIR
 
-    async def test_duplicate_stem_is_resolved_by_insertion_order(
-        self, fake_bot, make_group_event, monkeypatch
+    async def test_duplicate_stem_is_resolved_by_file_order(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
     ):
-        """同名不同扩展名时，*show 命中的是 descriptions 里先插入的那个。
+        """同名不同扩展名时，*show 命中的是图库列表里的第一个。
 
-        原来钉的是「按钮卒 正好有 2 份、第一份是 .gif」—— 加图、删图、
-        改扩展名都会把它弄红，可这些都不是行为。这里换成自己造两条重名记录，
-        钉的是「顺序遍历、取第一个匹配」这条规则本身。
+        候选现在以磁盘为准（_available_files 是排序过的），所以同名的
+        .gif 排在 .png 前面，命中的是 .gif —— 钉的是「取第一个匹配」这条
+        规则本身，不是某个具体图片文件。
         """
+        folder = tmp_path / "lib"
+        folder.mkdir()
+        for name in ("重名卒.gif", "重名卒.png"):
+            (folder / name).write_bytes(b"fake image")
+        monkeypatch.setattr(zhua, "DATA_DIR", folder)
         monkeypatch.setattr(
-            zhua, "descriptions", {"重名卒.gif": "先插入的", "重名卒.png": "后插入的"}
+            zhua, "descriptions", {"重名卒.gif": "先排到的", "重名卒.png": "后排到的"}
         )
+
         await run_handler(zhua.show, fake_bot, make_group_event(), arg="重名卒")
 
         message = sent_messages(fake_bot)[0]
         assert image_files(message)[0].endswith("重名卒.gif")
-        assert "先插入的" in message.extract_plain_text()
+        assert "先排到的" in message.extract_plain_text()
+
+    async def test_image_without_description_is_still_callable(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """*zhua 会抽到目录里没写描述的图，并显示它的名字。
+
+        照着这个名字点播必须能拿到同一张图 —— 以前 *show 只遍历
+        descriptions，于是「显示的名字是对的，点播却说名字错误」。
+        """
+        folder = tmp_path / "lib"
+        folder.mkdir()
+        (folder / "没描述卒.png").write_bytes(b"fake image")
+        monkeypatch.setattr(zhua, "DATA_DIR", folder)
+        monkeypatch.setattr(zhua, "descriptions", {})
+
+        assert await run_handler(
+            zhua.show, fake_bot, make_group_event(), arg="没描述卒"
+        ) is True
+
+        message = sent_messages(fake_bot)[0]
+        assert image_files(message)[0].endswith("没描述卒.png")
+        assert "没描述卒" in message.extract_plain_text()
 
 
 class TestZhuaCommand:
@@ -1079,6 +1108,87 @@ class TestSay:
         assert len(fake_mlx_audio["load_model"]) == 1  # 换模型不该让这条红
         assert len(fake_mlx_audio["generate_audio"]) == 2
 
+    @staticmethod
+    def _slow_audio(tmp_path: Path, started: threading.Event,
+                    release: threading.Event, *, name: str = "slow.wav"):
+        """仿 sync_generate_audio：等人放开之后再写一个真 WAV。"""
+        path = tmp_path / name
+
+        def slow(text: str, _instruct: Any, _output_dir: Any) -> str:
+            started.set()
+            assert release.wait(10), "测试没有及时放行推理线程"
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(b"\0\0" * max(1, len(text)))
+            return str(path)
+
+        return path, slow
+
+    async def test_timeout_stops_waiting_but_keeps_the_slot(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """超时只是不再等：名额要等推理真结束才放，迟到的音频要自己删掉。
+
+        以前 wait_for 取消的是"等待"，to_thread 里的推理照跑，信号量却在
+        超时当刻释放 —— 下一句会和旧推理并行，而那份 WAV 没人拿到路径，
+        也就永远留在磁盘上。
+        """
+        started, release = threading.Event(), threading.Event()
+        path, slow = self._slow_audio(tmp_path, started, release)
+        monkeypatch.setattr(say, "sync_generate_audio", slow)
+        monkeypatch.setattr(say, "TTS_TIMEOUT", 0.05)
+
+        assert await run_handler(say.say, fake_bot, make_group_event(), arg="喵") is True
+        assert "超时" in only_text(fake_bot)
+        assert started.wait(2), "推理线程应该已经开始了"
+        assert say._TTS_SEMAPHORE.locked(), "推理没结束就不该放出名额"
+        assert not path.exists()
+
+        release.set()
+        for _ in range(500):
+            if not say._TTS_SEMAPHORE.locked():
+                break
+            await asyncio.sleep(0.01)
+        assert not say._TTS_SEMAPHORE.locked(), "推理结束后名额必须放开"
+        assert not path.exists(), "没人接收的音频必须删掉"
+
+    async def test_second_request_cannot_start_while_the_first_is_inferring(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """并发闸门跟着推理线程走，而不是跟着等待的协程走。"""
+        started, release = threading.Event(), threading.Event()
+        _, slow = self._slow_audio(tmp_path, started, release)
+        order: list[str] = []
+
+        def tracking(text: str, instruct: Any, output_dir: Any) -> str:
+            order.append(text)
+            return slow(text, instruct, output_dir)
+
+        monkeypatch.setattr(say, "sync_generate_audio", tracking)
+
+        first = asyncio.create_task(
+            run_handler(say.say, fake_bot, make_group_event(), arg="一")
+        )
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        second = asyncio.create_task(
+            run_handler(say.say, fake_bot, make_group_event(), arg="二")
+        )
+        await asyncio.sleep(0.05)
+
+        assert order == ["一"], "第一段推理没结束时第二段不能开始"
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+
+        assert order == ["一", "二"]
+        assert not say._TTS_SEMAPHORE.locked()
+
 
 class TestSayInstructed:
     """*say_i：带音色指令的 TTS，只有 SUPERUSER 能用"""
@@ -1429,6 +1539,49 @@ class TestAiContext:
         assert len(ai_context[session]) == 6
 
 
+    async def test_expired_context_is_dropped_before_the_request(
+        self, ai_context, fake_bot, make_group_event, ok
+    ):
+        """30 分钟没人说话就该失忆，哪怕期间没有别的请求触发回收。
+
+        以前先把 _last_seen 刷新成"现在"再读历史，于是这一句被当成活跃会话，
+        上一轮的内容又被发给了模型；回复之后的回收把它删掉，但已经晚了。
+        """
+        session = AI_GROUP_SESSION
+        ai_context[session] = [
+            {"role": "user", "content": "上一轮"},
+            {"role": "assistant", "content": "旧回答"},
+        ]
+        ai._last_seen[session] = time.time() - ai.CONTEXT_IDLE_TTL - 60
+        try:
+            await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="新问题")
+
+            assert request_payload(ok)["messages"] == [
+                {"role": "system", "content": ai.SYSTEM_PROMPT},
+                {"role": "user", "content": "新问题"},
+            ]
+        finally:
+            ai._last_seen.clear()
+
+    async def test_fresh_context_is_still_replayed(
+        self, ai_context, fake_bot, make_group_event, ok
+    ):
+        """没过期的会话照旧带上下文，别把 TTL 当成"每轮都清空"。"""
+        session = AI_GROUP_SESSION
+        ai_context[session] = [{"role": "user", "content": "上一轮"}]
+        ai._last_seen[session] = time.time() - 10
+        try:
+            await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="新问题")
+        finally:
+            ai._last_seen.clear()
+
+        assert [m["content"] for m in request_payload(ok)["messages"]] == [
+            ai.SYSTEM_PROMPT,
+            "上一轮",
+            "新问题",
+        ]
+
+
 class TestAiResponseParsing:
     async def test_message_content_format(
         self, ai_context, fake_bot, make_group_event, stub_httpx, make_httpx_response
@@ -1586,6 +1739,69 @@ class TestAiErrors:
         stub_httpx.post(API_ENDPOINT, make_httpx_response(500))
         await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
         assert ai_context[AI_GROUP_SESSION] == []
+
+class _LogCapture:
+    """接管 ai 模块的 logger，记录每条日志的级别与参数。"""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str, tuple]] = []
+
+    def __getattr__(self, level: str) -> Callable[..., None]:
+        def _log(message: Any = "", *args: Any, **_kwargs: Any) -> None:
+            self.records.append((level, str(message), args))
+
+        return _log
+
+    @property
+    def text(self) -> str:
+        return "\n".join(
+            f"{level} {message} {args}" for level, message, args in self.records
+        )
+
+
+class TestAiLogging:
+    """DEBUG 日志里不能出现聊天原文：日志可能落盘或转发出去。"""
+
+    async def test_debug_log_does_not_echo_the_messages(
+        self,
+        ai_context,
+        fake_bot,
+        make_group_event,
+        stub_httpx,
+        make_httpx_response,
+        monkeypatch,
+    ):
+        capture = _LogCapture()
+        monkeypatch.setattr(ai, "logger", capture)
+        stub_httpx.post(
+            API_ENDPOINT, make_httpx_response(200, json=chat_response("回答"))
+        )
+        ai.context_map[AI_GROUP_SESSION] = [
+            {"role": "user", "content": "HISTORY-SECRET"}
+        ]
+
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="NEW-SECRET")
+
+        assert capture.records, "至少要留一条调试日志"
+        assert "HISTORY-SECRET" not in capture.text
+        assert "NEW-SECRET" not in capture.text
+        # 规模信息还在，排查问题时够用
+        assert any(level == "debug" for level, _, _ in capture.records)
+
+    async def test_error_response_body_is_not_dumped(
+        self, ai_context, fake_bot, make_group_event, stub_httpx,
+        make_httpx_response, monkeypatch,
+    ):
+        capture = _LogCapture()
+        monkeypatch.setattr(ai, "logger", capture)
+        stub_httpx.post(
+            API_ENDPOINT,
+            make_httpx_response(200, text="not json SECRET-BODY"),
+        )
+
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
+
+        assert "SECRET-BODY" not in capture.text
 
 
 # ==========================================================================

@@ -69,7 +69,13 @@ class SheetAPI:
     def get_service():
         api_key = os.getenv("GOOGLE_SHEETS_API_KEY")
         if not api_key:
-            api_key = "***REMOVED***"
+            # No fallback key on purpose: a shared key that silently serves
+            # every deployment hides the missing configuration and gets its
+            # quota drained without anyone noticing. Fail loud instead.
+            raise RuntimeError(
+                "GOOGLE_SHEETS_API_KEY 未配置：榜单表格抓取不可用，"
+                "在 .env 里填上 Google Sheets API key 后重跑"
+            )
         return build("sheets", "v4", developerKey=api_key)
 
     @staticmethod

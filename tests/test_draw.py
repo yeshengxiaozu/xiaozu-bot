@@ -1445,3 +1445,93 @@ class TestLayoutFallbacks:
         img = draw._draw_sidebar(canvas, data)
 
         assert img.size == canvas.size
+
+
+# ==========================================================================
+# enjoyment 0 分
+# ==========================================================================
+class TestEnjoymentZero:
+    """0 分是真实评分，不是"没有数据"。
+
+    以前 line1/line2 用的是真假值判断，0 会走 N/A 分支，卡片分不清
+    "有人评了 0 分"和"没人评"。
+    """
+
+    @staticmethod
+    def _gddl(**overrides: Any) -> Any:
+        payload = {
+            "ID": 123,
+            "Rating": 20.5,
+            "Enjoyment": 0,
+            "Deviation": 1.0,
+            "RatingCount": 10,
+            "EnjoymentCount": 3,
+            "SubmissionCount": 12,
+            "TwoPlayerRating": None,
+            "TwoPlayerEnjoyment": None,
+            "TwoPlayerDeviation": None,
+            "DefaultRating": None,
+            "Showcase": None,
+            "Meta": {
+                "ID": 123,
+                "Name": "Zero Level",
+                "Description": "",
+                "SongID": 456,
+                "Length": 4,
+                "IsTwoPlayer": False,
+                "Difficulty": "Extreme",
+                "Rarity": 4,
+                "PublisherID": None,
+                "UploadedAt": None,
+                "Song": {"ID": 456, "Name": "Song", "Author": "Artist"},
+            },
+        }
+        payload.update(overrides)
+        return GDDLLevel(payload)
+
+    @staticmethod
+    async def _render(monkeypatch: pytest.MonkeyPatch, gddl: Any) -> dict[str, Any]:
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(draw.Gddl, "getlevelbyid", lambda *_args: gddl)
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
+
+        rendered: dict[str, Any] = {}
+
+        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+            rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
+            return Image.new("RGB", (1, 1))
+
+        monkeypatch.setattr(draw, "create_level_image", _fake_create_level_image)
+        await create_image_from_gdlevel(123)
+        return rendered
+
+    async def test_zero_enjoyment_is_printed_not_na(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rendered = await self._render(monkeypatch, self._gddl())
+
+        assert rendered["line2"] == "Enj: 0(3)"
+
+    async def test_missing_enjoyment_is_still_na(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rendered = await self._render(
+            monkeypatch, self._gddl(Enjoyment=None, EnjoymentCount=0)
+        )
+
+        assert rendered["line2"] == "Enj: N/A"
+
+    async def test_zero_two_player_enjoyment_keeps_its_suffix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gddl = self._gddl(TwoPlayerEnjoyment=0, TwoPlayerRating=0)
+        gddl.Meta.IsTwoPlayer = True
+
+        rendered = await self._render(monkeypatch, gddl)
+
+        assert "0/0(2p)" in rendered["line2"]

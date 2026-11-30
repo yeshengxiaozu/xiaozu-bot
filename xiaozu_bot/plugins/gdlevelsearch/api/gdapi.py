@@ -621,14 +621,24 @@ def search_levels_page(
     diff: str | int | None = None,
     demon_filter: int | None = None,
     star: bool | None = None,
+    raise_on_request_error: bool = False,
 ) -> SearchPage:
     """和 search_levels 一样，但把分页信息一起返回。
 
     没有结果（服务器返回 -1）时返回一个空的 SearchPage，不抛异常 ——
     翻页翻过头和搜不到东西，服务器给的都是 -1。
+
+    ``raise_on_request_error=True`` 把「请求重试耗尽」抛成 GDAPIUnavailable，
+    让翻页会话能区分「服务器说这页是空的」和「这次没连上」。不区分的话，
+    一次短暂的网络故障会被缓存成最后一页，用户看到的提示是「已经到底了」。
     """
     return _search_levels(
-        query=query, page=page, diff=diff, demon_filter=demon_filter, star=star
+        query=query,
+        page=page,
+        diff=diff,
+        demon_filter=demon_filter,
+        star=star,
+        raise_on_request_error=raise_on_request_error,
     )
 
 

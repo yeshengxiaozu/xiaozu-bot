@@ -542,7 +542,18 @@ class TestGddlGetSubmissions:
         assert call["url"] == "https://gdladder.com/api/levels/1000/submissions"
         assert call["params"] == {"page": 0, "limit": GDDL_SUBMISSION_LIMIT}
         assert call["timeout"] == 15
-        assert call["headers"]["Authorization"] == f"Bearer {gddlapi.apikey}"
+        # 没有配置 key 时不带这个头（GDDL 会 401，搜索退回本地快照）。
+        assert "Authorization" not in call["headers"]
+
+    def test_configured_key_is_sent_as_bearer(
+        self, stub_requests: Any, make_response: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_requests.get("/submissions", make_response(json_data={}))
+        monkeypatch.setattr(gddlapi, "apikey", "test-key")
+
+        Gddl.getsubmissions(1000)
+
+        assert stub_requests.calls[-1]["headers"]["Authorization"] == "Bearer test-key"
 
     @pytest.mark.parametrize(
         ("page_in", "expected"),

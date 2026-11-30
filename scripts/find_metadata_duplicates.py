@@ -190,23 +190,39 @@ def compute_refs(
     entries: list[Entry],
     source_keys: dict[str, set[tuple[str, str]]],
 ) -> dict[int, list[str]]:
-    """每个 metadata 下标 -> 引用它的数据源简称列表（按数据源顺序）。"""
+    """每个 metadata 下标 -> 引用它的数据源简称列表（按数据源顺序）。
+
+    只遍历**真正加载成功**的数据源。以前按 DATA_SOURCES 五个固定名字直接
+    索引，缺一份源就是 KeyError —— 加载器明明允许缺源，引用分析却不容许。
+    """
     refs: dict[int, list[str]] = {}
     for index, entry in enumerate(entries):
         key = (str(entry.get("name", "")), str(entry.get("creator", "")))
-        used = [SOURCE_SHORT[name] for name in DATA_SOURCES if key in source_keys[name]]
+        used = [
+            SOURCE_SHORT[name] for name in source_keys if key in source_keys[name]
+        ]
         if used:
             refs[index] = used
     return refs
 
 
-def format_refs(refs: dict[int, list[str]], index: int) -> str:
-    """条目的引用标注文本。"""
+def format_refs(
+    refs: dict[int, list[str]], index: int, coverage_complete: bool = True
+) -> str:
+    """条目的引用标注文本。
+
+    有数据源没读到时，"没被引用"只是"在已读到的这几份里没被引用"，不能当成
+    可以删的依据，所以标注成"未覆盖"。
+    """
     used = refs.get(index)
-    return " ".join(used) if used else "无引用"
+    if used:
+        return " ".join(used)
+    return "无引用" if coverage_complete else "未覆盖（有数据源缺失）"
 
 
-def print_entries(items: Group, refs: dict[int, list[str]]) -> None:
+def print_entries(
+    items: Group, refs: dict[int, list[str]], coverage_complete: bool = True
+) -> None:
     """逐条打印：数组下标、id、name、creator、引用数据源（无引用在前）。"""
     for index, entry in sorted(
         items,
@@ -216,7 +232,7 @@ def print_entries(items: Group, refs: dict[int, list[str]]) -> None:
         creator = str(entry.get("creator", "")).replace("\n", " ")
         print(
             f"  [{index}]  id={entry.get('id')}  \"{name}\"  (by {creator})"
-            f"  引用: {format_refs(refs, index)}"
+            f"  引用: {format_refs(refs, index, coverage_complete)}"
         )
 
 
@@ -224,6 +240,7 @@ def write_csv(
     path: Path,
     duplicates: dict[str, Group],
     refs: dict[int, list[str]],
+    coverage_complete: bool = True,
 ) -> None:
     """把全部同名条目导出为 CSV，引用数据源列和 note 列留给人工判断。"""
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -244,7 +261,7 @@ def write_csv(
                         entry.get("id"),
                         entry.get("name"),
                         entry.get("creator"),
-                        format_refs(refs, index),
+                        format_refs(refs, index, coverage_complete),
                         "",
                     ]
                 )
@@ -307,6 +324,18 @@ def main() -> None:
     print(f"文件: {path}")
     print(f"数据目录: {data_dir}")
     source_keys = load_all_sources(data_dir)
+    missing_sources = [name for name in DATA_SOURCES if name not in source_keys]
+    coverage_complete = not missing_sources
+    if missing_sources:
+        print(
+            f"未覆盖来源: {', '.join(missing_sources)}"
+            "（这几份没读到，条目在其中是否被引用无法判断）"
+        )
+    if missing_sources and args.prune:
+        sys.exit(
+            "--prune 需要五个数据源全部可读；缺 "
+            f"{', '.join(missing_sources)} 时删掉的可能是仍在用的条目，已中止且未改动任何文件"
+        )
     refs = compute_refs(all_entries, source_keys)
 
     pairs = [
@@ -333,7 +362,8 @@ def main() -> None:
     )
 
     print(f"共 {len(all_entries)} 条（空 name {len(all_entries) - len(pairs)} 条为预期行为，已忽略）")
-    print(f"被数据源引用: {len(refs)} 条；无引用: {len(unreferenced)} 条（其中 {in_dup} 条在同名组里）")
+    label = "无引用" if coverage_complete else "未覆盖"
+    print(f"被数据源引用: {len(refs)} 条；{label}: {len(unreferenced)} 条（其中 {in_dup} 条在同名组里）")
     per_source = {
         short: sum(1 for used in refs.values() if short in used)
         for short in SOURCE_SHORT.values()
@@ -348,6 +378,8 @@ def main() -> None:
 
     shown = len(unreferenced) if args.limit <= 0 else min(args.limit, len(unreferenced))
     print(f"== 无任何数据源引用的条目（最优先删除候选）: {len(unreferenced)} 条 ==")
+    if not coverage_complete:
+        print("   （有数据源缺失，这些条目只能算「未覆盖」，不能直接当无引用删）")
     for index, entry in unreferenced[:shown]:
         key = name_key(entry)
         marker = f"  [同名{len(groups[key])}组]" if len(groups[key]) > 1 else ""
@@ -360,7 +392,7 @@ def main() -> None:
 
     print(f"== 同名同 id（完全重复，删任意一条即可）: {len(same_id)} 组 ==")
     for _, items in same_id:
-        print_entries(items, refs)
+        print_entries(items, refs, coverage_complete)
     print()
 
     print(
@@ -369,11 +401,11 @@ def main() -> None:
     )
     for key, items in diff_id:
         print(f"「{key}」{len(items)} 条:")
-        print_entries(items, refs)
+        print_entries(items, refs, coverage_complete)
     print()
 
     if args.csv:
-        write_csv(Path(args.csv), duplicates, refs)
+        write_csv(Path(args.csv), duplicates, refs, coverage_complete)
         print(f"已导出: {args.csv}")
 
     if args.prune:

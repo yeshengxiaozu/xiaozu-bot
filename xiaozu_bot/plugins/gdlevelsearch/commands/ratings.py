@@ -107,17 +107,23 @@ def resolve_level(target: str) -> tuple[int | None, str | None, str]:
     """把用户给的关卡名或 id 变成 level_id。
 
     返回 (level_id, 关卡名, 出错时的提示)。
+
+    纯数字有两种可能：关卡 ID，或者一个就叫 "1000" 的关卡名。先按 ID 查
+    （ID 是权威的）；GDDL 里没有这个 ID 时再看名字，这样"没收录的关卡 id"
+    和"名字是数字的关卡"都还能用。MIN_ID_LEN 只是"名字也没找到时，还愿不愿意
+    拿这串数字当 ID 用"的门槛。
     """
-    # MIN_ID_LEN 是"最少几位算 ID"，所以是 >=：GD 有 4 位数的合法 ID
-    # （1000-9999），写成 > 会把它们当关卡名去搜。
-    if len(target) >= MIN_ID_LEN and target.isdigit():
-        level_id = int(target)
-        level = Gddl.getlevelbyid(level_id)
-        name = level.Name if level else None
-        return level_id, name, ""
+    numeric_id = int(target) if target.isdigit() else None
+    if numeric_id is not None:
+        level = Gddl.getlevelbyid(numeric_id)
+        if level is not None:
+            return numeric_id, level.Name, ""
 
     candidates = Gddl.getlevelsbyname(target)
     if candidates is None:
+        if numeric_id is not None and len(target) >= MIN_ID_LEN:
+            # 名字查不了，但这串数字本身还能当 id 用去拉评分
+            return numeric_id, None, ""
         return None, None, "GDDL 那边没响应，等会再试试"
     normalized = target.strip().lower()
     exact = [
@@ -127,6 +133,8 @@ def resolve_level(target: str) -> tuple[int | None, str | None, str]:
     pool = exact or [lv for lv in candidates if lv and getattr(lv, "Name", "")]
 
     if not pool:
+        if numeric_id is not None and len(target) >= MIN_ID_LEN:
+            return numeric_id, None, ""
         return None, None, f"GDDL 上没有找到「{target}」这个关卡"
     if len(pool) == 1:
         return int(pool[0].ID), pool[0].Name, ""
@@ -161,6 +169,9 @@ class RatingsSession:
     pages: dict[int, list[Submission]] = field(default_factory=dict)
     total: int = 0
     total_pages: int = 1
+    # 同一会话的翻页必须串行，理由见 fullsearch.FullSearchSession.lock：
+    # 两次并发「下一页」会各取同一页、各加一次页码，最后指向空页。
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     @property
     def current(self) -> list[Submission]:
@@ -330,9 +341,11 @@ async def handle_ratings_choice(bot: Bot, event: Event) -> None:
 
     if choice in NEXT_WORDS or choice in PREV_WORDS:
         go = session.go_next if choice in NEXT_WORDS else session.go_prev
-        ok, msg = await asyncio.to_thread(go)
+        async with session.lock:
+            ok, msg = await asyncio.to_thread(go)
+            reply = session.render() if ok else msg
         _arm_ratings_timeout(bot, event, session_id)
-        await gdratingsselect.finish(session.render() if ok else msg)
+        await gdratingsselect.finish(reply)
 
     # 其他消息一概不理，别吞群聊
     await gdratingsselect.finish()
