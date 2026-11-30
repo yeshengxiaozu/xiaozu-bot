@@ -488,17 +488,36 @@ python scripts/run_updater.py tpl
 - `scripts/` 下的独立脚本不是 `nb run`，要自己 `_bootstrap.load_env()` 读一次 `.env`，
   且必须在导入 jobs **之前**（key 是 import 期就进了模块级变量的）。
 
+### 历史清理（2026-11-30 已完成）
+
+用 `git-filter-repo` 一次重写了所有 refs，做了三件事：
+
+- `--replace-text` 把两个旧 key 换成 `***REMOVED***`。现在 `git log --all -S` 对两个
+  旧值都是 0 命中。
+- `--path xiaozu_bot/plugins/guess/dist.zip --invert-paths` 删掉 57 MB 的 PyInstaller
+  产物（零引用，`ebf9c10` 之后已不在索引里，blob 却还留在历史）。
+- `--path xiaozu_bot/plugins/guess/data --invert-paths` 和
+  `--path xiaozu_bot/plugins/guess/pictures --invert-paths` 删掉历史里的测试图
+  （1.27 GB + 40 MB）。这两个目录本来就被 `.gitignore` 忽略、由部署机自备，删的只是
+  早期误提交进去的旧副本；当前工作区文件一个没动。
+
+结果：`.git` 从 1.2 GB 降到 23 MB。这一步不只是为了让仓库干净——**如果不删这些图，
+force push 要传 1.13 GiB，GitHub 每次都在 89% 处回 HTTP 408 掐断**；瘦到 22 MiB 后
+一次就过。
+
+代价和边界，换 clone 之前先看：
+
+- **所有 commit hash 都变了。** 别的 clone 要重新 clone，或者
+  `git fetch --prune && git reset --hard origin/main`（工作区别留未提交改动）。
+- `main` 的旧 commit 在 GitHub 上仍可能按 SHA 访问一段时间（unreachable object 缓存），
+  要彻底清除得联系 GitHub Support。仓库没有 fork（0 个），不用管下游副本。
+- `guess/pictures/.gitignore` 那个空占位文件随目录一起被删了；`guess` 插件在需要时
+  自己 `PICTURES_DIR.mkdir(parents=True, exist_ok=True)`，不影响运行。
+
 还没做的：
 
-- **历史清理。** 源码和文档里的 key 副本早已删掉，但 git 历史里仍是明文（GDDL 那把从
-  `8c08e53` 2026-05-12 的第一版就在，Sheets 那把从 `4f045a3` 2026-06-26 起），仓库是
-  公开的，所以两把都按已泄漏处理、也只能靠吊销把损失堵住。真要抹掉历史就一次
-  `git filter-repo`，把两个 key 和下面那个大文件一起算进同一次改写，别分两次
-  force push。
-- **历史里的大文件。** `guess/dist.zip`（57 MB，早期自动截图程序的 PyInstaller 产物，
-  零引用）从 `8c08e53` 进过库、`ebf9c10` 才 `git rm --cached` + gitignore；本地那份已删，
-  但 blob 还在历史里，克隆体积不会变小。
-- **L-15 / L-16** 同上一节，没动。
+- **L-15 / L-16** 同上一节，没动。其中 L-15 的 `.env.dev.bak` 只在本机工作目录里
+  （未入库），内容只有 `LOG_LEVEL` / 旧 `SUPERUSERS` / 空 `QQ_BOTS`，没有凭据。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
 手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照
