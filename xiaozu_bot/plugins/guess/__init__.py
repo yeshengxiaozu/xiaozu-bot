@@ -372,7 +372,21 @@ async def guessstart(
         _crop_and_save, image_path, crop_width, crop_height, cropped_path
     )
 
-    r.set(f"{COOLDOWN_PREFIX}{session_id}", answer, ex=45)
+    # Whatever was registered before this round has to come back if the image
+    # never reaches the group: a send failure would otherwise leave a question
+    # nobody saw, plus a 45s cooldown that blocks the next *guess_start.
+    # Private chats allow replacing an open question, so the old answer may be
+    # a real one and is restored rather than dropped.
+    cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+    previous = {
+        "cooldown": r.get(cooldown_key),
+        "cooldown_ttl": r.ttl(cooldown_key),
+        ANSWER_KEY: r.hget(ANSWER_KEY, session_id),
+        ANSWER_POSITION_KEY: r.hget(ANSWER_POSITION_KEY, session_id),
+        ANSWER_ORI_KEY: r.hget(ANSWER_ORI_KEY, session_id),
+    }
+
+    r.set(cooldown_key, answer, ex=45)
     r.hset(ANSWER_KEY, session_id, answer)
     r.hset(
         ANSWER_POSITION_KEY,
@@ -381,14 +395,40 @@ async def guessstart(
     )
     r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
 
-    await send_image(
-        bot,
-        event,
-        cropped_path,
-        after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
-        at_sender=True,
-        keyboard=GUESS_KEYBOARD,
-    )
+    try:
+        await send_image(
+            bot,
+            event,
+            cropped_path,
+            after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
+            at_sender=True,
+            keyboard=GUESS_KEYBOARD,
+        )
+    except BaseException:
+        _restore_guess_state(session_id, previous)
+        raise
+
+
+def _restore_guess_state(session_id: str, previous: dict) -> None:
+    """把开题前的答案/冷却放回去（send_image 失败时用）。"""
+    try:
+        for name in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY):
+            value = previous.get(name)
+            if isinstance(value, str):
+                r.hset(name, session_id, value)
+            else:
+                r.hdel(name, session_id)
+        cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+        ttl = previous.get("cooldown_ttl")
+        value = previous.get("cooldown")
+        if isinstance(value, str) and isinstance(ttl, int) and ttl > 0:
+            r.set(cooldown_key, value, ex=ttl)
+        elif isinstance(value, str) and ttl == -1:
+            r.set(cooldown_key, value)
+        else:
+            r.delete(cooldown_key)
+    except Exception:
+        logger.exception("guess: 恢复开题前的状态失败")
 
 
 def _guess_start_handler(matcher: Matcher, size: tuple[int, int]):

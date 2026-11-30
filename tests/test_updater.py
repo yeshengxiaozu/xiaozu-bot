@@ -95,7 +95,10 @@ def _snapshot(tag: str, name: str = "nlw_levels.json") -> str:
     JSON instead of placeholder strings.
     """
     if name == "nong_index.json":
-        return json.dumps({str(index + 1): tag for index in range(2)})
+        # Values are song objects, not scalars: publish() now refuses to count
+        # a mapping whose values are not objects (that shape is a parse
+        # accident, and counting it would let a broken file replace a good one).
+        return json.dumps({str(index + 1): {"tag": tag} for index in range(2)})
     return json.dumps({"levels": [{"id": 1, "tag": tag}]})
 
 
@@ -106,7 +109,8 @@ def _tag(path: Path) -> str:
         return payload[0]["tag"]
     if "levels" in payload:
         return payload["levels"][0]["tag"]
-    return next(iter(payload.values()))
+    value = next(iter(payload.values()))
+    return value["tag"] if isinstance(value, dict) else value
 
 
 class FakeClock:
@@ -326,13 +330,47 @@ class TestPaths:
     def test_publish_映射表变大照常发布(
         self, data_dirs: SimpleNamespace
     ) -> None:
-        (data_dirs.data / "nong_index.json").write_text('{"1": "a"}', encoding="utf-8")
+        (data_dirs.data / "nong_index.json").write_text(
+            '{"1": {"id": 1}}', encoding="utf-8"
+        )
         (data_dirs.staging / "nong_index.json").write_text(
-            '{"1": "a", "2": "b"}', encoding="utf-8"
+            '{"1": {"id": 1}, "2": {"id": 2}}', encoding="utf-8"
         )
 
         assert paths.publish() == ["nong_index.json"]
-        assert _read_json(data_dirs.data / "nong_index.json") == {"1": "a", "2": "b"}
+        assert _read_json(data_dirs.data / "nong_index.json") == {
+            "1": {"id": 1},
+            "2": {"id": 2},
+        }
+
+    def test_单个文件替换失败不影响其它文件(
+        self, data_dirs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Windows 上文件被占用时 os.replace 会 EPERM。
+
+        以前这条异常会直接从 publish() 冒出去，整个批次停在那一个文件上，
+        后面的合格快照一个都发不出去。
+        """
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            _snapshot("NEW"), encoding="utf-8"
+        )
+        (data_dirs.staging / "idl.json").write_text(
+            _snapshot("NEW-IDL"), encoding="utf-8"
+        )
+
+        real_replace = paths.os.replace
+
+        def flaky(src: Any, dst: Any) -> None:
+            if Path(dst).name == "nlw_levels.json":
+                raise PermissionError("被别的进程占着")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(paths.os, "replace", flaky)
+
+        assert paths.publish() == ["idl.json"]
+        assert not (data_dirs.data / "nlw_levels.json").exists()
+        assert (data_dirs.staging / "nlw_levels.json").exists()
+        assert _tag(data_dirs.data / "idl.json") == "NEW-IDL"
 
     def test_publish_没有旧文件时不看条数(
         self, data_dirs: SimpleNamespace
@@ -739,6 +777,39 @@ class TestDependencyIsolation:
         assert _tag(data_dirs.data / "idl.json") == "OLD"
         assert (data_dirs.data / "nlw_levels.json").exists()
         assert runner.load_last_run()["failed"] == result["failed"]
+
+    async def test_发布被拒绝的闭包要进失败列表(
+        self,
+        data_dirs: SimpleNamespace,
+        fresh_lock: asyncio.Lock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """任务"成功"但文件被发布器拒了，也必须算这一轮失败。
+
+        以前只有 publish() 里一行 error 日志，`*gdsearch_status` 里这一轮
+        仍然显示全部成功，而线上其实还是旧快照。
+        """
+
+        def job_truncated() -> None:
+            paths.staged("nlw_levels.json").write_text("{半截", encoding="utf-8")
+
+        _install_jobs(
+            monkeypatch,
+            {"nlw": job_truncated},
+            outputs={"nlw": ("nlw_levels.json",)},
+        )
+
+        result = await runner.run_all_async()
+
+        assert "nlw" in result["success"]
+        assert "nlw_levels.json" not in result["published"]
+        assert {
+            "job": "publish:nlw_levels.json",
+            "error": "staged output was rejected by publish()",
+            "type": "PublishRejected",
+        } in result["failed"]
+        assert runner.load_last_run()["failed"] == result["failed"]
+        assert not (data_dirs.data / "nlw_levels.json").exists()
 
     async def test_platdiff_失败时_platbatch_被跳过但其它分支照常发布(
         self,

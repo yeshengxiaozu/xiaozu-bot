@@ -71,6 +71,10 @@ class JsonRedis:
         self.file_path = Path(file_path)
         self.lock = threading.Lock()
         self.data: dict[str, Any] = {}
+        # Set when the file exists but could not be read or moved aside. Writes
+        # stay off in that case so a transient lock cannot be answered by
+        # saving an empty snapshot over a file we never managed to read.
+        self._write_disabled = False
         self._load()
 
     def _load(self) -> None:
@@ -80,8 +84,10 @@ class JsonRedis:
         not an object) are moved aside with a ``.broken`` suffix and the store
         starts empty, so one damaged plugin file cannot stop the bot. An
         *unreadable* file (``OSError``: locked, permission, transient I/O) is
-        not corruption: starting empty there would let the next save overwrite
-        a snapshot we never managed to read, so the error propagates instead.
+        not corruption and must not be replaced by an empty snapshot, so the
+        store keeps running with writes disabled instead of raising: raising
+        here fails plugin import, which is the outage this class exists to
+        avoid.
         """
         if not (self.file_path.exists() and self.file_path.stat().st_size > 0):
             self.data = {}
@@ -98,8 +104,12 @@ class JsonRedis:
             self._quarantine("not valid JSON")
             return
         except OSError:
-            logger.exception(f"[JsonRedis] 存储文件读不了：{self.file_path}")
-            raise
+            self._write_disabled = True
+            self.data = {}
+            logger.exception(
+                f"[JsonRedis] 存储文件读不了，本次运行只读不写：{self.file_path}"
+            )
+            return
 
         if not isinstance(payload, dict):
             self._quarantine(f"top-level {type(payload).__name__} is not an object")
@@ -125,11 +135,15 @@ class JsonRedis:
                 f"[JsonRedis] 存储文件不可用（{reason}），已挪到 {broken}，从空的开始"
             )
         except OSError:
-            logger.exception("[JsonRedis] 连坏文件都挪不走")
+            self._write_disabled = True
+            logger.exception("[JsonRedis] 连坏文件都挪不走，本次运行只读不写")
         self.data = {}
 
     def _save(self) -> None:
         """Persist a complete snapshot through an atomic same-filesystem replace."""
+        if self._write_disabled:
+            logger.error(f"[JsonRedis] 已禁止写入（文件读不了或隔离失败）：{self.file_path}")
+            return
         try:
             write_json_atomic(self.file_path, self.data, indent=4)
         except OSError:

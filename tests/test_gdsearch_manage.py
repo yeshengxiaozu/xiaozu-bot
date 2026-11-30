@@ -131,13 +131,21 @@ class TestGdsearchManage:
         unrelated = paths.staged("plat_combined.json")
         unrelated.write_text('{"levels": [{"id": 9}]}', encoding="utf-8")
 
-        def fake_main(sources=None) -> dict:
+        seen_kwargs: dict = {}
+
+        def fake_main(sources=None, **kwargs) -> dict:
+            seen_kwargs.update(kwargs)
             paths.staged("nlw_levels.json").write_text(
                 '{"levels": [{"id": 1, "tag": "NEW"}]}', encoding="utf-8"
             )
             return {"processed": ["nlw_levels.json"], "failed": {}}
 
         monkeypatch.setattr(manage.getmetadata, "main", fake_main)
+        # 补完要重载内存，否则"立刻生效"只是一句话；这里只记录调用，不真去读盘。
+        reloaded: list[bool] = []
+        monkeypatch.setattr(
+            manage, "reload_all", lambda offline=False: reloaded.append(offline)
+        )
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 1 123456"),
@@ -148,6 +156,9 @@ class TestGdsearchManage:
         assert (data / "nlw_levels.json").exists()
         assert not (data / "plat_combined.json").exists(), "无关文件不能被发布"
         assert unrelated.exists(), "无关文件应该留在 staging 里"
+        # 流水线之外的调用只读正式快照，别把 staging 里的半成品当输入
+        assert seen_kwargs == {"from_published": True}
+        assert reloaded == [True], "发布之后必须重载，否则内存里还是旧榜单"
 
     async def test_last_assign_ends_session(
         self, fake_bot: FakeBot, make_group_event: Any, manage_paths: Path

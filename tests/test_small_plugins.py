@@ -2369,6 +2369,65 @@ class TestGuessStart:
             assert image_path == data_dir / "Fake" / "Level" / "shot.png"
 
 
+    async def test_send_failure_restores_the_previous_question(
+        self, guess_env, fake_bot, make_private_event, monkeypatch
+    ):
+        """图没发出去就不能留下这道题：答案、冷却都要回到开题之前。
+
+        以前先把答案和 45 秒冷却写进存储再发图。发图一失败（适配器断线、
+        风控拦截），群里没人看到题，可这个群在冷却里、答案也是新的 ——
+        下一个赢家按的是没见过的答案。私聊允许换题，所以旧答案要恢复。
+        """
+        store, _, _ = guess_env
+        monkeypatch.setattr(random, "randint", lambda a, b: 0)
+        monkeypatch.setattr(random, "choice", lambda seq: seq[0])
+
+        # 私聊允许直接换题，所以这里存在"上一题还在"的情况
+        event = make_private_event()
+        session_id = guess.getid(event)
+        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
+        store.set(cooldown_key, "OLD", ex=30)
+        store.hset(guess.ANSWER_KEY, session_id, "旧答案")
+        store.hset(guess.ANSWER_POSITION_KEY, session_id, "1 2 3 4")
+        store.hset(guess.ANSWER_ORI_KEY, session_id, "old.png")
+
+        async def broken_send(*args, **kwargs):
+            raise RuntimeError("适配器挂了")
+
+        monkeypatch.setattr(guess, "send_image", broken_send)
+
+        with pytest.raises(RuntimeError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session_id) == "旧答案"
+        assert store.hget(guess.ANSWER_POSITION_KEY, session_id) == "1 2 3 4"
+        assert store.get(cooldown_key) == "OLD"
+        assert store.ttl(cooldown_key) > 0
+
+    async def test_send_failure_without_a_previous_question_clears_the_keys(
+        self, guess_env, fake_bot, make_group_event, monkeypatch
+    ):
+        """本来没有题：失败后不能留下一个空壳答案。"""
+        store, _, _ = guess_env
+        monkeypatch.setattr(random, "randint", lambda a, b: 0)
+        monkeypatch.setattr(random, "choice", lambda seq: seq[0])
+
+        event = make_group_event()
+        session_id = guess.getid(event)
+        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
+
+        async def broken_send(*args, **kwargs):
+            raise RuntimeError("适配器挂了")
+
+        monkeypatch.setattr(guess, "send_image", broken_send)
+
+        with pytest.raises(RuntimeError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session_id) is None
+        assert store.exists(cooldown_key) is False
+
+
 class TestGuessAnswer:
     """*guess <答案>"""
 

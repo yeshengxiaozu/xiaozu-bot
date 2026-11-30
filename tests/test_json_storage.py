@@ -893,7 +893,8 @@ class TestLoadAndSave:
         """OSError 不是"坏数据"而是"读不到"：不能当空的然后覆盖它。
 
         锁定 / 权限 / 瞬时 IO 错误都是暂时的，起点为空再写盘就等于把
-        一份没读到的好快照清掉了。这种情况要立刻炸，让人看见。
+        一份没读到的好快照清掉了。插件在 import 期就会建这个对象，所以
+        既不能覆盖，也不能抛出去让插件加载失败 —— 只读降级，写一律拒绝。
         """
         path = tmp_path / "storage.json"
         path.write_text('{"a": 1}', encoding="utf-8")
@@ -908,8 +909,11 @@ class TestLoadAndSave:
 
         monkeypatch.setattr(Path, "open", locked)
 
-        with pytest.raises(PermissionError):
-            JsonRedis(path)
+        redis = JsonRedis(path)  # 不抛：插件照常加载
+        assert redis.data == {}
+        assert redis.get("a") is None
+
+        redis.set("b", "2")  # 记账但不落盘
 
         with real_open(path, "r", encoding="utf-8") as handle:
             assert handle.read() == before
@@ -1307,6 +1311,76 @@ class TestRunUpdaterScript:
         assert "没有这些任务" in completed.stderr
         assert "ImportError" not in completed.stderr
 
+    def test_single_job_mode_publishes_only_that_job(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """指定任务模式不能把 staging 里别人的文件一起发出去。
+
+        不带 allowed 的 publish() 会搬走整个 .staging：上一次失败留下的
+        半成品，会在这一轮"成功"的假象下被推到正式目录。
+        """
+        from xiaozu_bot.plugins.gdlevelsearch.updater import paths as updater_paths
+        from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+
+        module = _load_script("run_updater")
+        data = tmp_path / "data"
+        staging = data / ".staging"
+        staging.mkdir(parents=True)
+        monkeypatch.setattr(updater_paths, "DATA_DIR", data)
+        monkeypatch.setattr(updater_paths, "STAGING_DIR", staging)
+
+        # 上一轮失败留下的中间产物
+        (staging / "plat_combined.json").write_text(
+            '{"levels": [{"id": 9}]}', encoding="utf-8"
+        )
+
+        def job_sfh() -> None:
+            updater_paths.staged("nong_index.json").write_text(
+                '{"1": {"id": 1}}', encoding="utf-8"
+            )
+
+        monkeypatch.setitem(runner.JOBS, "sfh", job_sfh)
+        monkeypatch.setitem(runner.OUTPUTS, "sfh", ("nong_index.json",))
+        monkeypatch.chdir(REPO_ROOT)
+        monkeypatch.setattr(sys, "argv", ["run_updater.py", "sfh"])
+
+        assert module.main() == 0
+
+        assert (data / "nong_index.json").exists()
+        assert not (data / "plat_combined.json").exists(), "别人留下的文件不能被发布"
+        assert "已发布 1 个文件" in capsys.readouterr().out
+
+    def test_single_job_without_its_output_counts_as_failure(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """任务"跑完了"却没写出声明的输出，等于没成功，不能算进已发布。"""
+        from xiaozu_bot.plugins.gdlevelsearch.updater import paths as updater_paths
+        from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+
+        module = _load_script("run_updater")
+        data = tmp_path / "data"
+        staging = data / ".staging"
+        staging.mkdir(parents=True)
+        monkeypatch.setattr(updater_paths, "DATA_DIR", data)
+        monkeypatch.setattr(updater_paths, "STAGING_DIR", staging)
+
+        monkeypatch.setitem(runner.JOBS, "sfh", lambda: None)
+        monkeypatch.setitem(runner.OUTPUTS, "sfh", ("nong_index.json",))
+        monkeypatch.chdir(REPO_ROOT)
+        monkeypatch.setattr(sys, "argv", ["run_updater.py", "sfh"])
+
+        assert module.main() == 1
+
+        out = capsys.readouterr().out
+        assert "没有生成输出" in out
+        assert not (data / "nong_index.json").exists()
+
     def test_refuses_to_run_outside_repo_root(
         self,
         tmp_path: Path,
@@ -1372,6 +1446,20 @@ class _FakeRedis:
     def ttl(self, key: str) -> int:
         return self.ttls.get(key, -1)
 
+    def pttl(self, key: str) -> int:
+        """Milliseconds, so a sub-second cooldown is visible like in redis.
+
+        ``ttls`` in these tests is written in seconds; -1 / -2 pass through.
+        """
+        if key not in self.strings and key not in self.hashes:
+            return -2
+        ttl = self.ttls.get(key, -1)
+        return ttl * 1000 if ttl > 0 else ttl
+
+    def pipeline(self, transaction: bool = True) -> "_FakePipeline":
+        """Stand-in for redis-py's MULTI pipeline (script reads value + pttl)."""
+        return _FakePipeline(self)
+
     def get(self, key: str) -> str | None:
         return self.strings.get(key)
 
@@ -1380,6 +1468,41 @@ class _FakeRedis:
 
     def hgetall(self, name: str) -> dict[str, str]:
         return dict(self.hashes.get(name, {}))
+
+
+class _FakePipeline:
+    """最小 MULTI：把 get/pttl 排进队列，execute 时一起取。
+
+    migrate 用 pipeline 是为了让值和 TTL 来自同一次执行；这里同样等到
+    execute 才读，队列里排的顺序不影响结果。
+    """
+
+    def __init__(self, client: "_FakeRedis") -> None:
+        self.client = client
+        self.calls: list[tuple[str, str]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+    def get(self, key: str) -> "_FakePipeline":
+        self.calls.append(("get", key))
+        return self
+
+    def pttl(self, key: str) -> "_FakePipeline":
+        self.calls.append(("pttl", key))
+        return self
+
+    def execute(self) -> list[Any]:
+        results: list[Any] = []
+        for method, key in self.calls:
+            results.append(
+                self.client.get(key) if method == "get" else self.client.pttl(key)
+            )
+        self.calls.clear()
+        return results
 
 
 def _default_fake_redis() -> _FakeRedis:

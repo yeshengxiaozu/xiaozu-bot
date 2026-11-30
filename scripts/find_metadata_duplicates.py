@@ -377,7 +377,12 @@ def main() -> None:
     print()
 
     shown = len(unreferenced) if args.limit <= 0 else min(args.limit, len(unreferenced))
-    print(f"== 无任何数据源引用的条目（最优先删除候选）: {len(unreferenced)} 条 ==")
+    heading = (
+        "无任何数据源引用的条目（最优先删除候选）"
+        if coverage_complete
+        else "未被已加载来源引用的条目（来源缺失，不能当删除依据）"
+    )
+    print(f"== {heading}: {len(unreferenced)} 条 ==")
     if not coverage_complete:
         print("   （有数据源缺失，这些条目只能算「未覆盖」，不能直接当无引用删）")
     for index, entry in unreferenced[:shown]:

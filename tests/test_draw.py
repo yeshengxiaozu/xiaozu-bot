@@ -1401,6 +1401,24 @@ class TestNongIndexReload:
         draw.reload_nong_index()
         assert draw.nong_index == {"1": {"name": "new"}}
 
+    def test_wrong_shape_keeps_the_previous_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """合法 JSON 但不是 object（比如一个数组）也不能替换进来。
+
+        索引是按 id 取值的字典；换成 list 之后每张卡片都会在
+        nong_index.get(...) 上抛 AttributeError，而文件本身"解析成功"，
+        只看异常是发现不了的。
+        """
+        path = tmp_path / "nong_index.json"
+        path.write_text('[{"name": "wrong shape"}]', encoding="utf-8")
+        monkeypatch.setattr(draw, "NONG_PATH", path)
+        monkeypatch.setattr(draw, "nong_index", {"9": {"name": "kept"}})
+
+        draw.reload_nong_index()
+
+        assert draw.nong_index == {"9": {"name": "kept"}}
+
     def test_missing_file_keeps_the_previous_index(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
