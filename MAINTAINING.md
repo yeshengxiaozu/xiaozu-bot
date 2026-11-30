@@ -456,15 +456,24 @@ python scripts/run_updater.py tpl
 | `zhua/__init__.py` | `*show` 只遍历 `descriptions`，目录里有但没写描述的图「显示得出名字、点播说名字错误」 | 候选以磁盘为准，描述只是可选文案 |
 | `render/draw.py` | enjoyment 0 分被当成缺值，卡片显示 `Enj: N/A`；双人 0 分连 `(2p)` 一起丢 | 判 `is not None`；单人 0、双人 0、缺值三种情况都有测试 |
 | `jobs/platbatch.py` | 表格解析把缺 ID 的格子写成空串，只有 `None` 算「没有 ID」，多个空 ID 变体挤在 `""` 键上互相覆盖 | 合并边界统一 `strip()` 后把空串当缺失，派生阶段仍能从主关继承 ID |
-| `api/gddlapi.py` / `jobs/googlesheetapi.py` | 两个第三方 key 是源码字面量（旧报告里也抄了一份） | 只读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`；缺 GDDL key 不带 Authorization 并 warning（退回本地快照），缺 Sheets key 直接报错。`tests/test_audit_scripts.py` 会扫整棵树，防止再抄回来 |
+| `api/gddlapi.py` / `jobs/googlesheetapi.py` | 两个第三方 key 是源码字面量（旧报告里也抄了一份） | 只读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`；GDDL 读接口实测免鉴权，没 key 就不发 Authorization 头（也不打 warning），Sheets 缺 key 直接报错。`tests/test_audit_scripts.py` 会扫整棵树，防止再抄回来 |
 | `scripts/check_gddl_difficulties.py` | 按详情接口的 `ID` / `Meta.Difficulty` 读搜索快照，正常记录全部变成 `<not found>` | 读 `id` / `difficulty`；快照读不出记录时报「格式不对」并退出 2，不和「难度不一致」混在一起 |
 | `scripts/find_metadata_duplicates.py` | 五个数据源缺一个就在引用分析里 KeyError；`--prune` 在同条件下也可能删掉仍在用的条目 | 只遍历真正加载到的来源，报告里写明「未覆盖」；`--prune` 要求五源齐全，否则中止且不写任何文件 |
 | `scripts/audit_creator_names.py` | 先用全库姓名集合放行，两个真实作者对调也查不出来 | 先和**这一关**的 `publisherName` 比；只有快照里没有这一关时才退回全局姓名集合 |
 
 还没做的：
 
-- **轮换两个 key。** 源码和文档里的副本已删，但 git 历史里仍是明文，必须先在服务端
-  吊销重签，再决定要不要 `git filter-repo` 清理历史。
+- **轮换两个 key。** 源码和文档里的副本已删，但 git 历史里仍是明文（GDDL 那把从
+  `8c08e53` 2026-05-12 的第一版就在，Sheets 那把从 `4f045a3` 2026-06-26 起），
+  仓库是公开的，所以两把都按已泄漏处理：先在服务端吊销重签，再决定要不要
+  `git filter-repo` 清理历史。
+  复核时补的两点：
+  - GDDL 读接口实测**免鉴权**（`/api/levels`、`/submissions`、`/tags` 不带 key 都
+    返回 200），所以 `GDDL_API_KEY` 是可选项，不再打「会 401」的 warning；
+  - `scripts/` 下的独立脚本以前完全不读 `.env`（那是 `nb run` 的行为），key 改成
+    环境变量之后 `run_updater.py` 会拿不到。现在 `_bootstrap.load_env()` 在导入
+    jobs 之前读一次，`override=False`：**系统里已有的同名变量优先于 `.env`**，
+    换 key 时两处都要改。
 - **L-15 / L-16** 同上一节，没动。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：

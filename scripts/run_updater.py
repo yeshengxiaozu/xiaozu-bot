@@ -28,7 +28,11 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 # `updater.jobs.metadata` is only three levels, so the import fails before any
 # job is selected. _bootstrap installs the package shells so the import works
 # without executing gdlevelsearch/__init__.py (which needs the whole bot).
-from _bootstrap import REPO_ROOT, load_gdlevelsearch
+from _bootstrap import REPO_ROOT, load_env, load_gdlevelsearch
+
+# 必须在 import 下面的 jobs 之前：几个模块在 import 期就把 key 读进
+# 模块级变量（gddlapi.apikey），读早了等于没读。
+load_env()
 
 PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
 UPDATER_PACKAGE = "xiaozu_bot.plugins.gdlevelsearch.updater"

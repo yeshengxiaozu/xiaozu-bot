@@ -398,3 +398,50 @@ def test_no_secret_shaped_literals_in_the_tree() -> None:
                     offenders.append(f"{path.relative_to(REPO_ROOT)} ({label})")
 
     assert offenders == []
+
+
+# ===========================================================================
+# 独立脚本读 .env
+# ===========================================================================
+class TestScriptEnvLoading:
+    """key 只从环境变量读之后，独立脚本必须先加载 .env。
+
+    `python scripts/run_updater.py` 不是 `nb run`，NoneBot 那套 .env 加载
+    不会发生；不补这一步，`.env` 里明明写了 `GOOGLE_SHEETS_API_KEY`，
+    抓表格的任务还是会报「未配置」。
+    """
+
+    def test_reads_values_from_the_env_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bootstrap = _load_script("_bootstrap")
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "GOOGLE_SHEETS_API_KEY=from-FILE\n", encoding="utf-8"
+        )
+        monkeypatch.delenv("GOOGLE_SHEETS_API_KEY", raising=False)
+
+        bootstrap.load_env(env_file)
+
+        assert os.environ["GOOGLE_SHEETS_API_KEY"] == "from-FILE"
+
+    def test_explicit_environment_wins(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """命令行 export 的值优先，方便临时换成测试 key。"""
+        bootstrap = _load_script("_bootstrap")
+        env_file = tmp_path / ".env"
+        env_file.write_text("GDDL_API_KEY=from-FILE\n", encoding="utf-8")
+        monkeypatch.setenv("GDDL_API_KEY", "from-SHELL")
+
+        bootstrap.load_env(env_file)
+
+        assert os.environ["GDDL_API_KEY"] == "from-SHELL"
+
+    def test_missing_env_file_is_not_an_error(
+        self, tmp_path: Path
+    ) -> None:
+        """没有 .env 是正常用法：全部从真实环境变量来。"""
+        bootstrap = _load_script("_bootstrap")
+
+        bootstrap.load_env(tmp_path / "nope.env")
