@@ -19,14 +19,23 @@ import sys
 import time
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPTS_DIR))
 
-# 把 gdlevelsearch/ 放进 sys.path，让 updater 变成一个顶层包。
-# 这样就不会去 import gdlevelsearch/__init__.py（那玩意要拉 onebot 适配器和
-# 一堆插件依赖），jobs/ 里那些 `except ImportError: from updater.paths import ...`
-# 的兜底分支也正好是为这个场景写的。
-sys.path.insert(0, str(PLUGIN_DIR))
+# Load the updater through its real package name. Adding gdlevelsearch/ to
+# sys.path and importing a top-level `updater` used to break inside
+# jobs/metadata.py, whose `from ...api.http` needs a package that deep:
+# `updater.jobs.metadata` is only three levels, so the import fails before any
+# job is selected. _bootstrap installs the package shells so the import works
+# without executing gdlevelsearch/__init__.py (which needs the whole bot).
+from _bootstrap import REPO_ROOT, load_env, load_gdlevelsearch
+
+# 必须在 import 下面的 jobs 之前：几个模块在 import 期就把 key 读进
+# 模块级变量（gddlapi.apikey），读早了等于没读。
+load_env()
+
+PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
+UPDATER_PACKAGE = "xiaozu_bot.plugins.gdlevelsearch.updater"
 
 
 def main() -> int:
@@ -50,8 +59,14 @@ def main() -> int:
 
     import asyncio
 
-    from updater import runner
-    from updater.paths import DATA_DIR, STAGING_DIR, ensure_dirs, publish
+    load_gdlevelsearch()
+    from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+    from xiaozu_bot.plugins.gdlevelsearch.updater.paths import (
+        DATA_DIR,
+        STAGING_DIR,
+        ensure_dirs,
+        publish,
+    )
 
     ensure_dirs()
     started = time.time()
@@ -67,12 +82,23 @@ def main() -> int:
         # 注意这样可能只发布一部分文件，其余的还是上一次的。
         print(f"== 只跑 {len(args.jobs)} 个任务：{', '.join(args.jobs)}")
         print(f"   中间产物写到 {STAGING_DIR}")
+        # 上一次失败留下的中间产物不能被这一轮当成自己的输出发布出去：
+        # 不带 allowed 的 publish() 会搬走 staging 里所有文件。
+        runner.clear_staging()
         ok, failed = [], []
+        published_names: set[str] = set()
         for name in args.jobs:
             job_started = time.time()
             print(f"-- {name} ... ", end="", flush=True)
             try:
-                runner.JOBS[name]()
+                result = runner.JOBS[name]()
+                # A job that "succeeds" without writing its declared outputs
+                # would otherwise be published as nothing while looking fine.
+                missing = [
+                    f for f in runner.OUTPUTS[name] if not (STAGING_DIR / f).exists()
+                ]
+                if missing:
+                    raise RuntimeError(f"没有生成输出：{', '.join(missing)}")
             except Exception as e:
                 failed.append((name, e))
                 print(f"失败 ({time.time() - job_started:.1f}s): {type(e).__name__}: {e}")
@@ -81,11 +107,22 @@ def main() -> int:
                     break
             else:
                 ok.append(name)
+                published_names.update(runner.OUTPUTS[name])
+                if name == "getmetadata" and isinstance(result, dict):
+                    # getmetadata rewrites the files it managed to enrich; the
+                    # rest keep their live snapshot.
+                    published_names.update(result.get("processed") or ())
                 print(f"OK ({time.time() - job_started:.1f}s)")
         if failed and not args.keep_going:
             print("\n有任务失败，不发布，data/ 保持原样")
         else:
-            moved = publish()
+            moved = publish(allowed=published_names)
+            print(f"\n已发布 {len(moved)} 个文件：{', '.join(moved) or '（无）'}")
+            rejected = sorted(
+                n for n in published_names - set(moved) if (STAGING_DIR / n).exists()
+            )
+            if rejected:
+                print(f"! 这些文件被拒绝发布（旧快照保留）：{', '.join(rejected)}")
             print(f"\n已发布 {len(moved)} 个文件：{', '.join(moved) or '（无）'}")
     else:
         # 跑完整流水线：按直接依赖调度，只发布成功的闭包

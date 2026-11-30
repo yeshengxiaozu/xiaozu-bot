@@ -13,6 +13,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.gd_args import (
     DEMON_DIFFICULTIES,
     DIFF_DEMON,
@@ -30,6 +31,7 @@ from xiaozu_bot.utils.gd_args import (
 from ..api.gdapi import (
     DEMON_STARS,
     GD_PAGE_SIZE,
+    GDAPIUnavailable,
     GDLevel,
     SearchPage,
     search_levels_page,
@@ -149,6 +151,10 @@ class FullSearchSession:
     total_is_capped: bool = True
     # 已知的最后一页（翻到服务器返回 -1 才知道）
     last_page: int | None = None
+    # 同一个会话的翻页必须串行：两次「下一页」并发进来时，两边都会读到同一个
+    # 旧页码、取同一页，返回后各自把页码加一，最终指向一个从没取过的页。
+    # 每个会话一把锁，不同会话互不影响。
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     @property
     def current_levels(self) -> list[GDLevel]:
@@ -167,17 +173,26 @@ class FullSearchSession:
             return max(0, -(-self.total // GD_PAGE_SIZE) - 1)  # 向上取整再减一
         return None
 
-    def fetch(self, page: int) -> list[GDLevel]:
-        """取某一页，取过的直接用缓存"""
+    def fetch(self, page: int) -> list[GDLevel] | None:
+        """取某一页，取过的直接用缓存；请求失败返回 None（不缓存成空页）。"""
         if page in self.pages:
             logger.debug(f"[gdfullsearch] 第 {page + 1} 页用缓存")
             return self.pages[page]
 
-        result: SearchPage = search_levels_page(
-            query=self.query.query,
-            page=page,
-            **self.query.as_api_kwargs(),
-        )
+        try:
+            result: SearchPage = search_levels_page(
+                query=self.query.query,
+                page=page,
+                raise_on_request_error=True,
+                **self.query.as_api_kwargs(),
+            )
+        except GDAPIUnavailable:
+            # A transient outage is not the end of the result set: caching it
+            # as an empty page told the user "已经到底了" and stopped later
+            # retries in the same session.
+            logger.warning(f"[gdfullsearch] 第 {page + 1} 页请求失败，不缓存")
+            return None
+
         # total 只在第一次拿到有意义的值时记下来
         if not result.is_empty:
             self.total = result.total
@@ -195,6 +210,8 @@ class FullSearchSession:
         if last is not None and self.page >= last:
             return False, "已经是最后一页了"
         levels = self.fetch(self.page + 1)
+        if levels is None:
+            return False, "搜索服务暂时不可用，再试一次"
         if not levels:
             return False, "已经是最后一页了"
         self.page += 1
@@ -244,6 +261,9 @@ def start_session(text: str) -> tuple[FullSearchSession | None, str]:
     query = parse_args(text)  # ArgError 由调用方接住
     session = FullSearchSession(query=query)
     levels = session.fetch(0)
+    if levels is None:
+        # 网络问题不是「搜不到」，别把这两种情况混成同一句提示。
+        return None, "搜索服务暂时不可用，等会再试试"
     if not levels:
         return None, f"没有找到「{query.query}」相关的关卡（{query.describe()}）"
     return session, ""
@@ -341,9 +361,17 @@ async def handle_fullsearch_choice(bot: Bot, event: Event) -> None:
 
     if choice in NEXT_WORDS or choice in PREV_WORDS:
         go = session.go_next if choice in NEXT_WORDS else session.go_prev
-        ok, msg = await asyncio.to_thread(go)
+        # 锁住「翻页 + 排版」整段：两次并发输入都读到同一个旧页码时，会各取
+        # 同一页、各自把页码加一，最后停在一个从没取过的页上。
+        async with session.lock:
+            try:
+                ok, msg = await await_thread_completion(go)
+            except GDAPIUnavailable:
+                # 线程里抛的「服务不可用」不能变成「到底了」：见 fetch()。
+                ok, msg = False, "搜索服务暂时不可用，等会再试试"
+            reply = session.render() if ok else msg
         _arm_timeout(bot, event, session_id)
-        await gdfullsearchselect.finish(session.render() if ok else msg)
+        await gdfullsearchselect.finish(reply)
 
     if not choice.isdigit():
         # 不是给我们的消息，别吞群聊

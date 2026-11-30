@@ -25,9 +25,11 @@ from xiaozu_bot.utils.json_storage import write_json_atomic
 from .. import paths, reload_all
 
 try:
+    from ..updater import runner
     from ..updater.jobs import getmetadata
     from ..updater.paths import publish
 except ImportError:
+    from updater import runner
     from updater.jobs import getmetadata
     from updater.paths import publish
 
@@ -152,6 +154,20 @@ def _apply_manual_id(entry: dict, level_id: int) -> None:
     _save_json(METADATA_CACHE_PATH, cache)
 
 
+def _processed_files(result: object) -> set[str]:
+    """本轮 getmetadata 真正改写过的文件名。
+
+    拿不到就返回空集：宁可这一次不发布（下一轮定时更新会带走），
+    也不能把共享 staging 里别的任务留下、还没被判定的文件推上线。
+    """
+    if isinstance(result, dict):
+        processed = result.get("processed")
+        if isinstance(processed, list):
+            return {str(name) for name in processed}
+    logger.warning("[gdsearch_manage] getmetadata 没给出 processed 列表，跳过发布")
+    return set()
+
+
 async def _process_input(event: Event, text: str) -> str | None:
     """处理一次管理输入；返回要发的文本，None 表示看不懂（调用方决定怎么回）。"""
     session_id = event.get_session_id()
@@ -167,7 +183,7 @@ async def _process_input(event: Event, text: str) -> str | None:
     # 于是「清单是空的」这种最常见的时刻反而重载不了。
     if text in RELOAD_WORDS:
         try:
-            await asyncio.to_thread(reload_all)
+            await asyncio.to_thread(reload_all, offline=True)
         except Exception:
             logger.exception("[gdsearch_manage] 重载本地缓存失败")
             return "重载失败，详情见日志（内存里仍是旧数据）"
@@ -186,19 +202,39 @@ async def _process_input(event: Event, text: str) -> str | None:
             return "关卡 id 应该是非负整数"
         page = manage_sessions.get(session_id, {}).get("page", 1)
         start = (page - 1) * PAGE_SIZE
-        if index < 1 or index > PAGE_SIZE or start + index > len(entries):
+        # 清单显示的是全局序号（第 2 页从 11 起），这里就按全局序号解析：
+        # 以前要求 1..PAGE_SIZE 再叠一次页偏移，管理员照抄屏幕上的 11 会被
+        # 判成越界，输入页面上根本没有的 1 才对应第 11 条。
+        last_on_page = min(start + PAGE_SIZE, len(entries))
+        if index < start + 1 or index > last_on_page:
             return "序号超出范围"
-        entry = entries[start + index - 1]
-        _apply_manual_id(entry, level_id)
-        remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
-        save_unmatched(remaining)
-        # Trigger getmetadata so the manual id is applied immediately.
-        try:
-            await asyncio.to_thread(getmetadata.main)
-            publish()
-        except Exception:
-            logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
+        entry = entries[index - 1]
         prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"
+
+        # 整个「改清单 + 补 metadata + 发布 + 重载」走更新器那把锁：定时更新
+        # 正在写同一份 staging 时插进去，会把还没被它确认的文件当成自己的
+        # 输出去发布。锁在整个更新期间持有，所以这里可能要等到更新跑完。
+        async with runner._lock:
+            _apply_manual_id(entry, level_id)
+            remaining = [
+                e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
+            ]
+            save_unmatched(remaining)
+            try:
+                # from_published：只读正式快照。流水线之外的这次调用不该把
+                # staging 里上一次失败留下的中间产物当成输入绕道发布。
+                result = await asyncio.to_thread(
+                    getmetadata.main, from_published=True
+                )
+                processed = _processed_files(result)
+                # publish() must be told which files this run rewrote: with no
+                # allowed set it pushes every file in the shared staging dir.
+                await asyncio.to_thread(publish, processed)
+                # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
+                # 还是 import 时读进来的旧榜单。
+                await asyncio.to_thread(reload_all, offline=True)
+            except Exception:
+                logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
         if remaining:
             return f"{prefix}（剩余 {len(remaining)} 条）"
         _drop_session(session_id)

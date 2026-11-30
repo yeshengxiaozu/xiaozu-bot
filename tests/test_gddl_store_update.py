@@ -131,6 +131,34 @@ def test_refresh_merges_old_data_for_failed_page_by_id(
     assert gddl_store.get_by_id(5)["name"] == "new"
 
 
+def test_failed_page_keeps_old_ids_from_other_id_ranges(tmp_path: Path) -> None:
+    """分页是按名次切的，不是按 id 区间，所以不能用 id // PAGE_SIZE 猜页码。
+
+    这里旧快照里的 id 都不在 failed_pages 对应区间里；按旧的猜法会被全部
+    丢掉，等于一次部分失败就把快照清空。
+    """
+    snapshot_path = tmp_path / "gddl_levels.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "fetchedAt": "old",
+                "levels": [
+                    {"id": 1001, "name": "old high id"},
+                    {"id": 99999, "name": "old sparse id"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    merged, retained = gddl_store._merge_old_data_for_failed_pages(
+        [{"id": 1, "name": "new"}], [2], snapshot_path
+    )
+
+    assert retained == 2
+    assert {level["id"] for level in merged} == {1, 1001, 99999}
+
+
 async def test_gddl_store_update_job_refreshes_under_shared_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -170,3 +198,46 @@ async def test_gdsearch_store_update_command_reports_success(
 
 async def _successful_update() -> bool:
     return True
+
+
+def test_offline_search_refuses_a_minimum_it_cannot_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """快照行里没有提交数，就不该假装能按 minSubmissionCount 过滤。
+
+    *dailydemon 的条件里带 minSubmissionCount=10；离线匹配器以前直接忽略它，
+    于是 3 次提交的关卡也能入选，还会被缓存成当天结果。宁可回"回答不了"。
+    """
+    monkeypatch.setattr(
+        gddl_store,
+        "_snapshot",
+        lambda: [
+            {"id": 1, "name": "Rarely played", "difficulty": "Extreme", "rating": 5},
+        ],
+    )
+
+    assert (
+        gddl_store.search_levels(
+            page=0, limit=1, sort="ID", minRating=1, maxRating=9, minEnjoyment=7,
+            minSubmissionCount=10,
+        )
+        is None
+    )
+
+
+def test_offline_search_still_filters_on_fields_it_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gddl_store,
+        "_snapshot",
+        lambda: [
+            {"id": 1, "name": "A", "difficulty": "Extreme", "rating": 5, "enjoyment": 2},
+            {"id": 2, "name": "B", "difficulty": "Extreme", "rating": 5, "enjoyment": 9},
+        ],
+    )
+
+    payload = gddl_store.search_levels(page=0, limit=1, sort="ID", minEnjoyment=7)
+
+    assert payload is not None
+    assert [level["id"] for level in payload["data"]] == [2]

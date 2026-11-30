@@ -314,11 +314,20 @@ def register_gddl_snapshot_refresh_job() -> bool:
 
 
 def _register_daily_update_job_on_startup() -> None:
-    """Register the jobs and fail startup if automatic updates are unavailable."""
+    """Register the jobs, logging when automatic updates are unavailable.
+
+    Startup must not fail here: without APScheduler the plugin still serves
+    every manual command, and raising would only hide that behind an import
+    error for the whole plugin.
+    """
     if not register_daily_update_job():
-        raise RuntimeError("Automatic gdlevelsearch updates could not be registered")
+        logger.error(
+            "[UPDATER] daily update job unavailable; automatic updates disabled"
+        )
     if not register_gddl_snapshot_refresh_job():
-        raise RuntimeError("Automatic GDDL snapshot refresh could not be registered")
+        logger.error(
+            "[UPDATER] GDDL snapshot refresh job unavailable; automatic refresh disabled"
+        )
 setup_updater()
 
 

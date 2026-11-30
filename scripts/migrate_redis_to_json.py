@@ -12,12 +12,15 @@ jrrp / guess / zhua 这些插件已经从 redis 换成 JsonRedis 了。
     python scripts/migrate_redis_to_json.py            # 只看不写，先确认搬什么
     python scripts/migrate_redis_to_json.py --write    # 真的写
 
-已经存在的 storage.json 默认不覆盖，要覆盖加 --force。
+已经存在的 storage.json 默认跳过；加 --force 是**合并**写入（文件里原有的其他键
+不会被删）。只有在真的落盘之后才会打印「已写入」，某个插件写失败时脚本以 1 退出，
+旧文件和 Redis 源数据都保持原样。
 Redis 里的东西一个都不会删，随时可以重来。
 """
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +73,8 @@ def main() -> int:
         print("== 预演模式，什么都不会写。确认没问题之后加 --write\n")
 
     claimed: set[str] = set()
+    written: list[str] = []
+    failed: list[str] = []
 
     total = 0
     for plugin, plan in PLANS.items():
@@ -79,7 +84,8 @@ def main() -> int:
             print(f"-- {plugin}: {target.name} 已存在，跳过（要覆盖加 --force）")
             continue
 
-        moved = []
+        # (key, value, absolute deadline or None for a persistent key)
+        moved: list[tuple[str, str, float | None]] = []
 
         for pattern in plan["patterns"]:
             for key in sorted(src.keys(pattern)):
@@ -87,8 +93,26 @@ def main() -> int:
                 if src.type(key) != "string":
                     print(f"   ? {key} 不是 string（是 {src.type(key)}），跳过")
                     continue
-                ttl = src.ttl(key)
-                moved.append((key, src.get(key), ttl if ttl and ttl > 0 else None))
+                # Value and TTL must describe the same instant. Read separately,
+                # a cooldown that expires between GET and TTL either gets a
+                # fresh lifetime or is dropped after the value was already
+                # taken; MULTI makes both come from one command execution.
+                # TTL semantics are -1 persistent, -2 missing, 0 "under 1s left".
+                started = time.time()
+                with src.pipeline(transaction=True) as pipe:
+                    value, pttl = pipe.get(key).pttl(key).execute()
+                if value is None or pttl == -2:
+                    print(f"   ? {key} 在迁移过程中过期，跳过")
+                    continue
+                if pttl == -1:
+                    moved.append((key, value, None))
+                    continue
+                if pttl <= 0:
+                    # Less than a second left: copying it would either invent a
+                    # lifetime or write an already dead value. Drop and report.
+                    print(f"   ? {key} 剩不到 1 秒（ttl≈{pttl / 1000:.2f}s），跳过")
+                    continue
+                moved.append((key, value, started + pttl / 1000))
 
         hashes = []
         for name in plan["hashes"]:
@@ -102,9 +126,12 @@ def main() -> int:
         count = len(moved) + sum(len(fields) for _, fields in hashes)
         total += count
         print(f"-- {plugin}: {len(moved)} 个键 + {len(hashes)} 张哈希表，共 {count} 项")
-        for key, value, ttl in moved[:5]:
-            shown = f"{value[:40]}..." if len(str(value)) > 40 else value
-            print(f"     {key} = {shown}" + (f"  (ttl {ttl}s)" if ttl else ""))
+        # Never echo the values: some of these keys hold what players answered
+        # and keys themselves carry user/group ids. The preview is for deciding
+        # *whether* to migrate, and counts plus deadlines answer that.
+        for key, value, deadline in moved[:5]:
+            left = "" if deadline is None else f"  (还剩 {max(0, round(deadline - time.time()))}s)"
+            print(f"     {key} = <{len(str(value))} 字符>{left}")
         if len(moved) > 5:
             print(f"     ... 另外 {len(moved) - 5} 个")
         for name, fields in hashes:
@@ -115,11 +142,22 @@ def main() -> int:
 
         target.parent.mkdir(parents=True, exist_ok=True)
         dst = JsonRedis(str(target))
-        for key, value, ttl in moved:
-            dst.set(key, value, ex=ttl)
-        for name, fields in hashes:
-            for field, value in fields.items():
-                dst.hset(name, field, value)
+        # Assemble everything in memory and hand it over in one atomic write, so
+        # "已写入" only prints after the file really landed. set_many raises on
+        # failure; JsonRedis.set would only log it and still look successful.
+        items = [
+            (key, value, None if deadline is None else max(1, round(deadline - time.time())))
+            for key, value, deadline in moved
+        ]
+        items.extend((name, fields, None) for name, fields in hashes)
+        try:
+            dst.set_many(items)
+        except (OSError, ValueError) as exc:
+            failed.append(plugin)
+            print(f"     ! 写入失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            print("       已保留旧文件和 Redis 源数据，修好磁盘后再跑一次", file=sys.stderr)
+            continue
+        written.append(plugin)
         print(f"     -> 已写入 {target}")
 
     print(f"\n== 合计 {total} 项")
@@ -136,8 +174,14 @@ def main() -> int:
 
     if not args.write:
         print("\n   （预演，没写任何东西。加 --write 真正执行）")
+    elif failed:
+        print(f"\n   有 {len(failed)} 个插件没写成：{', '.join(failed)}")
+        print("   这些插件的 json 还是旧的（或不存在），Redis 里的数据一条都没删，")
+        print("   直接重跑本脚本即可。")
+        return 1
     else:
-        print("\n   Redis 里的数据一条都没删，对不上的话可以删掉 json 重来。")
+        print(f"\n   已写入 {len(written)} 个插件：{', '.join(written) or '（无）'}")
+        print("   Redis 里的数据一条都没删，对不上的话可以删掉 json 重来。")
     return 0
 
 

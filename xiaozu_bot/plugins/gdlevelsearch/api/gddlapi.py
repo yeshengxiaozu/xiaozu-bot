@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import httpx
@@ -20,7 +21,11 @@ except ImportError:  # standalone updater script mode
         request as http_request,
     )
 
-apikey = "***REMOVED***"
+# GDDL 的读接口不要求鉴权：/api/levels、/api/levels/<id>/submissions、/tags
+# 实测不带任何头也返回 200，所以**没有 key 是正常状态**，不是降级。
+# 这个变量只留给「GDDL 以后要求 key 或给配额」的情况，值来自环境变量而不是源码：
+# 以前那把是字面量，随着公开仓库一起泄漏了。
+apikey = os.getenv("GDDL_API_KEY", "")
 GDDL_PLAT_LENGTH = 6
 # 提交评分一页放几条。网页上是 10 条一页，跟着来。
 GDDL_SUBMISSION_LIMIT = 10
@@ -70,11 +75,13 @@ TAG_NAMES = { #apparenly they are no longer with the /tags response so time to h
 
 
 def _headers() -> dict[str, str]:
-    return {
+    headers = {
         "User-Agent": USER_AGENT,
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {apikey}",
     }
+    if apikey:
+        headers["Authorization"] = f"Bearer {apikey}"
+    return headers
 
 
 def _body_head(response: httpx.Response, limit: int = 200) -> str:

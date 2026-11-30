@@ -77,11 +77,10 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "getmetadata": (),
 }
 
-# The GDDL background task stages this file outside the main pipeline. Keep
-# publishing it whenever present so the partial-publication change cannot
-# break the existing GDDL snapshot path.
-UNOWNED_FILES = ("gddl_levels.json",)
-
+# The GDDL snapshot is written straight to data/ by its own background job
+# (see jobs/gddl.py) and publishes itself, so nothing of it is expected in
+# staging. It used to be listed as publishable here, which would have pushed a
+# leftover staged copy -- written before that change -- over a newer snapshot.
 LAST_RUN_FILENAME = ".updater_last_run.json"
 
 
@@ -146,7 +145,7 @@ def _publishable_files(
     strict_jobs = set(DEPS.get("platbatch", ()))
     downstream = set(DEPS)
 
-    allowed: set[str] = set(UNOWNED_FILES)
+    allowed: set[str] = set()
     for name, outputs in OUTPUTS.items():
         if name in downstream or not status.get(name):
             continue
@@ -275,6 +274,21 @@ async def run_all_async() -> dict:
 
         allowed = _publishable_files(status, metadata_files, metadata_result)
         results["published"] = publish(allowed)
+        # A closure that succeeded but whose file the publisher refused (short
+        # snapshot, unreadable staged file, failed replace) is a failure of
+        # this run: it must show up in *gdsearch_status instead of only in a
+        # log line, otherwise the report says every job was fine.
+        for name in sorted(set(allowed) - set(results["published"])):
+            if name in updater_paths.PUBLISHED_FILES and (
+                updater_paths.STAGING_DIR / name
+            ).exists():
+                results["failed"].append(
+                    {
+                        "job": f"publish:{name}",
+                        "error": "staged output was rejected by publish()",
+                        "type": "PublishRejected",
+                    }
+                )
         results["finished_at"] = time.time()
         _write_last_run(results)
 

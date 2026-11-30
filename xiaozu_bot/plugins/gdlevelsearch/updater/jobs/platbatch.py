@@ -65,8 +65,11 @@ def _index_by_id(raw: object, label: str) -> dict[str, dict]:
             if not isinstance(item, dict):
                 continue
             level_id = item.get("id")
-            if level_id is not None:
-                by_id[str(level_id)] = item
+            # An empty string is a missing id, not the key "". Indexing it
+            # would make every id-less row overwrite the previous one.
+            key = str(level_id).strip() if level_id is not None else ""
+            if key:
+                by_id[key] = item
     logger.info(f"[PLATBATCH] loaded {len(by_id)} {label} levels")
     return by_id
 
@@ -194,7 +197,13 @@ def merge_plat_data() -> dict[str, PlatLevel]:
         if not isinstance(item, dict):
             continue
 
-        level_id = item.get("id")
+        # platdiff's parser writes a missing cell as "", so an "absent" id can
+        # arrive as "", "   " or None. Only None used to count as absent, and
+        # every empty-id variant then landed on the same "" key below, where
+        # all but the last one were lost before they could inherit a real id.
+        raw_id = item.get("id")
+        level_id = str(raw_id).strip() if raw_id is not None else ""
+        level_id = level_id or None
         name = str(item.get("name", "")).strip()
 
         if not name:
@@ -206,7 +215,7 @@ def merge_plat_data() -> dict[str, PlatLevel]:
 
         level = PlatLevel(
             name=name,
-            id=str(level_id) if level_id is not None else None,
+            id=level_id,
         )
 
         # Tier

@@ -19,6 +19,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import threading
 import types
@@ -457,6 +458,48 @@ class TestExpiry:
         assert json_redis.get("k") == "v2"
 
 
+class TestIncr:
+    """计数器走一次锁内的读改写；过期语义要和 redis INCR 一致。"""
+
+    def test_incr_on_missing_key_starts_from_amount(
+        self, json_redis: JsonRedis
+    ) -> None:
+        assert json_redis.incr("n") == 1
+        assert json_redis.incr("n") == 2
+        assert json_redis.incr("n", 5) == 7
+        assert _read_raw(json_redis.file_path)["n"] == 7
+
+    def test_incr_keeps_the_original_deadline(
+        self, json_redis: JsonRedis, fake_clock: _FakeClock
+    ) -> None:
+        """没过期的键加一之后不能变成永久键。"""
+        json_redis.set("n", 10, ex=60)
+        fake_clock.advance(30)
+
+        assert json_redis.incr("n") == 11
+        assert json_redis.ttl("n") == 30
+        fake_clock.advance(30)
+        assert json_redis.get("n") is None
+
+    def test_incr_on_expired_key_starts_over(
+        self, json_redis: JsonRedis, fake_clock: _FakeClock
+    ) -> None:
+        """过期了的 10 再加一应该是 1，不是 11 —— 旧值那时候已经该没了。"""
+        json_redis.set("n", 10, ex=5)
+        fake_clock.advance(5)
+
+        assert json_redis.incr("n") == 1
+        assert json_redis.ttl("n") == -1
+
+    def test_incr_on_non_numeric_value_restarts(
+        self, json_redis: JsonRedis
+    ) -> None:
+        """存了字符串（比如 guess 的答案）时加一不清空成 0，而是从 1 开始。"""
+        json_redis.set("n", "SomeLevel")
+
+        assert json_redis.incr("n") == 1
+
+
 # ===========================================================================
 # 哈希表
 # ===========================================================================
@@ -772,43 +815,109 @@ class TestLoadAndSave:
         redis.set("a", 2)
         assert _read_raw(path) == {"a": 2}
 
-    def test_non_utf8_file_is_not_quarantined(
+    def test_non_utf8_file_is_quarantined(
         self, tmp_path: Path, recording_logger: _RecordingLogger
     ) -> None:
-        """**看着不对**：编码坏掉的文件不走隔离逻辑，异常直接抛出去。
+        """编码坏掉的文件也是坏文件：改名留档、从空的开始，插件照常加载。
 
-        _load 只接了 OSError 和 json.JSONDecodeError；解码是在 json.load 里
-        read() 的时候做的，抛的是 UnicodeDecodeError（ValueError 的子类，
-        既不是 OSError 也不是 JSONDecodeError），于是漏了出去 ——
-        插件在 import 期构造 JsonRedis，这条异常会让整个插件加载不了，
-        正好是这段容错想避免的事。
+        以前 _load 只接 OSError / JSONDecodeError；解码是在 json.load 里
+        read() 的时候做的，抛的是 UnicodeDecodeError（ValueError 的子类），
+        两个都不匹配，于是异常一路漏出去 —— 插件在 import 期构造 JsonRedis，
+        整个插件就加载不了了，正好是这段容错想避免的事。
         """
         path = tmp_path / "storage.json"
-        path.write_bytes(b"\xff\xfe\x00garbage")
+        raw = b"\xff\xfe\x00garbage"
+        path.write_bytes(raw)
 
-        with pytest.raises(UnicodeDecodeError):
-            JsonRedis(path)
+        redis = JsonRedis(path)
 
-        assert not (tmp_path / "storage.json.broken").exists()
-        assert recording_logger.records == []
+        assert redis.data == {}
+        assert redis.get("a") is None
+        quarantined = tmp_path / "storage.json.broken"
+        assert quarantined.read_bytes() == raw
+        assert any("UTF-8" in m for m in recording_logger.messages)
 
-    def test_valid_json_that_is_not_an_object_breaks_later_calls(
-        self, tmp_path: Path
+        # 隔离之后这个实例还能正常读写新状态
+        redis.set("a", 2)
+        assert _read_raw(path) == {"a": 2}
+
+    def test_valid_json_that_is_not_an_object_is_quarantined(
+        self, tmp_path: Path, recording_logger: _RecordingLogger
     ) -> None:
-        """**看着不对**：顶层不是 object 的合法 json（比如一个数组）不会被隔离。
+        """顶层不是 object 的合法 json 也要当作坏文件。
 
-        json.load 成功 -> self.data 变成 list -> 之后任何一次
-        _clean_expired 里的 self.data.items() 直接 AttributeError。
-        坏 json 有兜底，"合法但类型不对"的 json 没有。
+        以前 json.load 成功就把 list 塞进 self.data，之后任何一次
+        _clean_expired 里的 self.data.items() 直接 AttributeError：
+        启动看着成功，第一条命令才炸。
         """
         path = tmp_path / "storage.json"
         path.write_text("[1, 2, 3]", encoding="utf-8")
 
         redis = JsonRedis(path)
-        assert redis.data == [1, 2, 3]
 
-        with pytest.raises(AttributeError):
-            redis.get("a")
+        assert redis.data == {}
+        assert redis.get("a") is None
+        assert (tmp_path / "storage.json.broken").read_text(encoding="utf-8") == "[1, 2, 3]"
+        assert any("not an object" in m for m in recording_logger.messages)
+
+    @pytest.mark.parametrize("bad", ['"null"', "null", "42"])
+    def test_non_object_roots_are_all_quarantined(self, tmp_path: Path, bad: str) -> None:
+        """null / 数字 / 字符串都进不来 —— null 以前会变成 None，一样炸。"""
+        path = tmp_path / "storage.json"
+        path.write_text(bad, encoding="utf-8")
+
+        redis = JsonRedis(path)
+
+        assert redis.data == {}
+        redis.set("k", "v")
+        assert _read_raw(path) == {"k": "v"}
+
+    def test_second_corrupt_file_does_not_overwrite_the_first_backup(
+        self, tmp_path: Path
+    ) -> None:
+        """坏了一次又一次时，第一份 .broken 是唯一能救的数据，不能被顶掉。"""
+        path = tmp_path / "storage.json"
+        path.write_text("{broken one", encoding="utf-8")
+        JsonRedis(path)
+        path.write_text("{broken two", encoding="utf-8")
+        JsonRedis(path)
+
+        assert (tmp_path / "storage.json.broken").read_text(encoding="utf-8") == "{broken one"
+        assert (
+            tmp_path / "storage.json.broken1"
+        ).read_text(encoding="utf-8") == "{broken two"
+
+    def test_unreadable_file_is_not_treated_as_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """OSError 不是"坏数据"而是"读不到"：不能当空的然后覆盖它。
+
+        锁定 / 权限 / 瞬时 IO 错误都是暂时的，起点为空再写盘就等于把
+        一份没读到的好快照清掉了。插件在 import 期就会建这个对象，所以
+        既不能覆盖，也不能抛出去让插件加载失败 —— 只读降级，写一律拒绝。
+        """
+        path = tmp_path / "storage.json"
+        path.write_text('{"a": 1}', encoding="utf-8")
+        before = path.read_text(encoding="utf-8")
+
+        real_open = Path.open
+
+        def locked(self: Path, *args: Any, **kwargs: Any) -> Any:
+            if self == path:
+                raise PermissionError("被占用")
+            return real_open(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", locked)
+
+        redis = JsonRedis(path)  # 不抛：插件照常加载
+        assert redis.data == {}
+        assert redis.get("a") is None
+
+        redis.set("b", "2")  # 记账但不落盘
+
+        with real_open(path, "r", encoding="utf-8") as handle:
+            assert handle.read() == before
+        assert not (tmp_path / "storage.json.broken").exists()
 
     def test_save_writes_tmp_then_atomically_replaces(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -943,6 +1052,67 @@ class TestWriteJsonAtomic:
         path = tmp_path / "nested" / "data" / "snapshot.json"
         write_json_atomic(path, {"ok": True})
         assert json.loads(path.read_text(encoding="utf-8")) == {"ok": True}
+
+
+# ===========================================================================
+# set_many：批量写 + 失败必须让调用方知道
+# ===========================================================================
+class TestSetMany:
+    """迁移脚本靠它：一次落盘，而且写不进去要抛，不能只记日志。"""
+
+    def test_writes_values_hashes_and_ttls_in_one_pass(
+        self, tmp_path: Path, fake_clock: _FakeClock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "storage.json"
+        redis = JsonRedis(path)
+        calls = {"replace": 0}
+        real_replace = json_storage.os.replace
+
+        def counting_replace(src: Any, dst: Any) -> Any:
+            calls["replace"] += 1
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(json_storage.os, "replace", counting_replace)
+
+        redis.set_many(
+            [
+                ("永久", "v", None),
+                ("冷却", "v", 60),
+                ("guess_answer", {"group_1": "SomeLevel"}, None),
+            ]
+        )
+
+        assert calls["replace"] == 1, "三条赋值只能触发一次落盘"
+        assert redis.get("永久") == "v"
+        assert redis.ttl("冷却") == 60
+        assert redis.hget("guess_answer", "group_1") == "SomeLevel"
+
+    def test_write_failure_raises_instead_of_logging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        recording_logger: _RecordingLogger,
+    ) -> None:
+        path = tmp_path / "storage.json"
+        redis = JsonRedis(path)
+
+        def boom(src: Any, dst: Any) -> Any:
+            raise OSError("磁盘满了")
+
+        monkeypatch.setattr(json_storage.os, "replace", boom)
+
+        with pytest.raises(OSError):
+            redis.set_many([("k", "v", None)])
+
+        # 旧文件（这里是空对象）原样保留
+        assert _read_raw(path) == {}
+        assert recording_logger.messages == []
+
+    @pytest.mark.parametrize("ttl", [0, -1])
+    def test_non_positive_ttl_is_rejected(self, tmp_path: Path, ttl: int) -> None:
+        """0 / 负数 TTL 不猜意图：调用方必须自己说清是永久还是跳过。"""
+        redis = JsonRedis(tmp_path / "storage.json")
+
+        with pytest.raises(ValueError):
+            redis.set_many([("k", "v", ttl)])
 
 
 # ===========================================================================
@@ -1105,17 +1275,111 @@ class TestRunUpdaterScript:
         assert module.PLUGIN_DIR == REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
         assert (module.PLUGIN_DIR / "updater").is_dir()
 
-    def test_import_puts_plugin_dir_first_on_syspath(self) -> None:
-        """import 期就把 gdlevelsearch/ 塞到 sys.path[0]，让 `updater` 成为顶层包。
+    def test_import_does_not_make_the_plugin_dir_a_top_level_root(self) -> None:
+        """不要再把 gdlevelsearch/ 塞进 sys.path 当顶层包。
 
-        （测完立刻还原，别的测试还要用这个进程。）
+        那样 `updater` 是个只有三层的包，jobs/metadata.py 的
+        `from ...api.http` 会 "attempted relative import beyond top-level
+        package"，在选择任务之前就 ImportError。现在走
+        xiaozu_bot.plugins.gdlevelsearch.updater，import 期只额外加上
+        scripts/（为了 import _bootstrap）。
         """
         saved = list(sys.path)
         try:
             module = _load_script("run_updater", restore_syspath=False)
-            assert sys.path[0] == str(module.PLUGIN_DIR)
+            assert sys.path[0] == str(SCRIPTS_DIR)
+            assert str(module.PLUGIN_DIR) not in sys.path
         finally:
             sys.path[:] = saved
+
+    def test_unknown_job_name_exits_2_in_a_clean_process(self) -> None:
+        """真起一个子进程跑 CLI：导入链要能通，任务名写错要报"没有这些任务"。
+
+        这是审计里点名的验收方式 —— 模块级导入路径的错在同进程里可能被
+        前面 import 过的东西掩盖，只有干净子进程 + 正确 cwd 才算数。
+        """
+        completed = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "run_updater.py"), "definitely-not-a-job"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+        assert completed.returncode == 2, completed.stderr[-2000:]
+        assert "没有这些任务" in completed.stderr
+        assert "ImportError" not in completed.stderr
+
+    def test_single_job_mode_publishes_only_that_job(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """指定任务模式不能把 staging 里别人的文件一起发出去。
+
+        不带 allowed 的 publish() 会搬走整个 .staging：上一次失败留下的
+        半成品，会在这一轮"成功"的假象下被推到正式目录。
+        """
+        from xiaozu_bot.plugins.gdlevelsearch.updater import paths as updater_paths
+        from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+
+        module = _load_script("run_updater")
+        data = tmp_path / "data"
+        staging = data / ".staging"
+        staging.mkdir(parents=True)
+        monkeypatch.setattr(updater_paths, "DATA_DIR", data)
+        monkeypatch.setattr(updater_paths, "STAGING_DIR", staging)
+
+        # 上一轮失败留下的中间产物
+        (staging / "plat_combined.json").write_text(
+            '{"levels": [{"id": 9}]}', encoding="utf-8"
+        )
+
+        def job_sfh() -> None:
+            updater_paths.staged("nong_index.json").write_text(
+                '{"1": {"id": 1}}', encoding="utf-8"
+            )
+
+        monkeypatch.setitem(runner.JOBS, "sfh", job_sfh)
+        monkeypatch.setitem(runner.OUTPUTS, "sfh", ("nong_index.json",))
+        monkeypatch.chdir(REPO_ROOT)
+        monkeypatch.setattr(sys, "argv", ["run_updater.py", "sfh"])
+
+        assert module.main() == 0
+
+        assert (data / "nong_index.json").exists()
+        assert not (data / "plat_combined.json").exists(), "别人留下的文件不能被发布"
+        assert "已发布 1 个文件" in capsys.readouterr().out
+
+    def test_single_job_without_its_output_counts_as_failure(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """任务"跑完了"却没写出声明的输出，等于没成功，不能算进已发布。"""
+        from xiaozu_bot.plugins.gdlevelsearch.updater import paths as updater_paths
+        from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+
+        module = _load_script("run_updater")
+        data = tmp_path / "data"
+        staging = data / ".staging"
+        staging.mkdir(parents=True)
+        monkeypatch.setattr(updater_paths, "DATA_DIR", data)
+        monkeypatch.setattr(updater_paths, "STAGING_DIR", staging)
+
+        monkeypatch.setitem(runner.JOBS, "sfh", lambda: None)
+        monkeypatch.setitem(runner.OUTPUTS, "sfh", ("nong_index.json",))
+        monkeypatch.chdir(REPO_ROOT)
+        monkeypatch.setattr(sys, "argv", ["run_updater.py", "sfh"])
+
+        assert module.main() == 1
+
+        out = capsys.readouterr().out
+        assert "没有生成输出" in out
+        assert not (data / "nong_index.json").exists()
 
     def test_refuses_to_run_outside_repo_root(
         self,
@@ -1182,6 +1446,20 @@ class _FakeRedis:
     def ttl(self, key: str) -> int:
         return self.ttls.get(key, -1)
 
+    def pttl(self, key: str) -> int:
+        """Milliseconds, so a sub-second cooldown is visible like in redis.
+
+        ``ttls`` in these tests is written in seconds; -1 / -2 pass through.
+        """
+        if key not in self.strings and key not in self.hashes:
+            return -2
+        ttl = self.ttls.get(key, -1)
+        return ttl * 1000 if ttl > 0 else ttl
+
+    def pipeline(self, transaction: bool = True) -> "_FakePipeline":
+        """Stand-in for redis-py's MULTI pipeline (script reads value + pttl)."""
+        return _FakePipeline(self)
+
     def get(self, key: str) -> str | None:
         return self.strings.get(key)
 
@@ -1190,6 +1468,41 @@ class _FakeRedis:
 
     def hgetall(self, name: str) -> dict[str, str]:
         return dict(self.hashes.get(name, {}))
+
+
+class _FakePipeline:
+    """最小 MULTI：把 get/pttl 排进队列，execute 时一起取。
+
+    migrate 用 pipeline 是为了让值和 TTL 来自同一次执行；这里同样等到
+    execute 才读，队列里排的顺序不影响结果。
+    """
+
+    def __init__(self, client: "_FakeRedis") -> None:
+        self.client = client
+        self.calls: list[tuple[str, str]] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+    def get(self, key: str) -> "_FakePipeline":
+        self.calls.append(("get", key))
+        return self
+
+    def pttl(self, key: str) -> "_FakePipeline":
+        self.calls.append(("pttl", key))
+        return self
+
+    def execute(self) -> list[Any]:
+        results: list[Any] = []
+        for method, key in self.calls:
+            results.append(
+                self.client.get(key) if method == "get" else self.client.pttl(key)
+            )
+        self.calls.clear()
+        return results
 
 
 def _default_fake_redis() -> _FakeRedis:
@@ -1442,3 +1755,60 @@ class TestMigrateScriptRun:
 
         assert "不是 hash" in capsys.readouterr().out
         assert not migrate_env.target("guess").exists()
+
+    @pytest.mark.parametrize(
+        ("ttl", "why"),
+        [(0, "剩不到 1 秒"), (-2, "在迁移过程中过期")],
+    )
+    def test_short_lived_and_vanished_keys_are_skipped(
+        self,
+        migrate_env: _MigrateEnv,
+        capsys: pytest.CaptureFixture[str],
+        ttl: int,
+        why: str,
+    ) -> None:
+        """ttl=0 是"还剩不到一秒"，-2 是"已经没了"：都不能写成永久键。
+
+        以前所有非正 TTL 都被当成 None（永不过期），一瞬间的冷却会变成
+        永久冷却，用户再也触发不了这个功能。
+        """
+        migrate_env.client = _FakeRedis(
+            strings={"zhua_cd_1": "waiting"}, ttls={"zhua_cd_1": ttl}
+        )
+
+        assert migrate_env.run("--write") == 0
+
+        assert why in capsys.readouterr().out
+        assert not migrate_env.target("zhua").exists()
+
+    def test_write_failure_exits_1_and_keeps_the_old_snapshot(
+        self,
+        migrate_env: _MigrateEnv,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """落盘失败就不能报成功：退出码非 0，旧文件原样，Redis 源不动。"""
+        target = migrate_env.target("jrrp")
+        target.parent.mkdir(parents=True)
+        target.write_text('{"jrrp_12345": "旧值"}', encoding="utf-8")
+
+        def boom(src: Any, dst: Any) -> Any:
+            raise OSError("磁盘满了")
+
+        monkeypatch.setattr(json_storage.os, "replace", boom)
+
+        assert migrate_env.run("--write", "--force") == 1
+
+        captured = capsys.readouterr()
+        assert "写入失败" in captured.err
+        # 只有 traceback 不够：成功提示不能出现在 stdout 里
+        assert "已写入" not in captured.out
+        assert _read_raw(target) == {"jrrp_12345": "旧值"}
+
+    def test_success_reports_the_plugins_it_wrote(
+        self, migrate_env: _MigrateEnv, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert migrate_env.run("--write") == 0
+
+        out = capsys.readouterr().out
+        assert "已写入 3 个插件：jrrp, guess, zhua" in out

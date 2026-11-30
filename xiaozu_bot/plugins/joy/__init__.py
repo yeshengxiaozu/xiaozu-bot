@@ -15,8 +15,8 @@ from nonebot.rule import Rule, to_me
 from xiaozu_bot.utils.adapter_compat import (
     extract_sent_message_id,
     get_group_id,
+    get_group_target,
     is_group_event,
-    is_qq,
     poke,
     react,
 )
@@ -32,7 +32,8 @@ __plugin_meta__ = PluginMetadata(
 
 
 def banned(event: Event):
-    return is_group_event(event) and get_group_id(event) == "569801410"
+    # 与 ai.PROHIBITED_GROUP / say 里的是同一个群（QQ group_openid）。
+    return is_group_event(event) and get_group_id(event) == "81E7771CC0429DD4FE726EC2B0234D0E"
 
 
 def notbanned(event: Event):
@@ -212,13 +213,13 @@ keyboard = MessageKeyboard.model_validate(
 @meow.handle()
 async def handle_meow(bot: Bot, event: Event, arg: Message = CommandArg()):
     if is_group_event(event):
+        # get_group_target, not "qq:group:" + get_group_id(): a QQ channel
+        # event also passes is_group_event(), but get_group_id() returns the
+        # channel id there, so prefixing it with qq:group: sent the channel id
+        # to the group API. Keyboards stay group-only; channels just get text.
         await send_group_with_keyboard(
             bot,
-            (
-                "qq:group:" + get_group_id(event)
-                if is_qq(bot)
-                else get_group_id(event)
-            ),
+            get_group_target(event),
             "喵",
             keyboard=keyboard,
         )

@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import threading
 from typing import Any, NamedTuple
 
 import pytest
@@ -526,7 +528,9 @@ class TestResolveLevel:
 
         assert (level_id, name, err) == (10565740, "Bloodbath", "")
         assert fake.id_queries == [10565740]
-        assert fake.name_queries == []
+        # 名字那边也要查一次：纯数字可能同时是另一个关卡的名字，不查就
+        # 没法发现"用户想查的其实是那个叫 10565740 的关卡"。
+        assert fake.name_queries == ["10565740"]
 
     def test_id_lookup_failure_still_returns_the_id(
         self, monkeypatch: pytest.MonkeyPatch
@@ -536,23 +540,107 @@ class TestResolveLevel:
 
         assert ratings.resolve_level("10565740") == (10565740, None, "")
 
-    def test_exactly_min_id_len_digits_is_treated_as_a_name(
+    def test_exactly_min_id_len_digits_is_treated_as_an_id(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """判定是 `len > MIN_ID_LEN`，所以 4 位纯数字走的是按名字搜。
+        """判定是 `len >= MIN_ID_LEN`，所以 4 位纯数字也按 id 查。
 
-        GD 上确实存在 4 位数 id 的老关卡，这个边界看起来偏严（见返回值里的说明）。
+        GD 上存在 1000-9999 的合法 id，写成 `>` 会把这些关卡当名字去搜。
         """
         assert ratings.MIN_ID_LEN == 4
-        fake = FakeGddl(by_name=[])
+        fake = FakeGddl(by_id=_gddl_detail(1234, "Old Level"))
         monkeypatch.setattr(ratings, "Gddl", fake)
 
         level_id, name, err = ratings.resolve_level("1234")
 
-        assert level_id is None
+        assert (level_id, name, err) == (1234, "Old Level", "")
+        assert fake.id_queries == [1234]
         assert fake.name_queries == ["1234"]
+
+    def test_short_digits_with_no_such_id_fall_back_to_the_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """短数字先按 id 查，查不到再按名字查 —— 两边都不能丢。"""
+        fake = FakeGddl(by_name=[])
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, _name, err = ratings.resolve_level("123")
+
+        assert level_id is None
+        assert fake.id_queries == [123]
+        # 先查名字判断歧义，没命中之后再按名字搜一遍（这里就是同一次查询）
+        assert fake.name_queries == ["123"]
         # 走的是「按名字搜、搜不到」这一支，提示里要把用户输的东西回显出来
-        assert "1234" in err
+        assert "123" in err
+
+    def test_short_digits_resolve_as_an_id_when_it_exists(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """GD 上 1-3 位的 id 也是真关卡，不能一律当名字搜。
+
+        命令帮助写的是「名或 id」，用户输 id 却拿去搜名字，结果是查不到
+        （或者撞上一个名字正好是这串数字的关卡）。
+        """
+        fake = FakeGddl(by_id=_gddl_detail(7, "First Levels"))
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, name, err = ratings.resolve_level("7")
+
+        assert (level_id, name, err) == (7, "First Levels", "")
+        assert fake.name_queries == ["7"]
+
+    def test_number_that_is_both_an_id_and_another_level_name_asks_which(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """数字两边都命中且指向不同关卡时不能替用户选。
+
+        以前只看 ID：ID 存在就直接用，于是想查那个名字叫 "1000" 的关卡时
+        拿到的是 ID=1000 的另一关，界面没有任何提示。
+        """
+        fake = FakeGddl(
+            by_id=_gddl_detail(1000, "Not The One"),
+            by_name=[_gddl_level(555, "1000")],
+        )
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, name, err = ratings.resolve_level("1000")
+
+        assert level_id is None and name is None
+        assert "id:1000" in err, "要告诉用户怎么强制按 ID 查"
+        assert "555" in err and "Not The One" in err, "候选要列全"
+
+    def test_id_prefix_forces_the_id_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`id:1000` 明确按 ID 查，绕过同名的另一关。"""
+        fake = FakeGddl(
+            by_id=_gddl_detail(1000, "Not The One"),
+            by_name=[_gddl_level(555, "1000")],
+        )
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        assert ratings.resolve_level("id:1000") == (1000, "Not The One", "")
+        assert fake.name_queries == []
+
+    def test_id_prefix_requires_a_positive_integer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeGddl()
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        for bad in ("id:", "id:abc", "id:0", "id:-5"):
+            level_id, _name, err = ratings.resolve_level(bad)
+            assert level_id is None
+            assert "正整数" in err
+
+    def test_numeric_level_name_still_resolves_when_the_id_is_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """叫 "1000" 的关卡：没有同号 id 时仍然能按名字找到。"""
+        fake = FakeGddl(by_id=None, by_name=[_gddl_level(555, "1000")])
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        assert ratings.resolve_level("1000")[0] == 555
 
     def test_digits_mixed_with_letters_go_to_name_lookup(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1503,8 +1591,16 @@ class TestFullSearchSessionFetch:
 
         session.fetch(2)
 
+        # raise_on_request_error 是这里的关键：翻页失败要说"服务不可用"，
+        # 不能把它缓存成"服务器说这页是空的"（那就是假的最后一页）。
         assert fake.calls == [
-            {"query": "bloodbath", "page": 2, "diff": -2, "demon_filter": 5}
+            {
+                "query": "bloodbath",
+                "page": 2,
+                "raise_on_request_error": True,
+                "diff": -2,
+                "demon_filter": 5,
+            }
         ]
 
     def test_cached_page_is_not_refetched(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1692,6 +1788,41 @@ class TestFullSearchSessionPaging:
         assert session.current_levels[0].level_id == 9
         assert fake.calls == []
 
+    def test_failed_page_is_not_cached_as_the_last_page(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """一次网络抖动不能被记成"已经到底了"。
+
+        以前重试耗尽返回的是和"服务器明确回 -1"一样的空页，会话把它写进
+        页缓存、把 last_page 定死，用户被告知到底了，网络恢复后同一会话
+        再输 n 也不会重试。
+        """
+        level = _gd_level(level_id=2, level_name="Y", stars=0, length=3)
+        attempts: list[int] = []
+
+        def flaky(*, query: str, page: int = 0, **kwargs: Any) -> SearchPage:
+            attempts.append(page)
+            if page == 1 and attempts.count(1) == 1:
+                raise fullsearch.GDAPIUnavailable("boom")
+            return _search_page([level], total=GD_TOTAL_CAP, page=page)
+
+        monkeypatch.setattr(fullsearch, "search_levels_page", flaky)
+        session = self._session(FakeSearch({}))
+
+        ok, msg = session.go_next()
+
+        assert ok is False
+        assert "不可用" in msg
+        assert 1 not in session.pages, "失败页不能被缓存成空页"
+        assert session.last_page is None
+        assert session.page == 0
+
+        ok, msg = session.go_next()
+
+        assert (ok, msg) == (True, "")
+        assert session.page == 1
+        assert attempts == [1, 1]
+
     def test_current_levels_is_empty_for_an_unfetched_page(self) -> None:
         session = fullsearch.FullSearchSession(
             query=fullsearch.FullSearchQuery(query="x"), page=3
@@ -1833,7 +1964,13 @@ class TestFullSearchStartSession:
         assert list(session.pages) == [0]
         assert session.query.diff == 3
         assert fake.calls == [
-            {"query": "bloodbath", "page": 0, "star": True, "diff": 3}
+            {
+                "query": "bloodbath",
+                "page": 0,
+                "raise_on_request_error": True,
+                "star": True,
+                "diff": 3,
+            }
         ]
 
 
@@ -1900,8 +2037,8 @@ class TestFullSearchAgainstStubbedHttp:
         assert session is None
         assert "绝对搜不到的关卡" in err  # 提示里要回显搜的是什么
 
-    def test_network_failure_is_swallowed_by_gdapi(self, stub_requests) -> None:
-        """requests 抛异常时 gdapi 返回空页，start_session 走「没找到」分支"""
+    def test_network_failure_is_reported_as_unavailable(self, stub_requests) -> None:
+        """网络挂了不等于「没有这个关卡」：提示要说服务不可用，而不是搜不到。"""
         import requests as _requests
 
         stub_requests.post(self.GD_URL, _requests.ConnectTimeout("boom"))
@@ -1909,4 +2046,134 @@ class TestFullSearchAgainstStubbedHttp:
         session, err = fullsearch.start_session("bloodbath")
 
         assert session is None
-        assert "bloodbath" in err  # 网络挂了也走「没找到」那条提示，不是异常
+        assert "不可用" in err
+        assert "没有找到" not in err
+
+
+# ==========================================================================
+# 同一会话的并发翻页
+# ==========================================================================
+class TestConcurrentPaging:
+    """两次「下一页」同时进来时，只能有一页被取到，页码也只能加一次。
+
+    没有串行化时两边都读到同一个旧页码、各取同一页，返回后又各加一次，
+    最终指向一个从没取过的页 —— 用户看到"刚拿到数据却显示空列表"。
+    """
+
+    @staticmethod
+    async def _wait_until(predicate: Any, timeout: float = 5.0) -> None:
+        for _ in range(int(timeout / 0.01)):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("等待超时")
+
+    async def test_fullsearch_two_next_presses_fetch_each_page_once(
+        self, fake_bot: Any, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.conftest import run_handler
+
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        def slow(*, query: str, page: int = 0, **kwargs: Any) -> SearchPage:
+            calls.append(page)
+            if page == 1:
+                started.set()
+                assert release.wait(10), "测试没有及时放行第一页"
+            return _search_page(
+                [_gd_level(level_id=page * 10, level_name=f"P{page}", stars=0, length=3)],
+                total=GD_TOTAL_CAP,
+                page=page,
+            )
+
+        monkeypatch.setattr(fullsearch, "search_levels_page", slow)
+        monkeypatch.setattr(fullsearch, "_arm_timeout", lambda *a, **k: None)
+
+        session = fullsearch.FullSearchSession(
+            query=fullsearch.FullSearchQuery(query="bloodbath")
+        )
+        session.pages[0] = [_gd_level(level_id=0, level_name="P0", stars=0, length=3)]
+        event = make_group_event("n")
+        fullsearch.fullsearch_sessions[event.get_session_id()] = session
+        try:
+            first = asyncio.create_task(
+                run_handler(fullsearch.gdfullsearchselect, fake_bot, event)
+            )
+            await self._wait_until(started.is_set)
+            second = asyncio.create_task(
+                run_handler(fullsearch.gdfullsearchselect, fake_bot, event)
+            )
+            await asyncio.sleep(0.05)
+
+            assert calls == [1], "第二次翻页不能和第一次同时取同一页"
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+        finally:
+            fullsearch.fullsearch_sessions.clear()
+            release.set()
+
+        assert calls == [1, 2]
+        assert session.page == 2
+        assert session.current_levels, "翻到第二页之后不能是空列表"
+
+    async def test_ratings_two_next_presses_fetch_each_page_once(
+        self, fake_bot: Any, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tests.conftest import run_handler
+
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[int] = []
+
+        class SlowGddl(FakeGddl):
+            def getsubmissions(self, level_id: Any, page: int = 0, limit: int = 10, **kw: Any):
+                calls.append(page)
+                if page == 1:
+                    started.set()
+                    assert release.wait(10), "测试没有及时放行第一页"
+                return SubmissionPage(
+                    {
+                        "total": 30,
+                        "limit": limit,
+                        "page": page,
+                        "data": [
+                            {"ID": page + 1, "Rating": 3, "User": {"Name": "u"}}
+                        ],
+                    }
+                )
+
+        monkeypatch.setattr(ratings, "Gddl", SlowGddl())
+        monkeypatch.setattr(ratings, "_arm_ratings_timeout", lambda *a, **k: None)
+
+        session = ratings.RatingsSession(
+            query=ratings.RatingsQuery(target="x"), level_id=1
+        )
+        session.pages[0] = []
+        session.total = 30
+        session.total_pages = 3
+        event = make_group_event("n")
+        ratings.ratings_sessions[event.get_session_id()] = session
+        try:
+            first = asyncio.create_task(
+                run_handler(ratings.gdratingsselect, fake_bot, event)
+            )
+            await self._wait_until(started.is_set)
+            second = asyncio.create_task(
+                run_handler(ratings.gdratingsselect, fake_bot, event)
+            )
+            await asyncio.sleep(0.05)
+
+            assert calls == [1], "第二次翻页不能和第一次同时取同一页"
+
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+        finally:
+            ratings.ratings_sessions.clear()
+            release.set()
+
+        assert calls == [1, 2]
+        assert session.page == 2
+        assert session.current, "翻到第二页之后不能是空列表"

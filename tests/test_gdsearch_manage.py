@@ -12,14 +12,14 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import FakeBot, run_handler, sent_texts
+from tests.conftest import SUPERUSER_ID, FakeBot, run_handler, sent_texts
 from xiaozu_bot.plugins.gdlevelsearch import (
     gdsearchmanage,
     gdsearchmanage_select,
     gdsearchstatus,
 )
 from xiaozu_bot.plugins.gdlevelsearch.commands import manage
-from xiaozu_bot.plugins.gdlevelsearch.updater import runner
+from xiaozu_bot.plugins.gdlevelsearch.updater import paths, runner
 
 
 @pytest.fixture(autouse=True)
@@ -27,6 +27,21 @@ def _clean_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     """每个用例独立的会话状态与上一次更新状态。"""
     monkeypatch.setattr(manage, "manage_sessions", {})
     monkeypatch.setattr(runner, "load_last_run", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_data_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """data/ 与 .staging 也指到 tmp_path。
+
+    手动补 id 会调 getmetadata + publish；不隔离的话测试会读写仓库里真实的
+    榜单快照（.staging 里本来就留着上一次更新没发布的中间产物）。
+    """
+    data = tmp_path / "data"
+    staging = data / ".staging"
+    staging.mkdir(parents=True)
+    monkeypatch.setattr(paths, "DATA_DIR", data)
+    monkeypatch.setattr(paths, "STAGING_DIR", staging)
+    return data
 
 
 @pytest.fixture
@@ -99,6 +114,52 @@ class TestGdsearchManage:
             ("Gamma", "carol"),
         ]
 
+    async def test_manual_id_publishes_only_what_getmetadata_rewrote(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """补一个 id 只能发布本轮改过的文件。
+
+        publish() 不带 allowed 时会遍历整个共享 .staging，把别的任务留下、
+        还没被自己的判定接受的文件一起推到正式目录 —— 一次手工补 id 就能
+        提前上线半份榜单。
+        """
+        _write_unmatched(manage_paths, _sample_entries())
+        unrelated = paths.staged("plat_combined.json")
+        unrelated.write_text('{"levels": [{"id": 9}]}', encoding="utf-8")
+
+        seen_kwargs: dict = {}
+
+        def fake_main(sources=None, **kwargs) -> dict:
+            seen_kwargs.update(kwargs)
+            paths.staged("nlw_levels.json").write_text(
+                '{"levels": [{"id": 1, "tag": "NEW"}]}', encoding="utf-8"
+            )
+            return {"processed": ["nlw_levels.json"], "failed": {}}
+
+        monkeypatch.setattr(manage.getmetadata, "main", fake_main)
+        # 补完要重载内存，否则"立刻生效"只是一句话；这里只记录调用，不真去读盘。
+        reloaded: list[bool] = []
+        monkeypatch.setattr(
+            manage, "reload_all", lambda offline=False: reloaded.append(offline)
+        )
+
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 1 123456"),
+            arg="1 123456",
+        )
+
+        data = paths.DATA_DIR
+        assert (data / "nlw_levels.json").exists()
+        assert not (data / "plat_combined.json").exists(), "无关文件不能被发布"
+        assert unrelated.exists(), "无关文件应该留在 staging 里"
+        # 流水线之外的调用只读正式快照，别把 staging 里的半成品当输入
+        assert seen_kwargs == {"from_published": True}
+        assert reloaded == [True], "发布之后必须重载，否则内存里还是旧榜单"
+
     async def test_last_assign_ends_session(
         self, fake_bot: FakeBot, make_group_event: Any, manage_paths: Path
     ) -> None:
@@ -119,6 +180,39 @@ class TestGdsearchManage:
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 99 1"), arg="99 1"
         )
         assert "序号超出范围" in sent_texts(fake_bot)[-1]
+
+    async def test_second_page_accepts_the_numbers_it_shows(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """清单显示全局序号（第 2 页从 11 起），输入也要收下 11。
+
+        以前要求 1..10 再叠页偏移：照抄屏幕上的 11 得到"序号超出范围"，
+        输入页面上根本没有的 1 才命中第 11 条。
+        """
+        entries = [
+            {"name": f"L{i:02d}", "creator": "c", "reason": "not-found", "added_at": "t"}
+            for i in range(1, 12)
+        ]
+        _write_unmatched(manage_paths, entries)
+        monkeypatch.setattr(manage.getmetadata, "main", lambda sources=None: {"processed": []})
+
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage n"), arg="n"
+        )
+        assert "11. L11 by c" in sent_texts(fake_bot)[-1]
+
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 11 777"),
+            arg="11 777",
+        )
+
+        assert "已记录：L11 by c -> 777" in sent_texts(fake_bot)[-1]
+        cache = _read(manage_paths / "metadata.json")
+        assert cache == [{"name": "L11", "creator": "c", "id": 777}]
 
     async def test_help_subcommand_returns_usage(
         self, fake_bot: FakeBot, make_group_event: Any
@@ -280,7 +374,12 @@ class TestGdsearchManageReload:
     ) -> None:
         """清单是空的时候也要能重载 —— 那才是最需要重载的时刻"""
         calls: list[str] = []
-        monkeypatch.setattr(manage, "reload_all", lambda: calls.append("reload"))
+
+        def fake_reload_all(*, offline: bool = False) -> None:
+            assert offline is True, "manage reload must not touch the network"
+            calls.append("reload")
+
+        monkeypatch.setattr(manage, "reload_all", fake_reload_all)
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage"), arg="reload"
@@ -297,7 +396,12 @@ class TestGdsearchManageReload:
         """有待匹配项时，reload 优先于渲染清单"""
         _write_unmatched(manage_paths, _sample_entries())
         calls: list[str] = []
-        monkeypatch.setattr(manage, "reload_all", lambda: calls.append("reload"))
+
+        def fake_reload_all(*, offline: bool = False) -> None:
+            assert offline is True
+            calls.append("reload")
+
+        monkeypatch.setattr(manage, "reload_all", fake_reload_all)
 
         await run_handler(
             gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 重载"),
@@ -310,7 +414,7 @@ class TestGdsearchManageReload:
     async def test_reload_failure_is_reported_not_raised(
         self, fake_bot: FakeBot, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def boom() -> None:
+        def boom(**kwargs: object) -> None:
             raise RuntimeError("缓存文件坏了")
 
         monkeypatch.setattr(manage, "reload_all", boom)
@@ -321,3 +425,26 @@ class TestGdsearchManageReload:
 
         assert result is True
         assert "重载失败" in sent_texts(fake_bot)[-1]
+
+
+class TestManagePermission:
+    """两个命令都声明了 SUPERUSER，别只靠注释。
+
+    handler 是直接调的（run_handler 不经过权限检查），所以这里单独问一次
+    matcher 的权限对象：非管理员必须是 False，否则一个普通群成员就能用
+    `*gdsearch_manage 1 123` 改线上榜单。
+    """
+
+    async def test_superuser_passes(self, fake_bot: FakeBot, make_group_event: Any) -> None:
+        event = make_group_event("*gdsearch_manage", user_id=int(SUPERUSER_ID))
+
+        assert await gdsearchmanage.permission(fake_bot, event) is True
+        assert await gdsearchstatus.permission(fake_bot, event) is True
+
+    async def test_ordinary_member_is_rejected(
+        self, fake_bot: FakeBot, make_group_event: Any
+    ) -> None:
+        event = make_group_event("*gdsearch_manage", user_id=12345678)
+
+        assert await gdsearchmanage.permission(fake_bot, event) is False
+        assert await gdsearchstatus.permission(fake_bot, event) is False

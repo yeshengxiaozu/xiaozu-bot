@@ -1382,3 +1382,174 @@ class TestLevelPassthrough:
         await draw._fetch_all_data(123)
 
         assert asked == [123]
+
+
+class TestNongIndexReload:
+    """NONG 歌名索引每天被 updater 重写，bot 不能一直用启动时那份。"""
+
+    def test_reload_picks_up_the_new_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "nong_index.json"
+        path.write_text('{"1": {"name": "old"}}', encoding="utf-8")
+        monkeypatch.setattr(draw, "NONG_PATH", path)
+
+        draw.reload_nong_index()
+        assert draw.nong_index == {"1": {"name": "old"}}
+
+        path.write_text('{"1": {"name": "new"}}', encoding="utf-8")
+        draw.reload_nong_index()
+        assert draw.nong_index == {"1": {"name": "new"}}
+
+    def test_wrong_shape_keeps_the_previous_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """合法 JSON 但不是 object（比如一个数组）也不能替换进来。
+
+        索引是按 id 取值的字典；换成 list 之后每张卡片都会在
+        nong_index.get(...) 上抛 AttributeError，而文件本身"解析成功"，
+        只看异常是发现不了的。
+        """
+        path = tmp_path / "nong_index.json"
+        path.write_text('[{"name": "wrong shape"}]', encoding="utf-8")
+        monkeypatch.setattr(draw, "NONG_PATH", path)
+        monkeypatch.setattr(draw, "nong_index", {"9": {"name": "kept"}})
+
+        draw.reload_nong_index()
+
+        assert draw.nong_index == {"9": {"name": "kept"}}
+
+    def test_missing_file_keeps_the_previous_index(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """文件暂时读不到时不能把已加载的索引清空。"""
+        monkeypatch.setattr(draw, "NONG_PATH", tmp_path / "absent.json")
+        monkeypatch.setattr(draw, "nong_index", {"9": {"name": "kept"}})
+
+        draw.reload_nong_index()
+
+        assert draw.nong_index == {"9": {"name": "kept"}}
+
+
+class TestLayoutFallbacks:
+    """排版层最容易被「资源文件缺了」打中，而且失败方式是用户什么都收不到。"""
+
+    def test_background_without_left_bg_still_returns_a_canvas(
+        self, tmp_path: Path
+    ) -> None:
+        data = draw.LevelRenderData(left_bg_path=tmp_path / "missing_bg.png")
+
+        img = draw._draw_background(data)
+
+        assert img.size == (draw.CANVAS_W, draw.CANVAS_H)
+
+    def test_card_without_icon_still_draws(self, tmp_path: Path) -> None:
+        """图标打开失败时 break 出去，不能把整张图带崩。"""
+        data = draw.LevelRenderData(
+            tier_icon_path=tmp_path / "missing_icon.png",
+            skill_icons=[],
+            title_text="GDDL",
+        )
+        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+
+        img = draw._draw_card(canvas, data)
+
+        assert img.size == canvas.size
+
+    def test_sidebar_with_long_text_stops_at_the_bottom(self) -> None:
+        data = draw.LevelRenderData(detail_text="\n".join(f"line {i}" for i in range(200)))
+        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+
+        img = draw._draw_sidebar(canvas, data)
+
+        assert img.size == canvas.size
+
+
+# ==========================================================================
+# enjoyment 0 分
+# ==========================================================================
+class TestEnjoymentZero:
+    """0 分是真实评分，不是"没有数据"。
+
+    以前 line1/line2 用的是真假值判断，0 会走 N/A 分支，卡片分不清
+    "有人评了 0 分"和"没人评"。
+    """
+
+    @staticmethod
+    def _gddl(**overrides: Any) -> Any:
+        payload = {
+            "ID": 123,
+            "Rating": 20.5,
+            "Enjoyment": 0,
+            "Deviation": 1.0,
+            "RatingCount": 10,
+            "EnjoymentCount": 3,
+            "SubmissionCount": 12,
+            "TwoPlayerRating": None,
+            "TwoPlayerEnjoyment": None,
+            "TwoPlayerDeviation": None,
+            "DefaultRating": None,
+            "Showcase": None,
+            "Meta": {
+                "ID": 123,
+                "Name": "Zero Level",
+                "Description": "",
+                "SongID": 456,
+                "Length": 4,
+                "IsTwoPlayer": False,
+                "Difficulty": "Extreme",
+                "Rarity": 4,
+                "PublisherID": None,
+                "UploadedAt": None,
+                "Song": {"ID": 456, "Name": "Song", "Author": "Artist"},
+            },
+        }
+        payload.update(overrides)
+        return GDDLLevel(payload)
+
+    @staticmethod
+    async def _render(monkeypatch: pytest.MonkeyPatch, gddl: Any) -> dict[str, Any]:
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(draw.Gddl, "getlevelbyid", lambda *_args: gddl)
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
+
+        rendered: dict[str, Any] = {}
+
+        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+            rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
+            return Image.new("RGB", (1, 1))
+
+        monkeypatch.setattr(draw, "create_level_image", _fake_create_level_image)
+        await create_image_from_gdlevel(123)
+        return rendered
+
+    async def test_zero_enjoyment_is_printed_not_na(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rendered = await self._render(monkeypatch, self._gddl())
+
+        assert rendered["line2"] == "Enj: 0(3)"
+
+    async def test_missing_enjoyment_is_still_na(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rendered = await self._render(
+            monkeypatch, self._gddl(Enjoyment=None, EnjoymentCount=0)
+        )
+
+        assert rendered["line2"] == "Enj: N/A"
+
+    async def test_zero_two_player_enjoyment_keeps_its_suffix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        gddl = self._gddl(TwoPlayerEnjoyment=0, TwoPlayerRating=0)
+        gddl.Meta.IsTwoPlayer = True
+
+        rendered = await self._render(monkeypatch, gddl)
+
+        assert "0/0(2p)" in rendered["line2"]

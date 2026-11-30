@@ -13,6 +13,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.gd_args import (
     NEXT_WORDS,
     PREV_WORDS,
@@ -103,39 +104,80 @@ def parse_args(text: str) -> RatingsQuery:
 MIN_ID_LEN = 4
 
 
-def resolve_level(target: str) -> tuple[int | None, str | None, str]:
-    """把用户给的关卡名或 id 变成 level_id。
-
-    返回 (level_id, 关卡名, 出错时的提示)。
-    """
-    if len(target) > MIN_ID_LEN and target.isdigit():
-        level_id = int(target)
-        level = Gddl.getlevelbyid(level_id)
-        name = level.Name if level else None
-        return level_id, name, ""
-
-    candidates = Gddl.getlevelsbyname(target)
-    if candidates is None:
-        return None, None, "GDDL 那边没响应，等会再试试"
+def _match_by_name(candidates: list, target: str) -> list:
+    """按名字挑候选：先要完全同名的，没有才退回模糊结果。"""
     normalized = target.strip().lower()
     exact = [
-        lv for lv in candidates
+        lv
+        for lv in candidates
         if lv and getattr(lv, "Name", "").strip().lower() == normalized
     ]
-    pool = exact or [lv for lv in candidates if lv and getattr(lv, "Name", "")]
+    return exact or [lv for lv in candidates if lv and getattr(lv, "Name", "")]
 
-    if not pool:
-        return None, None, f"GDDL 上没有找到「{target}」这个关卡"
-    if len(pool) == 1:
-        return int(pool[0].ID), pool[0].Name, ""
 
-    lines = [f"「{target}」在 GDDL 上匹配到 {len(pool)} 个关卡，请用 id 重新查："]
+def _list_candidates(pool: list, target: str, hint: str) -> str:
+    lines = [f"「{target}」在 GDDL 上匹配到 {len(pool)} 个关卡，请用 {hint} 重新查："]
     for lv in pool[:10]:
         tier = f" t{round(lv.Rating, 2)}" if lv.Rating else ""
         lines.append(f"  {lv.Name}{tier} (ID: {lv.ID})")
     if len(pool) > 10:
         lines.append(f"  ...还有 {len(pool) - 10} 个")
-    return None, None, "\n".join(lines)
+    return "\n".join(lines)
+
+
+def resolve_level(target: str) -> tuple[int | None, str | None, str]:
+    """把用户给的关卡名或 id 变成 level_id。
+
+    返回 (level_id, 关卡名, 出错时的提示)。
+
+    纯数字有两种可能：关卡 ID，或者一个就叫 "1000" 的关卡名。两边都查，
+    只在一边命中就用那一个；两边指向不同关卡时把候选列出来，让用户用
+    ``id:123`` 指定 —— 替用户猜一个，猜错就是"查的不是这关"。
+    MIN_ID_LEN 只是"名字也没找到时，还愿不愿意拿这串数字当 ID 用"的门槛。
+    """
+    if target.lower().startswith("id:"):
+        number = target[3:].strip()
+        if not number.isdigit() or int(number) <= 0:
+            return None, None, "请在 id: 后面写一个正整数，例如 id:123456"
+        level_id = int(number)
+        level = Gddl.getlevelbyid(level_id)
+        return level_id, level.Name if level else None, ""
+
+    named: list | None = None
+    numeric_id = int(target) if target.isdigit() and int(target) > 0 else None
+    if numeric_id is not None:
+        level = Gddl.getlevelbyid(numeric_id)
+        named = Gddl.getlevelsbyname(target)
+        by_name = _match_by_name(named or [], target)
+        choices: dict[int, object] = {int(lv.ID): lv for lv in by_name}
+        if level is not None:
+            choices[numeric_id] = level
+        if len(choices) > 1:
+            return None, None, _list_candidates(
+                list(choices.values()), target, f"id:{target}"
+            )
+        if choices:
+            level_id, found = next(iter(choices.items()))
+            return level_id, found.Name, ""
+        if named is None:
+            # 名字查不了，但这串数字本身还能当 id 用去拉评分
+            if len(target) >= MIN_ID_LEN:
+                return numeric_id, None, ""
+            return None, None, "GDDL 那边没响应，等会再试试"
+        if len(target) >= MIN_ID_LEN:
+            # 两边都没有：按 ID 去查，让 GDDL 自己说"没这关"，比改搜名字准
+            return numeric_id, None, ""
+
+    candidates = named if named is not None else Gddl.getlevelsbyname(target)
+    if candidates is None:
+        return None, None, "GDDL 那边没响应，等会再试试"
+
+    pool = _match_by_name(candidates, target)
+    if not pool:
+        return None, None, f"GDDL 上没有找到「{target}」这个关卡"
+    if len(pool) == 1:
+        return int(pool[0].ID), pool[0].Name, ""
+    return None, None, _list_candidates(pool, target, "id:关卡ID")
 
 
 def format_submission_line(sub: Submission) -> str:
@@ -159,6 +201,9 @@ class RatingsSession:
     pages: dict[int, list[Submission]] = field(default_factory=dict)
     total: int = 0
     total_pages: int = 1
+    # 同一会话的翻页必须串行，理由见 fullsearch.FullSearchSession.lock：
+    # 两次并发「下一页」会各取同一页、各加一次页码，最后指向空页。
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False, compare=False)
 
     @property
     def current(self) -> list[Submission]:
@@ -328,9 +373,11 @@ async def handle_ratings_choice(bot: Bot, event: Event) -> None:
 
     if choice in NEXT_WORDS or choice in PREV_WORDS:
         go = session.go_next if choice in NEXT_WORDS else session.go_prev
-        ok, msg = await asyncio.to_thread(go)
+        async with session.lock:
+            ok, msg = await await_thread_completion(go)
+            reply = session.render() if ok else msg
         _arm_ratings_timeout(bot, event, session_id)
-        await gdratingsselect.finish(session.render() if ok else msg)
+        await gdratingsselect.finish(reply)
 
     # 其他消息一概不理，别吞群聊
     await gdratingsselect.finish()

@@ -16,6 +16,8 @@ icons（gamemode 图标的参数拼装与拼图几何）。
 from __future__ import annotations
 
 import json
+import threading
+import time
 import zipfile
 
 # datetime 只在这里用来造固定日期，绝不取 now()
@@ -540,7 +542,18 @@ class TestGddlGetSubmissions:
         assert call["url"] == "https://gdladder.com/api/levels/1000/submissions"
         assert call["params"] == {"page": 0, "limit": GDDL_SUBMISSION_LIMIT}
         assert call["timeout"] == 15
-        assert call["headers"]["Authorization"] == f"Bearer {gddlapi.apikey}"
+        # 没有配置 key 时不带这个头（GDDL 会 401，搜索退回本地快照）。
+        assert "Authorization" not in call["headers"]
+
+    def test_configured_key_is_sent_as_bearer(
+        self, stub_requests: Any, make_response: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stub_requests.get("/submissions", make_response(json_data={}))
+        monkeypatch.setattr(gddlapi, "apikey", "test-key")
+
+        Gddl.getsubmissions(1000)
+
+        assert stub_requests.calls[-1]["headers"]["Authorization"] == "Bearer test-key"
 
     @pytest.mark.parametrize(
         ("page_in", "expected"),
@@ -1521,6 +1534,44 @@ class TestNlwLoading:
         nlwapi.reload()
         assert len(nlwapi.nlwlevels) == 2
         assert len(nlwapi.nlwlevel_dict) == 2
+
+    def test_reload_never_exposes_an_empty_table(
+        self, nlw_workspace: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """读者在 reload 期间不应看到空表。
+
+        以前是「先 clear 再读文件」，读文件那几十毫秒里搜索会返回空结果。
+        现在新表在锁外建好、锁内一次性替换，读者全程能看到完整数据。
+        """
+        nlw_workspace(
+            "nlw_levels.json",
+            {"levels": [make_nlw_row(1, "OnlyOne")], "timestamp": int(time.time())},
+        )
+        nlwapi.reload()
+        assert Nlw.getlevelbyname("OnlyOne")
+
+        real_load = json.load
+
+        def slow_load(*args: Any, **kwargs: Any) -> Any:
+            payload = real_load(*args, **kwargs)
+            time.sleep(0.02)  # widen the window the old clear-then-append had
+            return payload
+
+        monkeypatch.setattr(nlwapi.json, "load", slow_load)
+        empty_reads: list[str] = []
+
+        def reader() -> None:
+            for _ in range(60):
+                if not Nlw.getlevelbyname("OnlyOne"):
+                    empty_reads.append("empty")
+                time.sleep(0.001)
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        nlwapi.reload()
+        thread.join()
+
+        assert empty_reads == []
 
     def test_dict_is_keyed_by_raw_id_type(self, nlw_workspace: Any) -> None:
         """json 里 id 是数字，查询表的键就是 int。"""

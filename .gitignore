@@ -43,6 +43,10 @@ venv.bak/
 # PyInstaller
 *.manifest
 *.spec
+# Build outputs: guess/dist.zip is a 57 MB PyInstaller bundle that no code
+# reads. Keep it out of the tree so clones and CI checkouts stay small.
+*.exe
+dist.zip
 
 # Installer logs
 pip-log.txt

@@ -87,6 +87,32 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _snapshot(tag: str, name: str = "nlw_levels.json") -> str:
+    """A minimal but readable snapshot, so publish() can count its records.
+
+    publish() now refuses to replace a good file with one it cannot parse
+    (that is what a truncated write looks like), so fixtures must write real
+    JSON instead of placeholder strings.
+    """
+    if name == "nong_index.json":
+        # Values are song objects, not scalars: publish() now refuses to count
+        # a mapping whose values are not objects (that shape is a parse
+        # accident, and counting it would let a broken file replace a good one).
+        return json.dumps({str(index + 1): {"tag": tag} for index in range(2)})
+    return json.dumps({"levels": [{"id": 1, "tag": tag}]})
+
+
+def _tag(path: Path) -> str:
+    """Read back the tag written by _snapshot."""
+    payload = _read_json(path)
+    if isinstance(payload, list):
+        return payload[0]["tag"]
+    if "levels" in payload:
+        return payload["levels"][0]["tag"]
+    value = next(iter(payload.values()))
+    return value["tag"] if isinstance(value, dict) else value
+
+
 class FakeClock:
     """替换 job 模块里的 `time`，把 sleep 记下来而不是真睡。"""
 
@@ -212,15 +238,19 @@ class TestPaths:
         self, data_dirs: SimpleNamespace
     ) -> None:
         # 故意乱序写入，验证返回值是按 PUBLISHED_FILES 的顺序而不是写入顺序
-        (data_dirs.staging / "nong_index.json").write_text("n", encoding="utf-8")
-        (data_dirs.staging / "nlw_levels.json").write_text("a", encoding="utf-8")
+        (data_dirs.staging / "nong_index.json").write_text(
+            _snapshot("n", "nong_index.json"), encoding="utf-8"
+        )
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            _snapshot("a"), encoding="utf-8"
+        )
         (data_dirs.staging / "tpl.json").write_text("mid", encoding="utf-8")
 
         moved = paths.publish()
 
         assert moved == ["nlw_levels.json", "nong_index.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "a"
-        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == "n"
+        assert _tag(data_dirs.data / "nlw_levels.json") == "a"
+        assert _tag(data_dirs.data / "nong_index.json") == "n"
         # 搬走之后 staging 里不该再有这两个
         assert not (data_dirs.staging / "nlw_levels.json").exists()
         # 中间产物不发布，留在 staging
@@ -228,21 +258,31 @@ class TestPaths:
         assert not (data_dirs.data / "tpl.json").exists()
 
     def test_publish_覆盖上一次的同名文件(self, data_dirs: SimpleNamespace) -> None:
-        (data_dirs.data / "lw_levels.json").write_text("old", encoding="utf-8")
-        (data_dirs.staging / "lw_levels.json").write_text("new", encoding="utf-8")
+        (data_dirs.data / "lw_levels.json").write_text(
+            _snapshot("old"), encoding="utf-8"
+        )
+        (data_dirs.staging / "lw_levels.json").write_text(
+            _snapshot("new"), encoding="utf-8"
+        )
 
         assert paths.publish() == ["lw_levels.json"]
-        assert (data_dirs.data / "lw_levels.json").read_text(encoding="utf-8") == "new"
+        assert _tag(data_dirs.data / "lw_levels.json") == "new"
 
     def test_publish_只发布_allowed_里的文件(self, data_dirs: SimpleNamespace) -> None:
-        (data_dirs.staging / "nlw_levels.json").write_text("new", encoding="utf-8")
-        (data_dirs.staging / "idl.json").write_text("new-idl", encoding="utf-8")
-        (data_dirs.data / "idl.json").write_text("old-idl", encoding="utf-8")
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            _snapshot("new"), encoding="utf-8"
+        )
+        (data_dirs.staging / "idl.json").write_text(
+            _snapshot("new-idl"), encoding="utf-8"
+        )
+        (data_dirs.data / "idl.json").write_text(
+            _snapshot("old-idl"), encoding="utf-8"
+        )
 
         moved = paths.publish(allowed={"nlw_levels.json"})
 
         assert moved == ["nlw_levels.json"]
-        assert (data_dirs.data / "idl.json").read_text(encoding="utf-8") == "old-idl"
+        assert _tag(data_dirs.data / "idl.json") == "old-idl"
         # 闭包外的文件留在 staging 方便排查，线上保留旧快照
         assert (data_dirs.staging / "idl.json").exists()
 
@@ -250,6 +290,98 @@ class TestPaths:
         self, data_dirs: SimpleNamespace
     ) -> None:
         assert paths.publish() == []
+
+    def test_publish_拒绝替换成读不出条数的文件(
+        self, data_dirs: SimpleNamespace
+    ) -> None:
+        """半截 JSON 是"写坏了"，不是"新数据"：旧快照必须留着。"""
+        (data_dirs.data / "nlw_levels.json").write_text(
+            _snapshot("OLD"), encoding="utf-8"
+        )
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            '{"levels": [{"id": 1', encoding="utf-8"
+        )
+
+        assert paths.publish() == []
+
+        assert _tag(data_dirs.data / "nlw_levels.json") == "OLD"
+        assert (data_dirs.staging / "nlw_levels.json").exists()
+
+    def test_publish_拒绝把映射表缩到一条(
+        self, data_dirs: SimpleNamespace
+    ) -> None:
+        """nong_index.json 是 id -> 歌曲 的字典，缩水保护对它也生效。
+
+        以前 _entry_count 只认 {"levels": [...]}，字典一律返回 None，
+        于是"从几百条缩到一条"照样发布。
+        """
+        (data_dirs.data / "nong_index.json").write_text(
+            json.dumps({str(i): {"name": f"song{i}"} for i in range(10)}),
+            encoding="utf-8",
+        )
+        (data_dirs.staging / "nong_index.json").write_text(
+            json.dumps({"1": {"name": "only-one"}}), encoding="utf-8"
+        )
+
+        assert paths.publish() == []
+
+        assert len(_read_json(data_dirs.data / "nong_index.json")) == 10
+
+    def test_publish_映射表变大照常发布(
+        self, data_dirs: SimpleNamespace
+    ) -> None:
+        (data_dirs.data / "nong_index.json").write_text(
+            '{"1": {"id": 1}}', encoding="utf-8"
+        )
+        (data_dirs.staging / "nong_index.json").write_text(
+            '{"1": {"id": 1}, "2": {"id": 2}}', encoding="utf-8"
+        )
+
+        assert paths.publish() == ["nong_index.json"]
+        assert _read_json(data_dirs.data / "nong_index.json") == {
+            "1": {"id": 1},
+            "2": {"id": 2},
+        }
+
+    def test_单个文件替换失败不影响其它文件(
+        self, data_dirs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Windows 上文件被占用时 os.replace 会 EPERM。
+
+        以前这条异常会直接从 publish() 冒出去，整个批次停在那一个文件上，
+        后面的合格快照一个都发不出去。
+        """
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            _snapshot("NEW"), encoding="utf-8"
+        )
+        (data_dirs.staging / "idl.json").write_text(
+            _snapshot("NEW-IDL"), encoding="utf-8"
+        )
+
+        real_replace = paths.os.replace
+
+        def flaky(src: Any, dst: Any) -> None:
+            if Path(dst).name == "nlw_levels.json":
+                raise PermissionError("被别的进程占着")
+            real_replace(src, dst)
+
+        monkeypatch.setattr(paths.os, "replace", flaky)
+
+        assert paths.publish() == ["idl.json"]
+        assert not (data_dirs.data / "nlw_levels.json").exists()
+        assert (data_dirs.staging / "nlw_levels.json").exists()
+        assert _tag(data_dirs.data / "idl.json") == "NEW-IDL"
+
+    def test_publish_没有旧文件时不看条数(
+        self, data_dirs: SimpleNamespace
+    ) -> None:
+        """首次更新没有可比对象，一条也要发布，否则新部署永远拿不到数据。"""
+        (data_dirs.staging / "nlw_levels.json").write_text(
+            _snapshot("FIRST"), encoding="utf-8"
+        )
+
+        assert paths.publish() == ["nlw_levels.json"]
+        assert _tag(data_dirs.data / "nlw_levels.json") == "FIRST"
 
     def test_clear_staging_只删文件不删子目录(
         self, data_dirs: SimpleNamespace
@@ -347,10 +479,14 @@ class TestRunnerRunAll:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text(
+                _snapshot("NEW"), encoding="utf-8"
+            )
 
         def job_batch() -> None:
-            paths.staged("plat_combined.json").write_text("COMBINED", encoding="utf-8")
+            paths.staged("plat_combined.json").write_text(
+                _snapshot("COMBINED"), encoding="utf-8"
+            )
 
         _install_jobs(
             monkeypatch,
@@ -364,10 +500,8 @@ class TestRunnerRunAll:
         assert result["failed"] == []
         assert sorted(result["success"]) == ["batch", "nlw"]
         assert result["published"] == ["nlw_levels.json", "plat_combined.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "NEW"
-        assert (
-            data_dirs.data / "plat_combined.json"
-        ).read_text(encoding="utf-8") == "COMBINED"
+        assert _tag(data_dirs.data / "nlw_levels.json") == "NEW"
+        assert _tag(data_dirs.data / "plat_combined.json") == "COMBINED"
         assert list(data_dirs.staging.iterdir()) == []
 
     async def test_单个_job_失败只跳过它的直接下游(
@@ -377,12 +511,14 @@ class TestRunnerRunAll:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """核心不变量：失败不横向传染，互不相关的分支照常发布。"""
-        (data_dirs.data / "idl.json").write_text("OLD", encoding="utf-8")
+        (data_dirs.data / "idl.json").write_text(_snapshot("OLD"), encoding="utf-8")
         ran: list[str] = []
 
         def job_ok() -> None:
             ran.append("nlw")
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text(
+                _snapshot("NEW"), encoding="utf-8"
+            )
 
         def job_bad() -> None:
             ran.append("idl")
@@ -390,7 +526,9 @@ class TestRunnerRunAll:
 
         def job_unrelated() -> None:
             ran.append("sfh")
-            paths.staged("nong_index.json").write_text("FRESH", encoding="utf-8")
+            paths.staged("nong_index.json").write_text(
+                _snapshot("FRESH", "nong_index.json"), encoding="utf-8"
+            )
 
         def job_downstream() -> None:  # pragma: no cover - 不该被跑到
             ran.append("batch")
@@ -421,10 +559,10 @@ class TestRunnerRunAll:
         assert result["skipped"][0]["job"] == "batch"
         assert "表格挂了" in result["failed"][0]["error"]
         assert result["published"] == ["nlw_levels.json", "nong_index.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "NEW"
-        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == "FRESH"
+        assert _tag(data_dirs.data / "nlw_levels.json") == "NEW"
+        assert _tag(data_dirs.data / "nong_index.json") == "FRESH"
         # 失败分支保留旧快照
-        assert (data_dirs.data / "idl.json").read_text(encoding="utf-8") == "OLD"
+        assert _tag(data_dirs.data / "idl.json") == "OLD"
 
     async def test_静默_return_没写文件也算失败(
         self,
@@ -456,7 +594,9 @@ class TestRunnerRunAll:
         (data_dirs.staging / "hds_levels.json").write_text("STALE", encoding="utf-8")
 
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text(
+                _snapshot("NEW"), encoding="utf-8"
+            )
 
         _install_jobs(
             monkeypatch, {"nlw": job_nlw},
@@ -562,7 +702,9 @@ class TestRunnerRunAll:
         monkeypatch.setattr(runner, "_lock", asyncio.Lock())
 
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text(
+                _snapshot("NEW"), encoding="utf-8"
+            )
 
         _install_jobs(
             monkeypatch, {"nlw": job_nlw},
@@ -588,7 +730,9 @@ class TestDependencyIsolation:
         def make_writer(name: str):
             def _job() -> None:
                 for filename in runner.OUTPUTS[name]:
-                    paths.staged(filename).write_text(f"NEW-{name}", encoding="utf-8")
+                    paths.staged(filename).write_text(
+                        _snapshot(f"NEW-{name}", filename), encoding="utf-8"
+                    )
 
             return _job
 
@@ -616,7 +760,7 @@ class TestDependencyIsolation:
         fresh_lock: asyncio.Lock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        (data_dirs.data / "idl.json").write_text("OLD", encoding="utf-8")
+        (data_dirs.data / "idl.json").write_text(_snapshot("OLD"), encoding="utf-8")
         seen_sources = self._fake_jobs(monkeypatch, {"idl"})
 
         result = await runner.run_all_async()
@@ -630,9 +774,42 @@ class TestDependencyIsolation:
         assert "idl.json" not in result["published"]  # 失败上游不发布
         assert "plat_combined.json" in result["published"]
         assert "nong_index.json" in result["published"]
-        assert (data_dirs.data / "idl.json").read_text(encoding="utf-8") == "OLD"
+        assert _tag(data_dirs.data / "idl.json") == "OLD"
         assert (data_dirs.data / "nlw_levels.json").exists()
         assert runner.load_last_run()["failed"] == result["failed"]
+
+    async def test_发布被拒绝的闭包要进失败列表(
+        self,
+        data_dirs: SimpleNamespace,
+        fresh_lock: asyncio.Lock,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """任务"成功"但文件被发布器拒了，也必须算这一轮失败。
+
+        以前只有 publish() 里一行 error 日志，`*gdsearch_status` 里这一轮
+        仍然显示全部成功，而线上其实还是旧快照。
+        """
+
+        def job_truncated() -> None:
+            paths.staged("nlw_levels.json").write_text("{半截", encoding="utf-8")
+
+        _install_jobs(
+            monkeypatch,
+            {"nlw": job_truncated},
+            outputs={"nlw": ("nlw_levels.json",)},
+        )
+
+        result = await runner.run_all_async()
+
+        assert "nlw" in result["success"]
+        assert "nlw_levels.json" not in result["published"]
+        assert {
+            "job": "publish:nlw_levels.json",
+            "error": "staged output was rejected by publish()",
+            "type": "PublishRejected",
+        } in result["failed"]
+        assert runner.load_last_run()["failed"] == result["failed"]
+        assert not (data_dirs.data / "nlw_levels.json").exists()
 
     async def test_platdiff_失败时_platbatch_被跳过但其它分支照常发布(
         self,
@@ -640,16 +817,16 @@ class TestDependencyIsolation:
         fresh_lock: asyncio.Lock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        (data_dirs.data / "plat_combined.json").write_text("OLD", encoding="utf-8")
+        (data_dirs.data / "plat_combined.json").write_text(
+            _snapshot("OLD"), encoding="utf-8"
+        )
         self._fake_jobs(monkeypatch, {"platdiff"})
 
         result = await runner.run_all_async()
 
         assert [entry["job"] for entry in result["skipped"]] == ["platbatch"]
         assert "plat_combined.json" not in result["published"]
-        assert (
-            data_dirs.data / "plat_combined.json"
-        ).read_text(encoding="utf-8") == "OLD"
+        assert _tag(data_dirs.data / "plat_combined.json") == "OLD"
         # 元数据分支和完全独立的分支都不受影响
         assert "nlw_levels.json" in result["published"]
         assert "ratedplus.json" in result["published"]
@@ -1053,6 +1230,46 @@ class TestMergePlatData:
             ],
         )
         assert platbatch.merge_plat_data() == {}
+
+    @pytest.mark.parametrize("blank", ["", "   ", None])
+    def test_空_ID_的不同写法都算没有_ID(
+        self, data_dirs: SimpleNamespace, blank: object
+    ) -> None:
+        """表格解析把缺 ID 的格子写成空串，而不是 None。
+
+        以前只有 None 算"没有 ID"，于是主关加两个空 ID 变体都写进同一个
+        "" 键，前两个被后一个覆盖，等派生阶段要继承 ID 时已经没得继承了。
+        """
+        self._write_sources(
+            data_dirs,
+            platdiff_entries=[
+                {"name": "Null", "id": "138993732"},
+                {"name": "Null (Deathless)", "id": blank, "tier": "6"},
+                {"name": "Null (Coin)", "id": blank, "tier": "7"},
+            ],
+        )
+
+        merged = platbatch.merge_plat_data()
+
+        assert set(merged) == {"Null", "Null (Deathless)", "Null (Coin)"}
+        assert merged["Null (Deathless)"].id is None
+        assert merged["Null (Coin)"].id is None
+        # 派生阶段从主关继承，两个变体都要拿到同一个 ID
+        merged = platbatch.process_derived_levels(merged)
+        assert merged["Null (Deathless)"].id == "138993732"
+        assert merged["Null (Coin)"].id == "138993732"
+
+    def test_平台索引里的空_ID_不占键(self, data_dirs: SimpleNamespace) -> None:
+        """tpl/pemonlist 里 id 为空的记录不能都挤到 "" 这个键上。"""
+        self._write_sources(
+            data_dirs,
+            tpl_map={"a": {"id": "", "position": "1"}, "b": {"id": " ", "position": "2"}},
+            platdiff_entries=[],
+        )
+
+        merged = platbatch.merge_plat_data()
+
+        assert merged == {}
 
     def test_名字两端空白被裁掉后再合并(self, data_dirs: SimpleNamespace) -> None:
         self._write_sources(
@@ -2476,19 +2693,16 @@ class TestSheetAPI:
             "developerKey": "MY-KEY",
         }
 
-    def test_get_service_没设环境变量就用内置那把(
+    def test_get_service_没设环境变量就明确报错(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        captured: dict = {}
-        monkeypatch.setattr(
-            googlesheetapi,
-            "build",
-            lambda name, version, **kw: captured.update(kw) or "SERVICE",
-        )
+        """没有回退 key：缺配置要说出来，不能拿一把共享 key 静默顶着。"""
         monkeypatch.delenv("GOOGLE_SHEETS_API_KEY", raising=False)
 
-        googlesheetapi.SheetAPI.get_service()
-        assert captured["developerKey"].startswith("AIza")
+        with pytest.raises(RuntimeError) as caught:
+            googlesheetapi.SheetAPI.get_service()
+
+        assert "GOOGLE_SHEETS_API_KEY" in str(caught.value)
 
     def test_get_column_values_整列取值(self) -> None:
         service = FakeSheetsService(
@@ -3546,12 +3760,23 @@ class TestNotify:
         assert notify._error_key(ValueError("boom")) == "ValueError:boom"
         assert notify._error_key(KeyError("k")) == "KeyError:'k'"
 
+    def test_qq_的裸_openid_要补_c2c_前缀(self) -> None:
+        """原来 ADMIN_ID 是裸 openid，send_private 会直接抛 AdapterFeatureUnsupported，
+        通知永远发不出去 —— 这里把翻译规则钉住。"""
+        openid = "F64625024CCE65B4A389808F50896488"
+        assert notify._private_target(openid, qq=True) == f"qq:c2c:{openid}"
+        # OneBot 是数字号，原样交给 send_private
+        assert notify._private_target("3251605531", qq=False) == "3251605531"
+        # 已经是适配器中立键的不要再套一层
+        assert notify._private_target("qq:dms:42", qq=True) == "qq:dms:42"
+
     async def test_把错误私聊给管理员(self, notify_env: Any) -> None:
         await notify.report_error("数据更新失败", ValueError("boom"), {"job": "nlw"})
 
         assert notify_env.called_apis == ["send_private_msg"]
         api, payload = notify_env.calls[0]
-        assert payload["user_id"] == notify.ADMIN_ID
+        # 收件人来自 SUPERUSERS（conftest 里是 10000），不再有单独的 ADMIN_ID
+        assert payload["user_id"] == "10000"
         # 只认「这条通知说的是哪件事」：标题、异常类型、异常消息、上下文都带上了
         # 就行，模板怎么排版、怎么措辞不管
         msg = payload["message"]
@@ -3645,6 +3870,32 @@ class TestGddlUpdateJob:
             lock.release()
 
         assert called == []
+
+    def test_fetch_直接写正式快照并重载索引(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """03:00 的 GDDL 抓取比主流水线慢十几分钟，走 staging 永远发不出去。
+
+        必须默认写到 data/ 并顺手 reload，否则这 20 分钟白跑、内存索引还是
+        前一天的数据。
+        """
+        calls: list[tuple[tuple, dict]] = []
+
+        def fake_refresh(*args: Any, **kwargs: Any) -> bool:
+            calls.append((args, kwargs))
+            return True
+
+        monkeypatch.setattr(gddl.gddl_store, "refresh", fake_refresh)
+
+        gddl.fetch()
+
+        assert calls == [((), {})]
+
+    def test_fetch_失败时抛错让上层上报(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(gddl.gddl_store, "refresh", lambda *a, **k: False)
+
+        with pytest.raises(RuntimeError):
+            gddl.fetch()
 
 
 class TestDailyUpdateJob:

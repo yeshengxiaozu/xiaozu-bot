@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,10 @@ levels: list[UnratedLevel] = []
 by_name: dict[str, UnratedLevel] = {}
 by_id: dict[int, UnratedLevel] = {}
 
+# Same read/write split as ratedplusapi: reload builds fresh tables on a worker
+# thread, then swaps them in place under this lock.
+_lock = threading.RLock()
+
 def _read_payload(path: Path) -> dict[str, Any] | None:
     """Return the snapshot payload, or None when it is missing or unreadable."""
     try:
@@ -65,12 +70,11 @@ def _rebuild(payload: dict[str, Any]) -> int:
         except (AttributeError, KeyError, TypeError, ValueError):
             logger.warning(f"[UnratedLevel] 有一条数据格式不对，跳过: {row!r}")
 
-    levels[:] = parsed
-    by_name.clear()
-    by_id.clear()
-    for level in levels:
-        by_name[level.name.strip().lower()] = level
-        previous = by_id.get(level.id)
+    fresh_by_name: dict[str, UnratedLevel] = {}
+    fresh_by_id: dict[int, UnratedLevel] = {}
+    for level in parsed:
+        fresh_by_name[level.name.strip().lower()] = level
+        previous = fresh_by_id.get(level.id)
         if previous is not None:
             # This file is hand-edited, so a duplicated id is an easy typo.
             # Without a warning the two levels silently share one index entry
@@ -80,8 +84,15 @@ def _rebuild(payload: dict[str, Any]) -> int:
                 f"{previous.name!r} 被 {level.name!r} 覆盖，"
                 f"查前者会拿到后者的 note"
             )
-        by_id[level.id] = level
-    return len(levels)
+        fresh_by_id[level.id] = level
+
+    with _lock:
+        levels[:] = parsed
+        by_name.clear()
+        by_name.update(fresh_by_name)
+        by_id.clear()
+        by_id.update(fresh_by_id)
+        return len(levels)
 
 
 def load() -> None:
@@ -117,7 +128,8 @@ class UnratedLevels:
         key = (name or "").strip().lower()
         if not key:
             return None
-        return by_name.get(key)
+        with _lock:
+            return by_name.get(key)
 
     @staticmethod
     def get_note(level_id: int) -> str | None:
@@ -126,5 +138,6 @@ class UnratedLevels:
             level_id = int(level_id)
         except (TypeError, ValueError):
             return None
-        level = by_id.get(level_id)
+        with _lock:
+            level = by_id.get(level_id)
         return level.note if level is not None else None

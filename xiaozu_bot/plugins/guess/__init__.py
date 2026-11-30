@@ -181,6 +181,15 @@ def getid(event: Event) -> str:
     return "g" + get_group_id(event)
 
 
+# 出题要跨好几个 await（抽图、裁图、写答案）。同群两个人同时发 *guess 时，
+# 双方都能通过 can_start() 的检查，后写的那次会把先出的题的答案覆盖掉——
+# 群里看到两张题图，只有一个答案，先出的那张永远答不出来。
+# 事件循环是单线程的，"检查 + 占位"之间不 await 就是原子的；占位在 finally
+# 里释放，出题中途失败也不会把这个会话永久锁死。
+OPEN_QUESTION_MESSAGE = "请先输入*guess_giveup结束目前的题目！"
+_starting: set[str] = set()
+
+
 def get_variance(image) -> tuple[float, float, float]:
     # 原来是 image.getdata() 逐像素手算 E[x²]-E[x]²。Pillow 12 把 getdata()
     # 标成了废弃（Pillow 14 移除），而 pytest 那边配了
@@ -255,7 +264,7 @@ async def can_start(
     session_id = getid(event)
     answer = r.hget(ANSWER_KEY, session_id)
     if answer is not None and answer != NOTHING_ANSWER and is_group_event(event):
-        await matcher.finish("请先输入*guess_giveup结束目前的题目！", at_sender=True)
+        await matcher.finish(OPEN_QUESTION_MESSAGE, at_sender=True)
 
 
 def _crop_and_save(
@@ -363,7 +372,21 @@ async def guessstart(
         _crop_and_save, image_path, crop_width, crop_height, cropped_path
     )
 
-    r.set(f"{COOLDOWN_PREFIX}{session_id}", answer, ex=45)
+    # Whatever was registered before this round has to come back if the image
+    # never reaches the group: a send failure would otherwise leave a question
+    # nobody saw, plus a 45s cooldown that blocks the next *guess_start.
+    # Private chats allow replacing an open question, so the old answer may be
+    # a real one and is restored rather than dropped.
+    cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+    previous = {
+        "cooldown": r.get(cooldown_key),
+        "cooldown_ttl": r.ttl(cooldown_key),
+        ANSWER_KEY: r.hget(ANSWER_KEY, session_id),
+        ANSWER_POSITION_KEY: r.hget(ANSWER_POSITION_KEY, session_id),
+        ANSWER_ORI_KEY: r.hget(ANSWER_ORI_KEY, session_id),
+    }
+
+    r.set(cooldown_key, answer, ex=45)
     r.hset(ANSWER_KEY, session_id, answer)
     r.hset(
         ANSWER_POSITION_KEY,
@@ -372,20 +395,55 @@ async def guessstart(
     )
     r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
 
-    await send_image(
-        bot,
-        event,
-        cropped_path,
-        after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
-        at_sender=True,
-        keyboard=GUESS_KEYBOARD,
-    )
+    try:
+        await send_image(
+            bot,
+            event,
+            cropped_path,
+            after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
+            at_sender=True,
+            keyboard=GUESS_KEYBOARD,
+        )
+    except BaseException:
+        _restore_guess_state(session_id, previous)
+        raise
+
+
+def _restore_guess_state(session_id: str, previous: dict) -> None:
+    """把开题前的答案/冷却放回去（send_image 失败时用）。"""
+    try:
+        for name in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY):
+            value = previous.get(name)
+            if isinstance(value, str):
+                r.hset(name, session_id, value)
+            else:
+                r.hdel(name, session_id)
+        cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+        ttl = previous.get("cooldown_ttl")
+        value = previous.get("cooldown")
+        if isinstance(value, str) and isinstance(ttl, int) and ttl > 0:
+            r.set(cooldown_key, value, ex=ttl)
+        elif isinstance(value, str) and ttl == -1:
+            r.set(cooldown_key, value)
+        else:
+            r.delete(cooldown_key)
+    except Exception:
+        logger.exception("guess: 恢复开题前的状态失败")
 
 
 def _guess_start_handler(matcher: Matcher, size: tuple[int, int]):
     async def handler(bot: Bot, event: Event) -> None:
-        await can_start(matcher, event)
-        await guessstart(bot, size, matcher, event)
+        # 占位必须和检查连着做：can_start 之后有几个 await，两个并发的出题
+        # 都能通过检查，后写的那次会覆盖先出的题的答案。
+        session_id = getid(event)
+        if session_id in _starting:
+            await matcher.finish(OPEN_QUESTION_MESSAGE, at_sender=True)
+        _starting.add(session_id)
+        try:
+            await can_start(matcher, event)
+            await guessstart(bot, size, matcher, event)
+        finally:
+            _starting.discard(session_id)
         await matcher.finish()
 
     return handler
@@ -539,13 +597,14 @@ async def handle_guess_count() -> None:
 async def handle_guess_test(bot: Bot, event: Event) -> None:
     for _ in range(5):
         _, image_path = await _pick_random_shot(guess_test)
-        image = Image.open(image_path)
-        width, height = image.size
-        left = random.randint(0, width - crop_width)
-        top = random.randint(0, height - crop_height)
-        right = left + crop_width
-        bottom = top + crop_height
-        cropped_image = image.crop((left, top, right, bottom))
+        # 和 _crop_and_save 一样用 with 兜住句柄，否则 Windows 上源图会被锁住。
+        with Image.open(image_path) as image:
+            width, height = image.size
+            left = random.randint(0, width - crop_width)
+            top = random.randint(0, height - crop_height)
+            right = left + crop_width
+            bottom = top + crop_height
+            cropped_image = image.crop((left, top, right, bottom))
 
         PICTURES_DIR.mkdir(parents=True, exist_ok=True)
         cropped_path = PICTURES_DIR / "test.png"

@@ -194,6 +194,11 @@ python -m pytest --cov=xiaozu_bot --cov-report=term-missing  # 覆盖率 + 没�
 python -m pip install -e ".[dev]"
 ```
 
+CI 的测试工具版本钉在 `.github/workflows/ci.yml`（pytest / pytest-asyncio /
+pytest-cov），lint 版本钉在 `requirements-lint.txt`（ruff）。它们不会自己跟着
+PyPI 走，所以升级时要先按上面的命令在本地跑一遍，再改钉住的版本号 —— 否则
+「本地绿 = CI 绿」只是碰巧。
+
 ### `nb run` 说找不到 python / `No Python at '"...\python.exe'`
 
 症状（Windows，根目录直接 `nb run`）：
@@ -284,6 +289,8 @@ GDDL 是独立于主流水线的后台任务，快照发布为
 `xiaozu_bot/plugins/gdlevelsearch/data/gddl_levels.json`。它每天凌晨 3 点和主更新
 同时启动（`updater/__init__.py` 里的 `gddl_update_job`），每天 07:00 还会运行
 `gddl_snapshot_refresh_job` 刷新快照；GDDL 失败只上报管理员，不影响主流水线。
+两个 job 都**直写 `data/`**、不走 `data/.staging/`：这份快照比主流水线慢十几分钟，
+走 staging 时永远赶不上那一次 `publish()`，要等下一轮 `clear_staging()` 被删掉。
 快照扫描允许非首页失败：已抓到的页会与旧快照按 ID 合并后发布，失败页记录在
 `failedPages`，`partial` 标记本轮是否为部分成功。`gddlapi.py` 的名称/搜索查询
 会回退到这份快照；按 ID 查询需要显式传 `fallback=True` 才返回降级的
@@ -341,11 +348,11 @@ python scripts/run_updater.py tpl
 - `updater/jobs/sfh.py`（以及 `tpl.py` / `pemonlist.py`）—— 拿到非 200 会静默
   return，不写文件。runner 现在会在任务结束后校验 `OUTPUTS`：没落盘就记
   `MissingOutputError` 并跳过直接下游，但 job 内部的日志仍是排查第一手信息。
-- `nong_index.json` 发布了但没人 reload 它 —— `draw.py` 的 `nong_index` 是 import 期读一次，
-  要等重启 bot 才生效
 
 ### 已经修掉的（别再照着老文档怀疑它们）
 
+- ~~`nong_index.json` 发布了但没人 reload 它~~ —— 现在是 `draw.reload_nong_index()`，
+  挂在 `reload_all()` 的源列表里，每天更新后跟着重载；文件读不到时保留旧索引。
 - ~~单个任务失败就整轮不发布、连 aredl 重载都跳过~~ —— 现在按直接依赖闭包隔离；
   `getmetadata` 按可用上游逐个处理，`platbatch` 保持三个上游全绿的硬门槛。
 - ~~`getmetadata` 写回失败只记日志~~ —— `save_json_file` 现在让异常上抛，
@@ -359,6 +366,14 @@ python scripts/run_updater.py tpl
 `tests/test_updater_isolation.py` 和 `tests/test_updater.py::TestDependencyIsolation`
 专门盯「更新器出事会不会连累 bot、会不会连累互不相关的分支」，删了任何一个
 都等于把对应的坑重新挖开。
+
+### GD 服务器返回 error 1005
+
+`*gduser` 之类的命令直接打 boomlings。若服务器出口 IP / ASN 被 Cloudflare 拦掉，
+响应是 `1005` 或一个带 `Error 1005` 的 HTML 页，而不是 RobTop 的 `key:value`。
+`gdapi._raise_if_blocked()` 会把它抛成 `GDAPIBlocked`，命令明确回「当前 IP 被拦截」，
+不再误报「没有找到对应的用户」。这是网络层封锁，改代码绕不过去：换出口网络或
+等封锁解除才能恢复；只改 UA 没用（空 UA 只是绕过 1020，不解决 1005）。
 
 ---
 
@@ -386,14 +401,94 @@ python scripts/run_updater.py tpl
 
 | 编号 | 问题 | 为什么还没修 | 详情 |
 |---|---|---|---|
-| C-1 / C-2 | GDDL、Google Sheets 两个 API key 硬编码进源码并进了 Git 历史 | 按「两个 key 没有半分钱」有意保留；但**想把仓库公开前必须先吊销并清理历史** | `AUDIT_REPORT.md` §2.1 |
-| H-5 | 五个模块级内存索引「清空 + 重建」，与并发读线程存在数据竞争（搜索偶发空结果） | 需按 `listsapi` 的路子逐个加 RLock，属结构改动 | §6.1（含对第二节错误方案的更正） |
-| M-9 | GDDL 快照偶尔发布不出去 ——「偶尔新、偶尔是几天前」的玄学 | 03:00 主流水线（~5min）与 20min 的 GDDL 任务竞态，且 `reload_after=False` | §6.3 |
+| C-1 / C-2 | GDDL、Google Sheets 两个 API key 曾硬编码进源码并进了 Git 历史 | 源码与旧报告里的副本已删（改读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`），但**历史提交里还是明文**：必须先在服务端吊销重签，再决定要不要清理历史 | `AUDIT_REPORT.md` §2.1 |
 | L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手 | §6.4 |
-| M-20 | 管理员 / 禁用群 ID 硬编码且重复；**OneBot 数字号在 QQ 适配器下永远匹配不上** | 只跑 OneBot 时是整洁问题，跑 QQ 适配器时是功能失效（禁言群、白名单、500 字豁免全失效） | §6.5 |
+| M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.5 |
+
+「主人」不再写死：`ai` 的清空指令、`say` 的 500 字豁免和 `*say_i` 白名单都改判
+`SUPERUSER`，也就是 `.env` 的 `SUPERUSERS`。现在只跑 QQ 适配器，填 openid 就行；
+哪天又接回 OneBot，再把数字号加进去（`SuperUser` 比的是 `event.get_user_id()`）。
+`.env` 已被 `.gitignore` 盖住，换机器记得自己补。
+
+错误上报的收件人也跟着改成 `SUPERUSERS`（`updater/notify.py`），并补了 `qq:c2c:`
+前缀 —— 原来是裸 openid 交给 `send_private`，QQ 适配器第一步就抛
+`AdapterFeatureUnsupported`，所以「发过通知」只体现在日志里，人从来没收到过。
+
+2026-11-26 复核时关掉了两项：
+
+- **H-5**：`gddl_store` / `nlwapi` / `ratedplusapi` / `unratedlevels` / `aredlapi`
+  都改成「锁外建新表 → 锁内原地替换」，读侧取快照或整体走同一把 `RLock`。
+  原地替换这一点不能改成重新赋值：别的模块可能拿着 `nlwlevels` 这类引用。
+- **M-9**：`updater/jobs/gddl.py` 改为直写 `data/gddl_levels.json` 并
+  `reload_after=True`，不再依赖主流水线的 `publish()`。
 
 两条小项也还没动：
 
 - **L-15**：`.env.dev.bak` 明文含 bot 凭据的备份，躺在工作目录（已被 `.gitignore` 盖住、未入库）。确认无需保留后删掉，或移出仓库目录。
 - **L-16**：`pyproject` 没启用 ruff `S`（flake8-bandit）规则集，没有任何安全类静态门禁。评估只对新代码生效地引入。
 
+
+---
+
+## 11. 2026-11-30 复核：审计里点名的「成功」回报
+
+外部审计（`XIAOZU_BOT_AUDIT.md`，不在仓库里）挑的是同一类问题：**流程说成功了，
+数据或状态其实没到位**。这一轮把其中能本地验证的都改了，并给每条补了回归测试。
+下面按「原来错在哪 / 现在为什么对」记，方便以后别照着旧行为改回去。
+
+| 位置 | 原来的问题 | 现在的行为 |
+|---|---|---|
+| `scripts/run_updater.py` | 把插件目录塞进 `sys.path`、按顶层包 `updater` 导入，`jobs/metadata.py` 的 `from ...api.http` 直接 "beyond top-level package"，选任务之前就 ImportError | 走 `_bootstrap` + `xiaozu_bot.plugins.gdlevelsearch.updater`；任务名写错会正常报「没有这些任务」并退出 2（有子进程测试） |
+| `scripts/migrate_redis_to_json.py` | `JsonRedis` 写盘失败只记日志，脚本照样打印「已写入」并返回 0；所有非正 TTL 都被当成永久键 | 按插件在内存组装后一次原子写（`JsonRedis.set_many`，失败抛 `OSError`），写不成退出 1 且保留旧文件；`ttl=0` / `-2` 的键跳过并回显原因；值和毫秒 TTL 走同一次 MULTI（`GET`+`PTTL`），按绝对截止时间提交；预演不再回显键值 |
+| `utils/json_storage.py` | 非 UTF-8、顶层不是 object 的「合法 JSON」都不进隔离分支：前者让插件 import 失败，后者启动看似成功、第一条命令才炸 | 两类都隔离成 `.broken`（不覆盖上一份备份）并从空开始；`OSError` 属于「读不到」而不是「坏了」，不拿空数据覆盖，也不抛（抛了插件就加载失败）：本次运行转成只读，写入一律记 error |
+| `utils/json_storage.py` | `incr` 不看过期时间、写完还丢掉 TTL | 过期键从 `amount` 重新开始且无 TTL；未过期的键保留原截止时间 |
+| `updater/paths.py` | 条数无法计算的文件（坏 JSON / 类型不对 / `nong_index.json` 这种映射）不触发任何保护，照常 `os.replace` | 读不出条数就拒绝发布该文件；映射表也按 key 数参与 50% 缩水保护 |
+| `commands/manage.py` | 手工补 id 后 `publish()` 不带 `allowed`，把共享 staging 里别的任务留下的文件一起推上线 | 只发布本轮 `getmetadata` 写过的文件；拿不到 `processed` 就这一次不发布 |
+| `commands/manage.py` | 清单显示全局序号（第 2 页从 11 起），操作分支却只收 1..10 再叠页偏移 | 统一按全局序号解析，并校验它落在当前页里 |
+| `api/gddl_store.py` | 离线快照匹配器忽略 `minSubmissionCount`，*dailydemon 可能选中提交数不足的关卡并缓存一天 | 快照没有提交数字段，带这个条件的查询直接返回「回答不了」，不再给出没验证过的候选 |
+| `say/__init__.py` | `wait_for` 超时后推理线程还在跑，信号量立刻释放（下一句并行），那份迟到音频没人删 | 名额跟着推理线程走（线程结束才 release），被放弃的结果由 worker 自己删文件；等待时长仍是 `TTS_TIMEOUT` |
+| `commands/fullsearch.py` | 请求重试耗尽和「服务器回 -1」都返回空页，翻页会话把它缓存成最后一页 | `raise_on_request_error=True` 区分两者：失败页不缓存、不写 `last_page`，提示「服务暂时不可用」 |
+| `commands/fullsearch.py` / `ratings.py` | 同一会话两次「下一页」并发时会各取同一页、各加一次页码，最后停在空页 | 每个会话一把 `asyncio.Lock`，锁住「翻页 + 排版」整段 |
+| `commands/ratings.py` | 纯数字只有 `len > 4` 才当 ID，4 位 ID 被当名字搜；1-3 位 ID 永远搜不到 | 先按 ID 查，ID 不在 GDDL 里再看名字；名字也没有时 4 位以上仍按 ID 用（数字关名不受影响） |
+| `joy/__init__.py` | 频道消息也过 `is_group_event()`，但 `get_group_id()` 给的是 channel_id，却被拼成 `qq:group:` | 用 `get_group_target(event)` 决定目标；频道走 `send_to_channel`，键盘只给群 |
+| `ai/__init__.py` | 先刷新 `_last_seen` 再读历史：空闲 30 分钟后的第一句仍带旧上下文 | 先用旧时间戳判断过期、清掉，再更新；回复后的回收逻辑不变 |
+| `ai/__init__.py` | DEBUG 日志逐条打印发给模型的 messages，错误响应整段转储 | 只记模型、条数、字符数和顶层字段名；测试用哨兵文本钉住 |
+| `zhua/__init__.py` | `*show` 只遍历 `descriptions`，目录里有但没写描述的图「显示得出名字、点播说名字错误」 | 候选以磁盘为准，描述只是可选文案 |
+| `render/draw.py` | enjoyment 0 分被当成缺值，卡片显示 `Enj: N/A`；双人 0 分连 `(2p)` 一起丢 | 判 `is not None`；单人 0、双人 0、缺值三种情况都有测试 |
+| `jobs/platbatch.py` | 表格解析把缺 ID 的格子写成空串，只有 `None` 算「没有 ID」，多个空 ID 变体挤在 `""` 键上互相覆盖 | 合并边界统一 `strip()` 后把空串当缺失，派生阶段仍能从主关继承 ID |
+| `api/gddlapi.py` / `jobs/googlesheetapi.py` | 两个第三方 key 是源码字面量（旧报告里也抄了一份） | 只读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`；GDDL 读接口实测免鉴权，没 key 就不发 Authorization 头（也不打 warning），Sheets 缺 key 直接报错。`tests/test_audit_scripts.py` 会扫整棵树，防止再抄回来 |
+| `scripts/check_gddl_difficulties.py` | 按详情接口的 `ID` / `Meta.Difficulty` 读搜索快照，正常记录全部变成 `<not found>` | 读 `id` / `difficulty`；快照读不出记录时报「格式不对」并退出 2，不和「难度不一致」混在一起 |
+| `scripts/find_metadata_duplicates.py` | 五个数据源缺一个就在引用分析里 KeyError；`--prune` 在同条件下也可能删掉仍在用的条目 | 只遍历真正加载到的来源，报告里写明「未覆盖」；`--prune` 要求五源齐全，否则中止且不写任何文件 |
+| `scripts/audit_creator_names.py` | 先用全库姓名集合放行，两个真实作者对调也查不出来 | 先和**这一关**的 `publisherName` 比；只有快照里没有这一关时才退回全局姓名集合 |
+
+| `updater/paths.py`（复核补） | 单个文件 `os.replace` 失败（Windows 上被占用）直接把异常抛出 `publish()`，整批停住 | 只跳过那一个文件，其余照常发布；读不出条数/行不是对象的文件仍然拒发 |
+| `updater/runner.py`（复核补） | 文件被发布器拒绝时只有一行日志，`*gdsearch_status` 仍显示本轮全成功；`UNOWNED_FILES` 还会把旧版本留在 staging 的 gddl 快照推上线 | 被拒的文件进 `failed`（`PublishRejected`）；`UNOWNED_FILES` 删除 —— GDDL 现在自己发布，staging 里不该有它 |
+| `scripts/run_updater.py`（复核补） | 「只跑指定任务」模式先不清理 staging、再 `publish()` 不带 allowed：上一轮失败的中间产物会被当成这一轮的输出推上线；任务没写出声明输出也算成功 | 开跑前 `clear_staging()`，只发布本轮 `OUTPUTS`（getmetadata 另加 processed），输出缺失算失败，被拒文件单独回显 |
+| `commands/manage.py`（复核补） | 手工补 id 读的是 `staged_or_published()`，会吃到 staging 里的半成品；发布完不重载，内存里还是旧榜单 | 走更新器那把锁（等更新跑完），只读正式快照（`from_published=True`），发布后 `reload_all(offline=True)` |
+| `commands/ratings.py`（复核补） | 数字既是 ID 又是另一个关卡名时静默按 ID 查，用户拿到的不是想查的那关 | 两边都查，指向不同关卡就列候选并要求 `id:关卡ID`；`id:` 前缀强制按 ID 查 |
+| `commands/fullsearch.py` / `ratings.py`（复核补） | 翻页协程被取消时锁已经释放，而线程还在改页码，等于没串行 | 线程完成前不返回（`await_thread_completion`），锁跟着线程走 |
+| `guess/__init__.py`（复核补） | 发图失败时答案和 45 秒冷却已经写进去了：群里没人看到题，却在冷却里、答案也换了 | 开题前快照旧状态，发图失败按原 TTL 恢复（没有旧题就删掉这些键） |
+| `render/draw.py`（复核补） | nong 索引只判 JSON 能不能解析，换成合法数组也会替换进来，之后每张卡片 `AttributeError` | 只接受 object，解析或形状不对保留上一份索引 |
+
+还没做的：
+
+- **轮换两个 key。** 源码和文档里的副本已删，但 git 历史里仍是明文（GDDL 那把从
+  `8c08e53` 2026-05-12 的第一版就在，Sheets 那把从 `4f045a3` 2026-06-26 起），
+  仓库是公开的，所以两把都按已泄漏处理：先在服务端吊销重签，再决定要不要
+  `git filter-repo` 清理历史。
+  复核时补的两点：
+  - GDDL 读接口实测**免鉴权**（`/api/levels`、`/submissions`、`/tags` 不带 key 都
+    返回 200），所以 `GDDL_API_KEY` 是可选项，不再打「会 401」的 warning；
+  - `scripts/` 下的独立脚本以前完全不读 `.env`（那是 `nb run` 的行为），key 改成
+    环境变量之后 `run_updater.py` 会拿不到。现在 `_bootstrap.load_env()` 在导入
+    jobs 之前读一次，`override=False`：**系统里已有的同名变量优先于 `.env`**，
+    换 key 时两处都要改。
+- **历史里的大文件。** `guess/dist.zip`（57 MB，早期自动截图程序的 PyInstaller 产物，
+  零引用）从 `8c08e53` 进过库、`ebf9c10` 才 `git rm --cached` + gitignore；本地那份已删，
+  但 blob 还在历史里，克隆体积不会变小。真要做 `git filter-repo` 时把它和两个 key
+  一起算进同一次改写，别分两次 force push。
+- **L-15 / L-16** 同上一节，没动。
+
+另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
+手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照
+（还能把 `.staging` 里上一轮留下的中间产物提前发布）。

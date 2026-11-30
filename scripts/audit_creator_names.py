@@ -153,20 +153,28 @@ def collect(data_dir: Path):
             creator = mapping.get(raw, raw).strip()
             if norm(creator) not in KNOWN_OK:
                 sheet_names[sheet][norm(creator)] += 1
-            if any(part in gddl_names for part in components(creator)):
-                continue
             if norm(creator) in KNOWN_OK:
                 continue
             level_id = str(level.get("id") or "").strip()
             publisher = gddl_by_id.get(level_id)
 
-            if publisher is None:
+            if publisher is not None:
+                # Compare against the uploader of *this* level first. Checking
+                # the global name set up front let two real authors swapped
+                # between levels both pass: each name exists somewhere in GDDL,
+                # just not on the level it is listed under.
+                if any(part in components(publisher) for part in components(creator)):
+                    continue
+                ratio = difflib.SequenceMatcher(None, norm(creator), norm(publisher)).ratio()
+                kind = "typo" if ratio >= 0.75 else "renamed"
+                guess = publisher
+            else:
+                # No row for this id: an exact name match only tells us the
+                # author exists somewhere, nothing about this level.
+                if any(part in gddl_names for part in components(creator)):
+                    continue
                 kind = "unknown"
                 guess = suggest(norm(creator), pool, gddl_display)
-            else:
-                guess = publisher
-                ratio = difflib.SequenceMatcher(None, norm(creator), norm(guess)).ratio()
-                kind = "typo" if ratio >= 0.75 else "renamed"
             findings.append(
                 {
                     "sheet": sheet,

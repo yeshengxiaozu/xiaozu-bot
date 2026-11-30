@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import random
 import re
 import sys
+import threading
 import time
 import types
 import wave
@@ -36,17 +38,25 @@ from nonebot.adapters.onebot.v11 import Message, MessageSegment
 from nonebot.adapters.onebot.v11.event import PokeNotifyEvent
 from PIL import Image
 
-from tests.conftest import BOT_SELF_ID, DEFAULT_GROUP_ID, DEFAULT_USER_ID, FakeBot
+from tests.conftest import (
+    BOT_SELF_ID,
+    DEFAULT_GROUP_ID,
+    DEFAULT_USER_ID,
+    SUPERUSER_ID,
+    FakeBot,
+)
 from xiaozu_bot.plugins import ai, guess, joy, jrrp, roulette, say, zhua
 
 # ==========================================================================
 # 公共工具
 # ==========================================================================
 
-#: joy 里 `banned()` 硬编码的被禁群号，say / ai 里也是同一个
-BANNED_GROUP = 569801410
-#: say / ai 里硬编码的“主人”QQ 号
-MASTER_ID = 3251605531
+#: joy / say / ai 里硬编码的“不接娱乐功能”群（QQ group_openid）
+BANNED_GROUP = "81E7771CC0429DD4FE726EC2B0234D0E"
+#: 只差最后一位的另一个群，用来确认判定不是“有群就拦”
+OTHER_GROUP = "81E7771CC0429DD4FE726EC2B0234D0F"
+#: 主人的身份现在来自 `.env` 的 SUPERUSERS，测试里对应 conftest 的 SUPERUSER_ID
+MASTER_ID = int(SUPERUSER_ID)
 
 
 # 驱动 handler 的那几个工具（run_handler / sent_texts / only_text ...）现在住在
@@ -298,20 +308,27 @@ class TestJrrp:
 # joy
 # ==========================================================================
 class TestJoyRules:
-    """joy 里的 banned / notbanned 两个 Rule 判定函数"""
+    """joy 里的 banned / notbanned 两个 Rule 判定函数
 
-    def test_banned_only_matches_the_one_group(self, make_group_event):
-        assert joy.banned(make_group_event(group_id=BANNED_GROUP)) is True
-        assert joy.banned(make_group_event(group_id=BANNED_GROUP + 1)) is False
+    被禁群是 QQ 的 32 位 group_openid，OneBot 事件塞不进这种 group_id，
+    所以这里直接换掉模块里的 get_group_id。
+    """
+
+    def test_banned_only_matches_the_one_group(self, make_group_event, monkeypatch):
+        monkeypatch.setattr(joy, "get_group_id", lambda event: BANNED_GROUP)
+        assert joy.banned(make_group_event()) is True
+        monkeypatch.setattr(joy, "get_group_id", lambda event: OTHER_GROUP)
+        assert joy.banned(make_group_event()) is False
 
     def test_private_chat_is_never_banned(self, make_private_event):
         """banned 先判 isinstance(GroupMessageEvent)，私聊一律放行"""
         assert joy.banned(make_private_event()) is False
         assert joy.notbanned(make_private_event()) is True
 
-    def test_notbanned_is_the_exact_negation(self, make_group_event):
-        for gid in (BANNED_GROUP, BANNED_GROUP + 1):
-            event = make_group_event(group_id=gid)
+    def test_notbanned_is_the_exact_negation(self, make_group_event, monkeypatch):
+        for gid in (BANNED_GROUP, OTHER_GROUP):
+            monkeypatch.setattr(joy, "get_group_id", lambda event, g=gid: g)
+            event = make_group_event()
             assert joy.notbanned(event) is (not joy.banned(event))
 
 
@@ -636,23 +653,51 @@ class TestZhuaDescriptions:
         """图库路径必须相对本文件，不能相对 cwd"""
         assert Path(zhua.__file__).resolve().parent / "data" == zhua.DATA_DIR
 
-    async def test_duplicate_stem_is_resolved_by_insertion_order(
-        self, fake_bot, make_group_event, monkeypatch
+    async def test_duplicate_stem_is_resolved_by_file_order(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
     ):
-        """同名不同扩展名时，*show 命中的是 descriptions 里先插入的那个。
+        """同名不同扩展名时，*show 命中的是图库列表里的第一个。
 
-        原来钉的是「按钮卒 正好有 2 份、第一份是 .gif」—— 加图、删图、
-        改扩展名都会把它弄红，可这些都不是行为。这里换成自己造两条重名记录，
-        钉的是「顺序遍历、取第一个匹配」这条规则本身。
+        候选现在以磁盘为准（_available_files 是排序过的），所以同名的
+        .gif 排在 .png 前面，命中的是 .gif —— 钉的是「取第一个匹配」这条
+        规则本身，不是某个具体图片文件。
         """
+        folder = tmp_path / "lib"
+        folder.mkdir()
+        for name in ("重名卒.gif", "重名卒.png"):
+            (folder / name).write_bytes(b"fake image")
+        monkeypatch.setattr(zhua, "DATA_DIR", folder)
         monkeypatch.setattr(
-            zhua, "descriptions", {"重名卒.gif": "先插入的", "重名卒.png": "后插入的"}
+            zhua, "descriptions", {"重名卒.gif": "先排到的", "重名卒.png": "后排到的"}
         )
+
         await run_handler(zhua.show, fake_bot, make_group_event(), arg="重名卒")
 
         message = sent_messages(fake_bot)[0]
         assert image_files(message)[0].endswith("重名卒.gif")
-        assert "先插入的" in message.extract_plain_text()
+        assert "先排到的" in message.extract_plain_text()
+
+    async def test_image_without_description_is_still_callable(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """*zhua 会抽到目录里没写描述的图，并显示它的名字。
+
+        照着这个名字点播必须能拿到同一张图 —— 以前 *show 只遍历
+        descriptions，于是「显示的名字是对的，点播却说名字错误」。
+        """
+        folder = tmp_path / "lib"
+        folder.mkdir()
+        (folder / "没描述卒.png").write_bytes(b"fake image")
+        monkeypatch.setattr(zhua, "DATA_DIR", folder)
+        monkeypatch.setattr(zhua, "descriptions", {})
+
+        assert await run_handler(
+            zhua.show, fake_bot, make_group_event(), arg="没描述卒"
+        ) is True
+
+        message = sent_messages(fake_bot)[0]
+        assert image_files(message)[0].endswith("没描述卒.png")
+        assert "没描述卒" in message.extract_plain_text()
 
 
 class TestZhuaCommand:
@@ -779,8 +824,17 @@ class TestZhuaShow:
     }
 
     @pytest.fixture(autouse=True)
-    def fake_library(self, monkeypatch):
+    def fake_library(self, monkeypatch, tmp_path):
+        """描述和磁盘都要换掉。
+
+        `*show` 的候选以磁盘上的 `_available_files()` 为准，描述只是可选文案
+        （BOT-04）。只替换 descriptions 的话，干净检出里 `zhua/data` 没有图片，
+        候选就是空的 —— 本机有真图库能过，CI 里直接 IndexError。
+        """
         monkeypatch.setattr(zhua, "descriptions", self.FAKE_LIB)
+        monkeypatch.setattr(zhua, "DATA_DIR", tmp_path)
+        for name in self.FAKE_LIB:
+            (tmp_path / name).touch()
 
     async def test_no_argument(self, fake_bot, make_group_event):
         """没给名字时回一条提示、不发图"""
@@ -923,8 +977,11 @@ def no_mlx_audio(monkeypatch):
 class TestSay:
     """*say：文字转语音"""
 
-    async def test_banned_group_gets_only_an_emoji(self, fake_bot, make_group_event):
-        event = make_group_event(group_id=BANNED_GROUP, message_id=3)
+    async def test_banned_group_gets_only_an_emoji(
+        self, fake_bot, make_group_event, monkeypatch
+    ):
+        monkeypatch.setattr(say, "get_group_id", lambda event: BANNED_GROUP)
+        event = make_group_event(message_id=3)
         assert await run_handler(say.say, fake_bot, event, arg="喵") is True
         assert emoji_likes(fake_bot) == [(3, "424")]
         assert sent_messages(fake_bot) == []
@@ -965,6 +1022,15 @@ class TestSay:
         event = make_group_event(user_id=MASTER_ID)
         await run_handler(say.say, fake_bot, event, arg="a" * 501)
         assert "send_msg" in fake_bot.called_apis
+
+    async def test_old_hardcoded_qq_number_is_not_privileged_anymore(
+        self, fake_bot, make_group_event
+    ):
+        """3251605531 以前是写死的主人号，现在只看 SUPERUSERS，普通号照样拦。"""
+        event = make_group_event(user_id=3251605531, message_id=9)
+        await run_handler(say.say, fake_bot, event, arg="a" * 501)
+        assert emoji_likes(fake_bot) == [(9, "424")]
+        assert "send_group_msg" not in fake_bot.called_apis
 
     async def test_without_mlx_audio_it_reports_a_failure(
         self, fake_bot, make_group_event, no_mlx_audio
@@ -1051,9 +1117,90 @@ class TestSay:
         assert len(fake_mlx_audio["load_model"]) == 1  # 换模型不该让这条红
         assert len(fake_mlx_audio["generate_audio"]) == 2
 
+    @staticmethod
+    def _slow_audio(tmp_path: Path, started: threading.Event,
+                    release: threading.Event, *, name: str = "slow.wav"):
+        """仿 sync_generate_audio：等人放开之后再写一个真 WAV。"""
+        path = tmp_path / name
+
+        def slow(text: str, _instruct: Any, _output_dir: Any) -> str:
+            started.set()
+            assert release.wait(10), "测试没有及时放行推理线程"
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(b"\0\0" * max(1, len(text)))
+            return str(path)
+
+        return path, slow
+
+    async def test_timeout_stops_waiting_but_keeps_the_slot(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """超时只是不再等：名额要等推理真结束才放，迟到的音频要自己删掉。
+
+        以前 wait_for 取消的是"等待"，to_thread 里的推理照跑，信号量却在
+        超时当刻释放 —— 下一句会和旧推理并行，而那份 WAV 没人拿到路径，
+        也就永远留在磁盘上。
+        """
+        started, release = threading.Event(), threading.Event()
+        path, slow = self._slow_audio(tmp_path, started, release)
+        monkeypatch.setattr(say, "sync_generate_audio", slow)
+        monkeypatch.setattr(say, "TTS_TIMEOUT", 0.05)
+
+        assert await run_handler(say.say, fake_bot, make_group_event(), arg="喵") is True
+        assert "超时" in only_text(fake_bot)
+        assert started.wait(2), "推理线程应该已经开始了"
+        assert say._TTS_SEMAPHORE.locked(), "推理没结束就不该放出名额"
+        assert not path.exists()
+
+        release.set()
+        for _ in range(500):
+            if not say._TTS_SEMAPHORE.locked():
+                break
+            await asyncio.sleep(0.01)
+        assert not say._TTS_SEMAPHORE.locked(), "推理结束后名额必须放开"
+        assert not path.exists(), "没人接收的音频必须删掉"
+
+    async def test_second_request_cannot_start_while_the_first_is_inferring(
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
+    ):
+        """并发闸门跟着推理线程走，而不是跟着等待的协程走。"""
+        started, release = threading.Event(), threading.Event()
+        _, slow = self._slow_audio(tmp_path, started, release)
+        order: list[str] = []
+
+        def tracking(text: str, instruct: Any, output_dir: Any) -> str:
+            order.append(text)
+            return slow(text, instruct, output_dir)
+
+        monkeypatch.setattr(say, "sync_generate_audio", tracking)
+
+        first = asyncio.create_task(
+            run_handler(say.say, fake_bot, make_group_event(), arg="一")
+        )
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        second = asyncio.create_task(
+            run_handler(say.say, fake_bot, make_group_event(), arg="二")
+        )
+        await asyncio.sleep(0.05)
+
+        assert order == ["一"], "第一段推理没结束时第二段不能开始"
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+
+        assert order == ["一", "二"]
+        assert not say._TTS_SEMAPHORE.locked()
+
 
 class TestSayInstructed:
-    """*say_i：带音色指令的 TTS，只有白名单里两个人能用"""
+    """*say_i：带音色指令的 TTS，只有 SUPERUSER 能用"""
 
     async def test_unauthorized_user_gets_an_emoji_and_returns(
         self, fake_bot, make_group_event
@@ -1066,11 +1213,18 @@ class TestSayInstructed:
         assert emoji_likes(fake_bot) == [(4, "424")]
         assert sent_messages(fake_bot) == []
 
-    @pytest.mark.parametrize("user_id", [3251605531, 2638056139])
-    async def test_whitelisted_users(
-        self, user_id, fake_bot, make_group_event, fake_mlx_audio
+    async def test_the_old_extra_whitelist_id_is_gone(
+        self, fake_bot, make_group_event
     ):
-        event = make_group_event(user_id=user_id)
+        """2638056139 原来是第二个白名单号，现在已经删掉，只剩 SUPERUSER。"""
+        event = make_group_event(user_id=2638056139, message_id=5)
+        assert (
+            await run_handler(say.say_instructed, fake_bot, event, arg="a b") is False
+        )
+        assert emoji_likes(fake_bot) == [(5, "424")]
+
+    async def test_whitelisted_users(self, fake_bot, make_group_event, fake_mlx_audio):
+        event = make_group_event(user_id=MASTER_ID)
         await run_handler(say.say_instructed, fake_bot, event, arg="指令 正文")
         assert fake_mlx_audio["generate_audio"][0]["instruct"] == "指令"
         assert fake_mlx_audio["generate_audio"][0]["text"] == "正文"
@@ -1162,9 +1316,10 @@ class TestAiPureHelpers:
         assert ai.remove_emoji("纯文本") == "纯文本"
 
     def test_constants_match_what_the_tests_assume(self):
-        """本文件里硬编码的群号/主人号得和插件里的一致，不然下面几十条用例全在测空气"""
+        """本文件里硬编码的群号得和插件里的一致，不然下面几十条用例全在测空气"""
         assert ai.PROHIBITED_GROUP == [BANNED_GROUP]
-        assert ai.MASTER_ID == MASTER_ID
+        # 主人身份走 SUPERUSER，插件里不该再有写死的号
+        assert not hasattr(ai, "MASTER_ID")
         # 改端口、改路径都行，指到外网就不行
         assert ai.API_URL.startswith("http://127.0.0.1")
 
@@ -1186,8 +1341,9 @@ AI_PRIVATE_SESSION = f"ob11:private:{DEFAULT_USER_ID}"
 class TestAiGuards:
     """还没轮到发请求就被挡下来的几条路径"""
 
-    async def test_prohibited_group(self, ai_context, fake_bot, make_group_event):
-        event = make_group_event(group_id=BANNED_GROUP, message_id=2)
+    async def test_banned_group(self, ai_context, fake_bot, make_group_event, monkeypatch):
+        monkeypatch.setattr(ai, "get_group_id", lambda event: BANNED_GROUP)
+        event = make_group_event(message_id=2)
         assert await run_handler(ai.ai_cmd, fake_bot, event, arg="你好") is True
         assert emoji_likes(fake_bot) == [(2, "424")]
         assert sent_messages(fake_bot) == []
@@ -1392,6 +1548,49 @@ class TestAiContext:
         assert len(ai_context[session]) == 6
 
 
+    async def test_expired_context_is_dropped_before_the_request(
+        self, ai_context, fake_bot, make_group_event, ok
+    ):
+        """30 分钟没人说话就该失忆，哪怕期间没有别的请求触发回收。
+
+        以前先把 _last_seen 刷新成"现在"再读历史，于是这一句被当成活跃会话，
+        上一轮的内容又被发给了模型；回复之后的回收把它删掉，但已经晚了。
+        """
+        session = AI_GROUP_SESSION
+        ai_context[session] = [
+            {"role": "user", "content": "上一轮"},
+            {"role": "assistant", "content": "旧回答"},
+        ]
+        ai._last_seen[session] = time.time() - ai.CONTEXT_IDLE_TTL - 60
+        try:
+            await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="新问题")
+
+            assert request_payload(ok)["messages"] == [
+                {"role": "system", "content": ai.SYSTEM_PROMPT},
+                {"role": "user", "content": "新问题"},
+            ]
+        finally:
+            ai._last_seen.clear()
+
+    async def test_fresh_context_is_still_replayed(
+        self, ai_context, fake_bot, make_group_event, ok
+    ):
+        """没过期的会话照旧带上下文，别把 TTL 当成"每轮都清空"。"""
+        session = AI_GROUP_SESSION
+        ai_context[session] = [{"role": "user", "content": "上一轮"}]
+        ai._last_seen[session] = time.time() - 10
+        try:
+            await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="新问题")
+        finally:
+            ai._last_seen.clear()
+
+        assert [m["content"] for m in request_payload(ok)["messages"]] == [
+            ai.SYSTEM_PROMPT,
+            "上一轮",
+            "新问题",
+        ]
+
+
 class TestAiResponseParsing:
     async def test_message_content_format(
         self, ai_context, fake_bot, make_group_event, stub_httpx, make_httpx_response
@@ -1516,6 +1715,32 @@ class TestAiErrors:
             ai.context_map.clear()
             ai._last_seen.clear()
 
+    async def test_超出会话上限时只裁掉最旧的而不是全删(self) -> None:
+        """回归：超上限分支以前把 cutoff 设成 time.time()。
+
+        真实调用里 `_last_seen` 的时间戳必然早于回收时刻，于是 `seen < cutoff`
+        对整个表都成立，一次回收会把所有会话（含刚说完话的这个群）清空，
+        表现是每轮都失忆。这里用略早的时间戳复现真实时序，避免浮点相等掩盖问题。
+        """
+        ai.context_map.clear()
+        ai._last_seen.clear()
+        try:
+            now = time.time()
+            for i in range(ai.CONTEXT_MAX_SESSIONS + 20):
+                ai.context_map[f"g{i}"] = []
+                ai._last_seen[f"g{i}"] = now - 1.0 + i * 0.0001
+
+            ai._evict_idle_sessions()
+
+            assert len(ai.context_map) == ai.CONTEXT_MAX_SESSIONS
+            # 最新的会话必须留着，被裁的是最久没说话的那批
+            newest = f"g{ai.CONTEXT_MAX_SESSIONS + 19}"
+            assert newest in ai.context_map
+            assert "g0" not in ai.context_map
+        finally:
+            ai.context_map.clear()
+            ai._last_seen.clear()
+
     async def test_failed_turn_is_not_written_to_the_context(
         self, ai_context, fake_bot, make_group_event, stub_httpx, make_httpx_response
     ):
@@ -1523,6 +1748,69 @@ class TestAiErrors:
         stub_httpx.post(API_ENDPOINT, make_httpx_response(500))
         await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
         assert ai_context[AI_GROUP_SESSION] == []
+
+class _LogCapture:
+    """接管 ai 模块的 logger，记录每条日志的级别与参数。"""
+
+    def __init__(self) -> None:
+        self.records: list[tuple[str, str, tuple]] = []
+
+    def __getattr__(self, level: str) -> Callable[..., None]:
+        def _log(message: Any = "", *args: Any, **_kwargs: Any) -> None:
+            self.records.append((level, str(message), args))
+
+        return _log
+
+    @property
+    def text(self) -> str:
+        return "\n".join(
+            f"{level} {message} {args}" for level, message, args in self.records
+        )
+
+
+class TestAiLogging:
+    """DEBUG 日志里不能出现聊天原文：日志可能落盘或转发出去。"""
+
+    async def test_debug_log_does_not_echo_the_messages(
+        self,
+        ai_context,
+        fake_bot,
+        make_group_event,
+        stub_httpx,
+        make_httpx_response,
+        monkeypatch,
+    ):
+        capture = _LogCapture()
+        monkeypatch.setattr(ai, "logger", capture)
+        stub_httpx.post(
+            API_ENDPOINT, make_httpx_response(200, json=chat_response("回答"))
+        )
+        ai.context_map[AI_GROUP_SESSION] = [
+            {"role": "user", "content": "HISTORY-SECRET"}
+        ]
+
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="NEW-SECRET")
+
+        assert capture.records, "至少要留一条调试日志"
+        assert "HISTORY-SECRET" not in capture.text
+        assert "NEW-SECRET" not in capture.text
+        # 规模信息还在，排查问题时够用
+        assert any(level == "debug" for level, _, _ in capture.records)
+
+    async def test_error_response_body_is_not_dumped(
+        self, ai_context, fake_bot, make_group_event, stub_httpx,
+        make_httpx_response, monkeypatch,
+    ):
+        capture = _LogCapture()
+        monkeypatch.setattr(ai, "logger", capture)
+        stub_httpx.post(
+            API_ENDPOINT,
+            make_httpx_response(200, text="not json SECRET-BODY"),
+        )
+
+        await run_handler(ai.ai_cmd, fake_bot, make_group_event(), arg="你好")
+
+        assert "SECRET-BODY" not in capture.text
 
 
 # ==========================================================================
@@ -1938,6 +2226,50 @@ class TestGuessStart:
         assert (pictures_dir / f"{DEFAULT_USER_ID}.png").exists()
         assert store.hget(guess.ANSWER_KEY, str(DEFAULT_USER_ID)) == "假图 Fake Level"
 
+    async def test_two_concurrent_starts_in_one_group_are_serialized(
+        self, guess_env, fake_bot, make_group_event, monkeypatch
+    ):
+        """同群两人同时出题：检查与写答案必须成对，不能交叉。
+
+        出题中间有好几个 await，谁都能在对方写答案前通过 can_start，
+        后写的那次会覆盖先出的那道题 —— 群里两张题图只有一个答案。
+        """
+        order: list[str] = []
+        finished_texts: list[str | None] = []
+
+        from nonebot.exception import FinishedException
+
+        async def fake_can_start(matcher, event):
+            order.append("check")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def fake_start(bot, size, matcher, event):
+            order.append("start")
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+        async def fake_finish(text=None, **kwargs):
+            finished_texts.append(text)
+            raise FinishedException
+
+        monkeypatch.setattr(guess, "can_start", fake_can_start)
+        monkeypatch.setattr(guess, "guessstart", fake_start)
+        monkeypatch.setattr(guess.guess_start, "finish", fake_finish)
+
+        handler = guess.guess_start.handlers[0].call
+        event = make_group_event()
+
+        await asyncio.gather(
+            handler(fake_bot, event), handler(fake_bot, event), return_exceptions=True
+        )
+
+        # 第二个请求在 can_start 之前就被挡掉，不会再出一张图
+        assert order == ["check", "start"]
+        assert guess.OPEN_QUESTION_MESSAGE in finished_texts
+        # 占位必须释放，否则这个群以后都出不了题
+        assert guess.getid(event) not in guess._starting
+
     @staticmethod
     def _empty_bank(monkeypatch, entries: int = 40) -> list:
         """把 maps 换成 entries 条全都指向空目录的记录，返回被看过的目录列表。
@@ -2044,6 +2376,65 @@ class TestGuessStart:
             map_info, image_path = await guess._pick_random_shot(guess.guess_start)
             assert map_info["answer"] == "假图 Fake Level"
             assert image_path == data_dir / "Fake" / "Level" / "shot.png"
+
+
+    async def test_send_failure_restores_the_previous_question(
+        self, guess_env, fake_bot, make_private_event, monkeypatch
+    ):
+        """图没发出去就不能留下这道题：答案、冷却都要回到开题之前。
+
+        以前先把答案和 45 秒冷却写进存储再发图。发图一失败（适配器断线、
+        风控拦截），群里没人看到题，可这个群在冷却里、答案也是新的 ——
+        下一个赢家按的是没见过的答案。私聊允许换题，所以旧答案要恢复。
+        """
+        store, _, _ = guess_env
+        monkeypatch.setattr(random, "randint", lambda a, b: 0)
+        monkeypatch.setattr(random, "choice", lambda seq: seq[0])
+
+        # 私聊允许直接换题，所以这里存在"上一题还在"的情况
+        event = make_private_event()
+        session_id = guess.getid(event)
+        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
+        store.set(cooldown_key, "OLD", ex=30)
+        store.hset(guess.ANSWER_KEY, session_id, "旧答案")
+        store.hset(guess.ANSWER_POSITION_KEY, session_id, "1 2 3 4")
+        store.hset(guess.ANSWER_ORI_KEY, session_id, "old.png")
+
+        async def broken_send(*args, **kwargs):
+            raise RuntimeError("适配器挂了")
+
+        monkeypatch.setattr(guess, "send_image", broken_send)
+
+        with pytest.raises(RuntimeError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session_id) == "旧答案"
+        assert store.hget(guess.ANSWER_POSITION_KEY, session_id) == "1 2 3 4"
+        assert store.get(cooldown_key) == "OLD"
+        assert store.ttl(cooldown_key) > 0
+
+    async def test_send_failure_without_a_previous_question_clears_the_keys(
+        self, guess_env, fake_bot, make_group_event, monkeypatch
+    ):
+        """本来没有题：失败后不能留下一个空壳答案。"""
+        store, _, _ = guess_env
+        monkeypatch.setattr(random, "randint", lambda a, b: 0)
+        monkeypatch.setattr(random, "choice", lambda seq: seq[0])
+
+        event = make_group_event()
+        session_id = guess.getid(event)
+        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
+
+        async def broken_send(*args, **kwargs):
+            raise RuntimeError("适配器挂了")
+
+        monkeypatch.setattr(guess, "send_image", broken_send)
+
+        with pytest.raises(RuntimeError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session_id) is None
+        assert store.exists(cooldown_key) is False
 
 
 class TestGuessAnswer:

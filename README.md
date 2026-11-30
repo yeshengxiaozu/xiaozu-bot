@@ -34,10 +34,27 @@ python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 不再依赖 Redis——持久化改用 `JsonRedis`（`xiaozu_bot/utils/json_storage.py`），数据落在
 各插件的 `data/storage.json`。
 
+## 配置
+
+`.env` 里除了 NoneBot 自己的 `SUPERUSERS`、`COMMAND_START`，还要看用哪些功能：
+
+| 变量 | 缺了会怎样 |
+| --- | --- |
+| `GDDL_API_KEY` | **可以不配**：GDDL 的读接口目前免鉴权（实测不带 key 返回 200）。配了才会在请求里带 `Authorization`，留给以后要求 key 或给配额的情况 |
+| `GOOGLE_SHEETS_API_KEY` | 榜单表格抓取直接报错，`run_updater.py` 里 `tpl` / `pemonlist` / `platdiff` 那几条会失败，其它任务照常发布 |
+
+两个 key 都只在运行时从环境变量读，源码里没有任何回退值。
+
+**注意优先级**：真实环境变量优先于 `.env`（dotenv 不覆盖已存在的变量）。系统里
+已经用 `setx` 设过同名变量时，改 `.env` 是不生效的 —— 要改就改系统那份，或者先
+删掉它。`python scripts/run_updater.py` 这类独立脚本也会自己读一次 `.env`，规则相同。
+
 ## 跑起来
 
 ```bash
-nb run --reload
+python bot.py
+# 想用 nb-cli 的热重载，先 pip install nb-cli，再：
+# nb run --reload
 ```
 
 ## 常用命令
@@ -50,7 +67,7 @@ nb run --reload
 | `say <文本>` | 文本转语音发出去 |
 | `gdsearch <id/name>` | 查关卡（本地榜单 + GD 官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
 | `gdfullsearch <关键词> [-a] [-d 难度] [-u 难度]` | 直连 GD 服务器搜；`-a` 连未评级，`-d` 只搜 demon，`-u` 只搜非 demon |
-| `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment |
+| `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment。数字既是 ID 又是另一关的名字时会列出候选，用 `id:关卡ID` 指定按 ID 查 |
 | `aredlrank <排名>` / `aredlrank <边界1> <边界2>` | 直接出 AREDL 上该排名的关卡图；给两个数字则在两者之间随机抽一个排名（顺序不限） |
 | `guess_start` / `guess_giveup` | 猜图小游戏 |
 | `zhua` | 随机抓图 |
