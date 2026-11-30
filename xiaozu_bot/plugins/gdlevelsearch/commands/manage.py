@@ -200,9 +200,13 @@ async def _process_input(event: Event, text: str) -> str | None:
             return "关卡 id 应该是非负整数"
         page = manage_sessions.get(session_id, {}).get("page", 1)
         start = (page - 1) * PAGE_SIZE
-        if index < 1 or index > PAGE_SIZE or start + index > len(entries):
+        # 清单显示的是全局序号（第 2 页从 11 起），这里就按全局序号解析：
+        # 以前要求 1..PAGE_SIZE 再叠一次页偏移，管理员照抄屏幕上的 11 会被
+        # 判成越界，输入页面上根本没有的 1 才对应第 11 条。
+        last_on_page = min(start + PAGE_SIZE, len(entries))
+        if index < start + 1 or index > last_on_page:
             return "序号超出范围"
-        entry = entries[start + index - 1]
+        entry = entries[index - 1]
         _apply_manual_id(entry, level_id)
         remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
         save_unmatched(remaining)

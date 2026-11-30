@@ -170,6 +170,39 @@ class TestGdsearchManage:
         )
         assert "序号超出范围" in sent_texts(fake_bot)[-1]
 
+    async def test_second_page_accepts_the_numbers_it_shows(
+        self,
+        fake_bot: FakeBot,
+        make_group_event: Any,
+        manage_paths: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """清单显示全局序号（第 2 页从 11 起），输入也要收下 11。
+
+        以前要求 1..10 再叠页偏移：照抄屏幕上的 11 得到"序号超出范围"，
+        输入页面上根本没有的 1 才命中第 11 条。
+        """
+        entries = [
+            {"name": f"L{i:02d}", "creator": "c", "reason": "not-found", "added_at": "t"}
+            for i in range(1, 12)
+        ]
+        _write_unmatched(manage_paths, entries)
+        monkeypatch.setattr(manage.getmetadata, "main", lambda sources=None: {"processed": []})
+
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage n"), arg="n"
+        )
+        assert "11. L11 by c" in sent_texts(fake_bot)[-1]
+
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage 11 777"),
+            arg="11 777",
+        )
+
+        assert "已记录：L11 by c -> 777" in sent_texts(fake_bot)[-1]
+        cache = _read(manage_paths / "metadata.json")
+        assert cache == [{"name": "L11", "creator": "c", "id": 777}]
+
     async def test_help_subcommand_returns_usage(
         self, fake_bot: FakeBot, make_group_event: Any
     ) -> None:
