@@ -483,6 +483,10 @@ python scripts/run_updater.py tpl
     环境变量之后 `run_updater.py` 会拿不到。现在 `_bootstrap.load_env()` 在导入
     jobs 之前读一次，`override=False`：**系统里已有的同名变量优先于 `.env`**，
     换 key 时两处都要改。
+- **历史里的大文件。** `guess/dist.zip`（57 MB，早期自动截图程序的 PyInstaller 产物，
+  零引用）从 `8c08e53` 进过库、`ebf9c10` 才 `git rm --cached` + gitignore；本地那份已删，
+  但 blob 还在历史里，克隆体积不会变小。真要做 `git filter-repo` 时把它和两个 key
+  一起算进同一次改写，别分两次 force push。
 - **L-15 / L-16** 同上一节，没动。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
