@@ -265,11 +265,11 @@ def _merge_old_data_for_failed_pages(
 
 
 def _valid_id(level: dict[str, Any]) -> bool:
+    """Real GD level ids are positive; 0 marks a level that does not exist."""
     try:
-        int(level["id"])
+        return int(level["id"]) > 0
     except (KeyError, TypeError, ValueError):
         return False
-    return True
 
 
 def _save(

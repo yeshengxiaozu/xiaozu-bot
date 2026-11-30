@@ -1829,6 +1829,26 @@ class TestNlwQueries:
         )
         assert Nlw.getlevelbyname("B") == []
 
+    def test_getlevelbyname_skips_tombstone_ids(self) -> None:
+        """id 为 0 的行是「这关不存在」，不能出现在搜索结果里."""
+        self._put(
+            nlwapi.nlwlevels,
+            nlwapi.nlwlevel_dict,
+            NLWlevel,
+            make_nlw_row(0, "Ghost"),
+        )
+        assert Nlw.getlevelbyname("Ghost") == []
+
+    def test_getlevelbyid_rejects_non_positive_ids(self) -> None:
+        self._put(
+            nlwapi.nlwlevels,
+            nlwapi.nlwlevel_dict,
+            NLWlevel,
+            make_nlw_row(0, "Ghost"),
+        )
+        assert Nlw.getlevelbyid(0) is None
+        assert Nlw.getlevelbyid(-4) is None
+
     def test_getlevelbyname_skips_nameless_entries(self) -> None:
         lv = self._put(
             nlwapi.nlwlevels,
@@ -3852,6 +3872,15 @@ class TestUnratedLevelLoading:
         assert facade.get_note(11) is None  # 空串当 None
         assert facade.get_note(99) is None
         assert facade.get_note("abc") is None  # type: ignore[arg-type]
+
+    def test_getlevelbyid_rejects_tombstone_and_pointers(self) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.api import platapi
+
+        assert platapi._plat_id("0") is None
+        assert platapi._plat_id("") is None
+        assert platapi._plat_id('See "X"') is None
+        assert platapi._plat_id("-4") == -4
+        assert platapi._plat_id("123") == 123
 
     def test_getlevelbyname_ignores_case_and_spaces(
         self, unrated_workspace: Any

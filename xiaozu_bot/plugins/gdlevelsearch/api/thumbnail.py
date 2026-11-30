@@ -23,7 +23,17 @@ async def _none() -> None:
 
 
 def _thumbnail_id_for(level_id: int | None) -> str:
-    """Map official level IDs to the thumbnail service's legacy IDs."""
+    """Map the bot's official-level slots to the ids levelthumbs indexes by.
+
+    The four lowest ids are the synthetic slots used by gdapi.OFFICIAL_LEVELS,
+    and the real GD level ids behind them differ: 1 / 2 / 3 are Clubstep /
+    Theory of Everything 2 / Deadlocked, which GD stores as 14 / 18 / 20.
+    Slot 0 has no official level behind it and is kept only for the legacy
+    table; it is the tombstone id, so search never reaches it any more.
+    Everything else is passed through unchanged, including the negative ids
+    used for official levels that GDDL does not carry (those have no
+    thumbnail at all, so fetch_thumbnail() skips the request entirely).
+    """
     if level_id is None:
         return ""
     if 0 <= level_id <= 3:
@@ -68,4 +78,11 @@ async def _fetch_thumbnail(thumbnail_id: str) -> bytes | None:
     return await _fetch_url(base_url, headers)
 
 async def fetch_thumbnail(level_id: int|str) -> bytes | None:
-    return await _fetch_thumbnail(_thumbnail_id_for(int(level_id)))
+    numeric = int(level_id)
+    # Official levels are stored with negative ids and have no entry in the
+    # thumbnail service, so skip the two doomed requests instead of paying a
+    # 404 round trip for every official level that gets rendered.
+    if numeric < 0:
+        logger.info(f"[thumbnail] official level, no thumbnail: {numeric}")
+        return None
+    return await _fetch_thumbnail(_thumbnail_id_for(numeric))

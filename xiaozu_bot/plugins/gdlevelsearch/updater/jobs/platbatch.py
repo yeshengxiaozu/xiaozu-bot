@@ -1,4 +1,5 @@
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -8,18 +9,49 @@ from nonebot import logger
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 try:
+    from .. import paths as updater_paths
     from ..paths import staged, staged_or_published
 except ImportError:
+    import updater.paths as updater_paths
     from updater.paths import staged, staged_or_published
 
+# Manual id repairs for cells the sheet maintainer cannot express as a number.
+#
+# Three id states are in use, and every consumer relies on them:
+#   0        -- the level does not exist (tombstone; dropped before publishing)
+#   negative -- an official level, which has no GD level id of its own
+#   positive -- a real GD level id
 ID_FIX = {
     #标记错误的id手动修复
     "112363390": "112603907",
-    #无效关卡id统一处理为0
+    #无效关卡id统一处理为0，最后由 batch_process 丢掉
     "104683046": "0",
     "127566338": "0",
     "Pending Removal": "0",
+    #还没出的占位行：id / creator / tags 三列都是 "---"
+    "---": "0",
+    #官方关：没有实体 id，用负数表示（-4 = 官方关第 4 关）。
+    # 卡片会直接用 plat 数据渲染，不会去 boomlings 查这个 id。
+    "Main Level": "-4",
 }
+
+# platdiff 用 id 列当指针：写成 See "Third Axis" 时指向主词条。
+_SEE_ID_PATTERN = re.compile(r'^\s*See\s+"(?P<name>.+?)"\s*$', re.IGNORECASE)
+
+
+def _id_number(value: object) -> int | None:
+    """Parse a usable level id, or None for placeholders and tombstones.
+
+    Accepts negative ids (official levels) and positive ids (real levels);
+    0, empty text, None and pointers such as See "X" are all unusable.
+    """
+    text = str(value).strip() if value is not None else ""
+    if not text or text == "0":
+        return None
+    body = text.removeprefix("-")
+    if not body.isdigit():
+        return None
+    return int(text)
 
 @dataclass
 class PlatLevel:
@@ -329,15 +361,102 @@ def merge_plat_data() -> dict[str, PlatLevel]:
     merged: dict[str, PlatLevel] = {}
 
     for level in merged_by_id.values():
-        if level.name in merged:
+        existing = merged.get(level.name)
+        if existing is not None:
             logger.warning(
                 f"[PLATBATCH] duplicate level name: "
                 f"{level.name!r}, ID={level.id}"
             )
+            # A duplicate row is usually the same level listed twice, once with
+            # its id filled in and once without. Never let the id-less copy hide
+            # the one that can actually be looked up; otherwise last one wins.
+            if _id_number(existing.id) is not None and _id_number(level.id) is None:
+                continue
 
         merged[level.name] = level
 
     return merged
+
+def load_level_name_index() -> dict[str, str]:
+    """Map lowercased level name to a real GD id from the GDDL snapshot.
+
+    Only used as a fallback: platdiff occasionally lists a coin / deathless
+    variant whose base row is not on the plat chart, so the pointer in the id
+    cell cannot be resolved from the chart itself. Reading the published
+    snapshot keeps this offline and independent of the api modules.
+    """
+    # Resolve at call time: tests (and the standalone script) redirect
+    # updater.paths.DATA_DIR, and a module-level snapshot would ignore that.
+    path = updater_paths.DATA_DIR / "gddl_levels.json"
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        logger.warning(
+            '[PLATBATCH] GDDL 快照读不到，See "X" 只能靠榜单内的主词条'
+        )
+        return {}
+
+    levels = payload.get("levels") if isinstance(payload, dict) else None
+    index: dict[str, str] = {}
+    for level in levels or []:
+        if not isinstance(level, dict):
+            continue
+        name = str(level.get("name") or "").strip().lower()
+        number = _id_number(level.get("id"))
+        if name and number is not None and number > 0:
+            index.setdefault(name, str(number))
+    return index
+
+
+def resolve_see_id_references(
+    merged: dict[str, PlatLevel], name_index: dict[str, str] | None = None
+) -> int:
+    """Fill in ids that platdiff writes as a pointer to another entry.
+
+    process_derived_levels() copies the base id when the base row is on the
+    chart; when it is not, the pointer is resolved by name against the GDDL
+    snapshot and the entry is left untouched (with a warning) if the base is
+    unknown there too. Returns how many ids were filled in.
+    """
+    pending = [
+        level
+        for level in merged.values()
+        if _id_number(level.id) is None
+        and _SEE_ID_PATTERN.match(str(level.id or ""))
+    ]
+    if not pending:
+        return 0
+    if name_index is None:
+        name_index = load_level_name_index()
+
+    resolved = 0
+    for level in pending:
+        match = _SEE_ID_PATTERN.match(str(level.id))
+        if match is None:  # pragma: no cover - guarded by the list above
+            continue
+        base_name = match.group("name").strip()
+        base = merged.get(base_name)
+        base_number = _id_number(base.id) if base is not None else None
+        if base_number is not None:
+            level.id = str(base_number)
+            resolved += 1
+            continue
+        found = name_index.get(base_name.lower())
+        if found is not None:
+            level.id = found
+            resolved += 1
+            logger.info(
+                f"[PLATBATCH] {level.name} 的 id 按名字从 GDDL 快照补上: "
+                f"{base_name!r} -> {found}"
+            )
+            continue
+        logger.warning(
+            f"[PLATBATCH] {level.name} 指向的 {base_name!r} 在榜单和 GDDL 快照里都没有，"
+            f"id 保持 {level.id!r}"
+        )
+    return resolved
+
 
 def process_derived_levels(merged: dict[str, PlatLevel]) -> dict[str, PlatLevel]:
     """
@@ -407,18 +526,29 @@ def batch_process():
     # 处理附属词条
     merged = process_derived_levels(merged)
 
+    # 主词条不在榜单里的派生词条（id 列写的是 See "X"），按名字去 GDDL 快照兜底
+    resolved = resolve_see_id_references(merged)
+
     # 统计附属词条
     derived_count = sum(1 for level in merged.values() if level.derived_from)
     base_count = sum(1 for level in merged.values() if level.derived_levels)
 
     logger.info(f"[PLATBATCH] linked {derived_count} levels to {base_count} base levels")
+    logger.info(f"[PLATBATCH] resolved {resolved} See-pointer ids")
 
     # 清理数据
     for level in merged.values():
         clean_level_data(level)
 
-    # 移除清理之后id为0的条目
-    merged = {name: level for name, level in merged.items() if level.id != "0"}
+    # 只发布带可用 id 的条目：0（不存在）、空、以及仍然是指针或占位文本的
+    # 条目，在搜索和出图里都取不到任何东西，留着只会污染快照。
+    publishable: dict[str, PlatLevel] = {}
+    for name, level in merged.items():
+        if _id_number(level.id) is None:
+            logger.warning(f"[PLATBATCH] drop {name}: unusable id {level.id!r}")
+            continue
+        publishable[name] = level
+    merged = publishable
 
     # 保存结果
     output_data = {

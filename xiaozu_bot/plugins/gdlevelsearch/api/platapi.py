@@ -225,13 +225,26 @@ def reload() -> None:
     logger.info(f"[platapi] 已加载 {len(platdata_entries)} 条 plat 关卡")
 
 
+def _plat_id(value: object) -> int | None:
+    """Parse a plat chart id, or None when the cell is not a usable id.
+
+    Negative ids are official levels (no GD level id of their own), positive
+    ids are real levels, and 0 means "this level does not exist".
+    """
+    text = str(value).strip() if value is not None else ""
+    if not text or text == "0":
+        return None
+    body = text.removeprefix("-")
+    return int(text) if body.isdigit() else None
+
+
 class Platapi:
     @staticmethod
     def getlevelbyid(level_id: str | int | None) -> PlatInfo | None:
         """Get a main PlatInfo entry by its id."""
-        if not level_id:
+        if _plat_id(level_id) is None:
             return None
-        return platdata.getlevelbyid(str(level_id))
+        return platdata.getlevelbyid(str(level_id).strip())
 
     @staticmethod
     def getlevelbyname(name: str) -> PlatInfo | None:
@@ -249,7 +262,7 @@ class Platapi:
 
         candidates = []
         for entry in platdata_main_entries:
-            if not entry.id.isdigit() or int(entry.id) <= 0:
+            if _plat_id(entry.id) is None:
                 continue
             match = re.match(r"^\s*(\d+)", entry.tier or "")
             if match is None:

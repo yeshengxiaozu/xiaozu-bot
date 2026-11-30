@@ -102,13 +102,24 @@ class SearchResults(list):
         self.sources_available = sources_available
 
 
+#: A level id of exactly zero is the metadata cache's way of saying "this
+#: level does not exist". Those rows stay in the snapshots on purpose, so the
+#: search side is what has to keep them out of the results.
+TOMBSTONE_LEVEL_ID = 0
+
+
 def _coerce_level_id(value: object) -> int | None:
-    """Return a usable source ID without letting malformed rows stop search."""
+    """Return a usable source ID without letting malformed rows stop search.
+
+    Negative ids are official levels on the plat chart (they have no GD id of
+    their own); zero is the tombstone and must never reach a result; anything
+    that is not an integer (None, empty text, See "X" pointers) is dropped.
+    """
     try:
-        level_id = int(value) if value is not None else 0
+        level_id = int(value) if value is not None else TOMBSTONE_LEVEL_ID
     except (TypeError, ValueError):
         return None
-    return level_id if level_id > 0 else None
+    return level_id if level_id != TOMBSTONE_LEVEL_ID else None
 
 
 def _text(value: object) -> str:

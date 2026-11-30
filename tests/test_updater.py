@@ -1380,6 +1380,59 @@ class TestMergePlatData:
         assert set(merged) == {"Null"}
         assert (merged["Null"].id, merged["Null"].tier) == ("2", "B")
 
+    def test_没_id_的那行不会顶掉有_id_的(self, data_dirs: SimpleNamespace) -> None:
+        """表格里同一关常被列两次：一次填了 id，一次空着. 空的那份不能赢."""
+        self._write_sources(
+            data_dirs,
+            platdiff_entries=[
+                {"name": "Null", "id": "138993732", "tier": "A"},
+                {"name": "Null", "id": "", "tier": "B"},
+            ],
+        )
+        merged = platbatch.merge_plat_data()
+        assert (merged["Null"].id, merged["Null"].tier) == ("138993732", "A")
+
+
+class TestResolveSeeIdReferences:
+    """id 列写成 `See "X"` 的派生词条：主词条不在榜单里时按名字兜底."""
+
+    def test_主词条在榜单里就直接用它的_id(self) -> None:
+        merged = {
+            "Base": platbatch.PlatLevel(name="Base", id="777"),
+            "Base (Coin)": platbatch.PlatLevel(name="Base (Coin)", id='See "Base"'),
+        }
+        assert platbatch.resolve_see_id_references(merged, {}) == 1
+        assert merged["Base (Coin)"].id == "777"
+
+    def test_主词条不在榜单里时按名字查快照(self) -> None:
+        merged = {
+            "Third Axis (Coin)": platbatch.PlatLevel(
+                name="Third Axis (Coin)", id='See "Third Axis"'
+            ),
+        }
+        assert platbatch.resolve_see_id_references(
+            merged, {"third axis": "100890827"}
+        ) == 1
+        assert merged["Third Axis (Coin)"].id == "100890827"
+
+    def test_两边都找不到就保持原样(self) -> None:
+        merged = {"Mystery (Coin)": platbatch.PlatLevel(name="Mystery (Coin)", id='See "Mystery"')}
+        assert platbatch.resolve_see_id_references(merged, {}) == 0
+        assert merged["Mystery (Coin)"].id == 'See "Mystery"'
+
+    def test_没有指针对时完全不读快照(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom() -> dict[str, str]:
+            raise AssertionError("不该去读 GDDL 快照")
+
+        monkeypatch.setattr(platbatch, "load_level_name_index", _boom)
+        merged = {"A": platbatch.PlatLevel(name="A", id="1")}
+        assert platbatch.resolve_see_id_references(merged) == 0
+
+    def test_负数官方关_id_不会被当成指针(self) -> None:
+        merged = {"Official": platbatch.PlatLevel(name="Official", id="-4")}
+        assert platbatch.resolve_see_id_references(merged, {}) == 0
+        assert merged["Official"].id == "-4"
+
 
 class TestProcessDerivedLevels:
     def test_附属词条继承主词条的_id_并被反向引用(self) -> None:
@@ -1465,6 +1518,10 @@ class TestCleanLevelData:
             ("104683046", "0"),
             ("127566338", "0"),
             ("Pending Removal", "0"),
+            # 还没出的占位行统一打成 0（不存在），最后被 batch_process 丢掉
+            ("---", "0"),
+            # 官方关没有实体 id：负数是约定，绝对值是官方序号
+            ("Main Level", "-4"),
             ("999", "999"),
             (None, None),
         ],

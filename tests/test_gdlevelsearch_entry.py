@@ -627,6 +627,19 @@ class TestSearchByName:
         got = gdlevelsearch.search_by_name("whatever")
         assert got == []
 
+    def test_official_plat_id_is_kept_as_a_negative_id(self, sources: Any) -> None:
+        """官方关没有实体 id，约定写成负数：它仍然要能出现在结果里."""
+        sources(plat=plat_info("-4", "The Secret Hollow (All Coins)"))
+        got = gdlevelsearch.search_by_name("The Secret Hollow (All Coins)")
+        assert [(item.id, item.name) for item in got] == [
+            (-4, "The Secret Hollow (All Coins)")
+        ]
+
+    def test_tombstone_plat_id_is_dropped(self, sources: Any) -> None:
+        """id 为 0 是「这关不存在」的墓碑，不能进搜索结果."""
+        sources(plat=plat_info("0", "Ghost"))
+        assert gdlevelsearch.search_by_name("Ghost") == []
+
     def test_plat_result_is_included_with_its_tier(self, sources: Any) -> None:
         sources(plat=plat_info("999", "Platty"))
         got = gdlevelsearch.search_by_name("Platty")

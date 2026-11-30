@@ -943,6 +943,17 @@ OFFICIAL_LEVELS = {
     3:GDLevel.from_server_response("1:3:2:Deadlocked:3:VGhpcyBpcyB0aGUgdGhpcmQgYW5kIGZpbmFsIG9mZmljaWFsIGRlbW9uIGFuZCBJIGhhdmUgdG8gY29uc3RydWN0IGEgZmFrZSBsZXZlbCBkYXRhIGZvciB0aGlzIHByb2dyYW0gdG8gcmVhZCB0byBwcmV2ZW50IGV2ZXJ5dGhpbmcgdG8gZ28gd3Jvbmc=:12:19:15:3:17:1:18:10:43:1:"),
 }
 
+# Official levels that GDDL does not carry. They have no GD level id of their
+# own, so they are addressed by a negative synthetic id: -4 is the fourth
+# official level this bot knows about (see also platbatch.ID_FIX, which maps
+# the platdiff cell "Main Level" onto it). The record is hand-built because
+# boomlings has no row for the level; length 5 is the platformer marker, so the
+# card renders the moon icon, and 7 stars is the "moons" count the chart lists.
+OFFICIAL_LEVELS[-4] = GDLevel.from_server_response(
+    "1:-4:2:The Secret Hollow:3:VGhlIGxhc3QgbGV2ZWwgb2YgdG93ZXIsIGZlYXR1cmVzIGEgbm90IHdlbGwgcmVjZWl2ZWQgYm9zc2ZpZ2h0IGF0IHRoZSBlbmQu:15:5:17:0:18:7:"
+)
+OFFICIAL_LEVELS[-4].creator_name = "RobTop"
+
 def get_level_by_id(level_id: int) -> GDLevel | None:
     """通过关卡 ID 获取单个关卡对象。"""
     if level_id in OFFICIAL_LEVELS:

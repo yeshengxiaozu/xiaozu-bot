@@ -76,6 +76,18 @@ class LWlevel(Level):
         self.enjoyment = jsondict["enjoyment"]
 
 
+def _usable_id(value: object) -> bool:
+    """Real GD level ids are positive; 0/None/empty mean "no id for this row".
+
+    A row without a usable id is a tombstone or a placeholder and must never
+    turn up in a name or id lookup.
+    """
+    try:
+        return int(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 nlwlevels = []
 idslevels = []
 lwlevels = []
@@ -163,6 +175,13 @@ def _rebuild_dicts() -> None:
             # cell may not be a str, so index str(level.name) like it did.
             if not level or not getattr(level, "name", None):
                 continue
+            # Rows whose id is 0 are tombstones ("this level does not exist");
+            # rows without an id cannot be rendered at all. Keeping them out of
+            # the index is cheaper than filtering on every lookup, and the four
+            # id tables below stay untouched (getlevelbyid short-circuits on its
+            # own argument).
+            if not _usable_id(getattr(level, "id", None)):
+                continue
             fresh_names.setdefault(str(level.name).strip().lower(), []).append(level)
 
     with _lock:
@@ -237,6 +256,8 @@ class Nlw:
     @staticmethod
     def getlevelbyid(level_id: str | int) -> Level | None:
         """从所有表格中查询指定id的关卡，总是尝试获取最佳匹配"""
+        if not _usable_id(level_id):
+            return None
         level = Nlw.nlw_query_level(level_id)
         if level:
             logger.trace(f"find the level as NLW {level.tier} Tier")

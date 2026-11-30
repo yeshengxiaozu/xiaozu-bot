@@ -37,6 +37,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api.thumbnail import (
     _fetch_thumbnail,
     _none,
     _thumbnail_id_for,
+    fetch_thumbnail,
 )
 from xiaozu_bot.plugins.gdlevelsearch.constants import (
     HTTP_NOT_FOUND,
@@ -120,6 +121,12 @@ class TestThumbnailIdFor:
     def test_id_below_minus_four_no_longer_raises(self) -> None:
         """同一个洞再往下走一步以前是直接 IndexError，现在也只是普通表外 id"""
         assert _thumbnail_id_for(-5) == "-5"
+
+
+class TestFetchThumbnailOfficialLevel:
+    async def test_negative_id_is_skipped_without_a_request(self) -> None:
+        """官方关在 levelthumbs 上没有对应 id，别白打两次 404."""
+        assert await fetch_thumbnail(-4) is None
 
 
 # ==========================================================================
