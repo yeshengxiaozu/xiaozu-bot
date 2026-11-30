@@ -32,13 +32,61 @@ python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 ```
 
 不再依赖 Redis——持久化改用 `JsonRedis`（`xiaozu_bot/utils/json_storage.py`），数据落在
-各插件的 `data/storage.json`。
+各插件的 `data/storage.json`。从 Redis 迁移时先停止机器人，避免并发写入；
+`--force` 会将迁移数据合并到已有文件，迁移失败时 Redis 源数据仍会保留。
 
 ## 跑起来
 
 ```bash
-nb run --reload
+python bot.py
 ```
+
+需要自动重载时，先安装 `nb-cli`，再运行 `nb run --reload`。
+
+GDDL 在线访问不要求密钥；如需使用自己的密钥，可以设置 `GDDL_API_KEY`。
+Google Sheets 更新任务需要 `GOOGLE_SHEETS_API_KEY`，未配置时相关更新任务会失败，
+但已保存的本地快照仍可使用。
+历史版本中暴露过的密钥必须在服务商侧吊销并轮换，删除当前代码不能撤销历史泄露。
+
+### 在远端配置 API 密钥
+
+配置后，这两个键从**进程环境变量**读取（GDDL 密钥可省略）；单独写进 NoneBot 的 `.env` 并不保证
+`os.getenv` 能读到。不要把真实密钥提交到 Git 或贴进日志、聊天。
+
+临时启动（只对当前 shell 和它启动的进程生效）：
+
+```bash
+# 可选：export GDDL_API_KEY='你的GDDL密钥'
+export GOOGLE_SHEETS_API_KEY='你的Google密钥'
+python bot.py
+# 同一 shell 下运行更新器也会继承这两个变量
+# python scripts/run_updater.py
+```
+
+持久化可在服务器新建仅自己可读的文件，例如 `~/.config/xiaozu-bot/keys.env`，
+内容为下面两行（用编辑器替换值，不要把真实值写进 shell 历史）：
+
+```text
+# 可选：GDDL_API_KEY='你的GDDL密钥'
+GOOGLE_SHEETS_API_KEY='你的Google密钥'
+```
+
+先用 `mkdir -p ~/.config/xiaozu-bot` 创建目录并用编辑器保存该文件，然后：
+
+```bash
+chmod 700 ~/.config/xiaozu-bot
+chmod 600 ~/.config/xiaozu-bot/keys.env
+set -a
+. ~/.config/xiaozu-bot/keys.env
+set +a
+python bot.py
+```
+
+只 `source` 自己信任的文件，shell 会执行其中内容。若用 systemd 管理机器人，
+在服务的 `[Service]` 中添加 `EnvironmentFile=/绝对路径/keys.env`，确认运行服务的
+用户有读取权限，然后执行 `systemctl daemon-reload` 并重启对应服务。systemd 的
+EnvironmentFile 语法不是 shell；使用简单的 `KEY=值`，不要写 shell 命令。
+单独运行更新器时也要导入环境。轮换后更新文件并重启机器人。
 
 ## 常用命令
 
@@ -50,7 +98,7 @@ nb run --reload
 | `say <文本>` | 文本转语音发出去 |
 | `gdsearch <id/name>` | 查关卡（本地榜单 + GD 官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
 | `gdfullsearch <关键词> [-a] [-d 难度] [-u 难度]` | 直连 GD 服务器搜；`-a` 连未评级，`-d` 只搜 demon，`-u` 只搜非 demon |
-| `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment |
+| `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment；数字名称冲突时用 `id:关卡ID` |
 | `aredlrank <排名>` / `aredlrank <边界1> <边界2>` | 直接出 AREDL 上该排名的关卡图；给两个数字则在两者之间随机抽一个排名（顺序不限） |
 | `guess_start` / `guess_giveup` | 猜图小游戏 |
 | `zhua` | 随机抓图 |

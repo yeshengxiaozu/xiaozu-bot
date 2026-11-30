@@ -257,11 +257,21 @@ import json
 # 不该因为一个缓存文件坏了就让整个插件加载失败。
 nong_index: dict = {}
 NONG_PATH = PLUGIN_DIR / "data" / "nong_index.json"
-try:
-    with NONG_PATH.open(encoding="utf-8") as f:
-        nong_index = json.load(f)
-except (OSError, json.JSONDecodeError):
-    logger.warning(f"NONG index not available: {NONG_PATH}")
+def reload_nong() -> None:
+    """Replace the song index only after a complete valid read."""
+    global nong_index
+    try:
+        with NONG_PATH.open(encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise TypeError("song index must be an object")
+    except (OSError, ValueError, TypeError):
+        logger.warning(f"NONG index not available: {NONG_PATH}")
+        return
+    nong_index = data
+
+
+reload_nong()
 
 T = TypeVar("T")
 
@@ -965,12 +975,12 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
         if isinstance(gddl_info, GDDLLevel):
             # this logic is to prevent nine circles display 2p ratings
             rating_suffix = f"/{round(gddl_info.TwoPlayerRating, 2)}(2p)" if is_two_player and gddl_info.TwoPlayerRating else f"({gddl_info.RatingCount})" if gddl_info.RatingCount else ""
-            enj_suffix = f"/{round(gddl_info.TwoPlayerEnjoyment, 2)}(2p)" if is_two_player and gddl_info.TwoPlayerEnjoyment else f"({gddl_info.EnjoymentCount})" if gddl_info.EnjoymentCount else ""
+            enj_suffix = f"/{round(gddl_info.TwoPlayerEnjoyment, 2)}(2p)" if is_two_player and gddl_info.TwoPlayerEnjoyment is not None else f"({gddl_info.EnjoymentCount})" if gddl_info.EnjoymentCount else ""
         else:
             rating_suffix = ""
             enj_suffix = ""
         line1 = f"Tier: {round(rating, 2) if rating else 'N/A'}{rating_suffix}"
-        line2 = f"Enj: {round(enjoyment, 2) if enjoyment else 'N/A'}{enj_suffix}"
+        line2 = f"Enj: {round(enjoyment, 2) if enjoyment is not None else 'N/A'}{enj_suffix}"
     else:
         title_text = "No info"
         line1 = "sorry :("

@@ -25,9 +25,11 @@ from xiaozu_bot.utils.json_storage import write_json_atomic
 from .. import paths, reload_all
 
 try:
+    from ..updater import runner
     from ..updater.jobs import getmetadata
     from ..updater.paths import publish
 except ImportError:
+    from updater import runner
     from updater.jobs import getmetadata
     from updater.paths import publish
 
@@ -186,18 +188,24 @@ async def _process_input(event: Event, text: str) -> str | None:
             return "关卡 id 应该是非负整数"
         page = manage_sessions.get(session_id, {}).get("page", 1)
         start = (page - 1) * PAGE_SIZE
-        if index < 1 or index > PAGE_SIZE or start + index > len(entries):
+        if index <= start or index > min(start + PAGE_SIZE, len(entries)):
             return "序号超出范围"
-        entry = entries[start + index - 1]
-        _apply_manual_id(entry, level_id)
-        remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
-        save_unmatched(remaining)
-        # Trigger getmetadata so the manual id is applied immediately.
-        try:
-            await asyncio.to_thread(getmetadata.main)
-            publish()
-        except Exception:
-            logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
+        expected_entry = _entry_key(entries[index - 1])
+        async with runner._lock:
+            entries = load_unmatched()
+            if index > len(entries) or _entry_key(entries[index - 1]) != expected_entry:
+                return "清单已变化，请重新查看"
+            entry = entries[index - 1]
+            _apply_manual_id(entry, level_id)
+            remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
+            save_unmatched(remaining)
+            try:
+                # Read only published inputs, never stale outputs from another run.
+                result = await asyncio.to_thread(getmetadata.main, from_published=True)
+                publish(allowed=result["processed"])
+                await asyncio.to_thread(reload_all)
+            except Exception:
+                logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
         prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"
         if remaining:
             return f"{prefix}（剩余 {len(remaining)} 条）"

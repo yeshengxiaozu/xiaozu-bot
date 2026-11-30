@@ -66,12 +66,19 @@ def _entry_count(path: Path) -> "int | None":
     try:
         with path.open("r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if isinstance(data, dict):
-        levels = data.get("levels")
-        return len(levels) if isinstance(levels, list) else None
-    return len(data) if isinstance(data, list) else None
+    if path.name == "nong_index.json":
+        if not isinstance(data, dict) or not all(isinstance(song, dict) for song in data.values()):
+            return None
+        return len(data)
+    if path.name in {"hdl.json", "mdl.json", "edl.json"}:
+        rows = data
+    else:
+        rows = data.get("levels") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    return len(rows)
 
 
 def publish(allowed: Iterable[str] | None = None) -> list[str]:
@@ -105,7 +112,10 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
 
         new_n = _entry_count(src)
         old_n = _entry_count(dst) if dst.exists() else None
-        if new_n is not None and old_n and new_n < old_n * MIN_KEEP_RATIO:
+        if new_n is None:
+            logger.error(f"[UPDATER] 拒绝发布 {name}：文件格式错误")
+            continue
+        if old_n and new_n < old_n * MIN_KEEP_RATIO:
             logger.error(
                 f"[UPDATER] 拒绝发布 {name}：新数据只有 {new_n} 条，"
                 f"旧数据有 {old_n} 条（不到 {MIN_KEEP_RATIO:.0%}）。"
@@ -114,7 +124,11 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
             )
             continue
 
-        os.replace(src, dst)
+        try:
+            os.replace(src, dst)
+        except OSError:
+            logger.exception(f"[UPDATER] 发布 {name} 失败，保留旧快照")
+            continue
         moved.append(name)
     if moved:
         logger.info(f"[UPDATER] 已发布 {len(moved)} 个文件: {', '.join(moved)}")

@@ -15,8 +15,8 @@ from nonebot.rule import Rule, to_me
 from xiaozu_bot.utils.adapter_compat import (
     extract_sent_message_id,
     get_group_id,
+    get_group_target,
     is_group_event,
-    is_qq,
     poke,
     react,
 )
@@ -214,11 +214,7 @@ async def handle_meow(bot: Bot, event: Event, arg: Message = CommandArg()):
     if is_group_event(event):
         await send_group_with_keyboard(
             bot,
-            (
-                "qq:group:" + get_group_id(event)
-                if is_qq(bot)
-                else get_group_id(event)
-            ),
+            get_group_target(event),
             "喵",
             keyboard=keyboard,
         )

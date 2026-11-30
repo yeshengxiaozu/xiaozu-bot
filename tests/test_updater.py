@@ -212,15 +212,15 @@ class TestPaths:
         self, data_dirs: SimpleNamespace
     ) -> None:
         # 故意乱序写入，验证返回值是按 PUBLISHED_FILES 的顺序而不是写入顺序
-        (data_dirs.staging / "nong_index.json").write_text("n", encoding="utf-8")
-        (data_dirs.staging / "nlw_levels.json").write_text("a", encoding="utf-8")
+        (data_dirs.staging / "nong_index.json").write_text('{"x":{"name":"n"}}', encoding="utf-8")
+        (data_dirs.staging / "nlw_levels.json").write_text('{"levels":[{"name":"a"}]}', encoding="utf-8")
         (data_dirs.staging / "tpl.json").write_text("mid", encoding="utf-8")
 
         moved = paths.publish()
 
         assert moved == ["nlw_levels.json", "nong_index.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "a"
-        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == "n"
+        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == '{"levels":[{"name":"a"}]}'
+        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == '{"x":{"name":"n"}}'
         # 搬走之后 staging 里不该再有这两个
         assert not (data_dirs.staging / "nlw_levels.json").exists()
         # 中间产物不发布，留在 staging
@@ -229,13 +229,13 @@ class TestPaths:
 
     def test_publish_覆盖上一次的同名文件(self, data_dirs: SimpleNamespace) -> None:
         (data_dirs.data / "lw_levels.json").write_text("old", encoding="utf-8")
-        (data_dirs.staging / "lw_levels.json").write_text("new", encoding="utf-8")
+        (data_dirs.staging / "lw_levels.json").write_text('{"levels":[{"name":"new"}]}', encoding="utf-8")
 
         assert paths.publish() == ["lw_levels.json"]
-        assert (data_dirs.data / "lw_levels.json").read_text(encoding="utf-8") == "new"
+        assert (data_dirs.data / "lw_levels.json").read_text(encoding="utf-8") == '{"levels":[{"name":"new"}]}'
 
     def test_publish_只发布_allowed_里的文件(self, data_dirs: SimpleNamespace) -> None:
-        (data_dirs.staging / "nlw_levels.json").write_text("new", encoding="utf-8")
+        (data_dirs.staging / "nlw_levels.json").write_text('{"levels":[{"name":"new"}]}', encoding="utf-8")
         (data_dirs.staging / "idl.json").write_text("new-idl", encoding="utf-8")
         (data_dirs.data / "idl.json").write_text("old-idl", encoding="utf-8")
 
@@ -347,10 +347,10 @@ class TestRunnerRunAll:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text('{"levels":[{"name":"NEW"}]}', encoding="utf-8")
 
         def job_batch() -> None:
-            paths.staged("plat_combined.json").write_text("COMBINED", encoding="utf-8")
+            paths.staged("plat_combined.json").write_text('{"levels":[{"name":"COMBINED"}]}', encoding="utf-8")
 
         _install_jobs(
             monkeypatch,
@@ -364,10 +364,10 @@ class TestRunnerRunAll:
         assert result["failed"] == []
         assert sorted(result["success"]) == ["batch", "nlw"]
         assert result["published"] == ["nlw_levels.json", "plat_combined.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "NEW"
+        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == '{"levels":[{"name":"NEW"}]}'
         assert (
             data_dirs.data / "plat_combined.json"
-        ).read_text(encoding="utf-8") == "COMBINED"
+        ).read_text(encoding="utf-8") == '{"levels":[{"name":"COMBINED"}]}'
         assert list(data_dirs.staging.iterdir()) == []
 
     async def test_单个_job_失败只跳过它的直接下游(
@@ -382,7 +382,7 @@ class TestRunnerRunAll:
 
         def job_ok() -> None:
             ran.append("nlw")
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text('{"levels":[{"name":"NEW"}]}', encoding="utf-8")
 
         def job_bad() -> None:
             ran.append("idl")
@@ -390,7 +390,7 @@ class TestRunnerRunAll:
 
         def job_unrelated() -> None:
             ran.append("sfh")
-            paths.staged("nong_index.json").write_text("FRESH", encoding="utf-8")
+            paths.staged("nong_index.json").write_text('{"key":{"name":"FRESH"}}', encoding="utf-8")
 
         def job_downstream() -> None:  # pragma: no cover - 不该被跑到
             ran.append("batch")
@@ -421,8 +421,8 @@ class TestRunnerRunAll:
         assert result["skipped"][0]["job"] == "batch"
         assert "表格挂了" in result["failed"][0]["error"]
         assert result["published"] == ["nlw_levels.json", "nong_index.json"]
-        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == "NEW"
-        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == "FRESH"
+        assert (data_dirs.data / "nlw_levels.json").read_text(encoding="utf-8") == '{"levels":[{"name":"NEW"}]}'
+        assert (data_dirs.data / "nong_index.json").read_text(encoding="utf-8") == '{"key":{"name":"FRESH"}}'
         # 失败分支保留旧快照
         assert (data_dirs.data / "idl.json").read_text(encoding="utf-8") == "OLD"
 
@@ -456,7 +456,7 @@ class TestRunnerRunAll:
         (data_dirs.staging / "hds_levels.json").write_text("STALE", encoding="utf-8")
 
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text('{"levels":[{"name":"NEW"}]}', encoding="utf-8")
 
         _install_jobs(
             monkeypatch, {"nlw": job_nlw},
@@ -562,7 +562,7 @@ class TestRunnerRunAll:
         monkeypatch.setattr(runner, "_lock", asyncio.Lock())
 
         def job_nlw() -> None:
-            paths.staged("nlw_levels.json").write_text("NEW", encoding="utf-8")
+            paths.staged("nlw_levels.json").write_text('{"levels":[{"name":"NEW"}]}', encoding="utf-8")
 
         _install_jobs(
             monkeypatch, {"nlw": job_nlw},
@@ -588,7 +588,14 @@ class TestDependencyIsolation:
         def make_writer(name: str):
             def _job() -> None:
                 for filename in runner.OUTPUTS[name]:
-                    paths.staged(filename).write_text(f"NEW-{name}", encoding="utf-8")
+                    paths.staged(filename).write_text(
+                        json.dumps(
+                            {"key": {"name": name}} if filename == "nong_index.json"
+                            else [{"name": name}] if filename in {"hdl.json", "mdl.json", "edl.json"}
+                            else {"levels": [{"name": name}] }
+                        ),
+                        encoding="utf-8",
+                    )
 
             return _job
 
@@ -2487,8 +2494,9 @@ class TestSheetAPI:
         )
         monkeypatch.delenv("GOOGLE_SHEETS_API_KEY", raising=False)
 
-        googlesheetapi.SheetAPI.get_service()
-        assert captured["developerKey"].startswith("AIza")
+        with pytest.raises(RuntimeError, match="GOOGLE_SHEETS_API_KEY"):
+            googlesheetapi.SheetAPI.get_service()
+        assert captured == {}
 
     def test_get_column_values_整列取值(self) -> None:
         service = FakeSheetsService(

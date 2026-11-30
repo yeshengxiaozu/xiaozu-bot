@@ -637,7 +637,7 @@ class TestZhuaDescriptions:
         assert Path(zhua.__file__).resolve().parent / "data" == zhua.DATA_DIR
 
     async def test_duplicate_stem_is_resolved_by_insertion_order(
-        self, fake_bot, make_group_event, monkeypatch
+        self, fake_bot, make_group_event, monkeypatch, tmp_path
     ):
         """同名不同扩展名时，*show 命中的是 descriptions 里先插入的那个。
 
@@ -648,6 +648,9 @@ class TestZhuaDescriptions:
         monkeypatch.setattr(
             zhua, "descriptions", {"重名卒.gif": "先插入的", "重名卒.png": "后插入的"}
         )
+        monkeypatch.setattr(zhua, "DATA_DIR", tmp_path)
+        (tmp_path / "重名卒.gif").touch()
+        (tmp_path / "重名卒.png").touch()
         await run_handler(zhua.show, fake_bot, make_group_event(), arg="重名卒")
 
         message = sent_messages(fake_bot)[0]
@@ -779,8 +782,11 @@ class TestZhuaShow:
     }
 
     @pytest.fixture(autouse=True)
-    def fake_library(self, monkeypatch):
+    def fake_library(self, monkeypatch, tmp_path):
         monkeypatch.setattr(zhua, "descriptions", self.FAKE_LIB)
+        monkeypatch.setattr(zhua, "DATA_DIR", tmp_path)
+        for name in self.FAKE_LIB:
+            (tmp_path / name).touch()
 
     async def test_no_argument(self, fake_bot, make_group_event):
         """没给名字时回一条提示、不发图"""

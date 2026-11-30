@@ -32,6 +32,8 @@ def _clean_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def manage_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """把 manage 的两个运行时文件指到 tmp_path。"""
+    monkeypatch.setattr(runner.updater_paths, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(runner.updater_paths, "STAGING_DIR", tmp_path / ".staging")
     monkeypatch.setattr(manage, "UNMATCHED_PATH", tmp_path / "metadata_unmatched.json")
     monkeypatch.setattr(manage, "METADATA_CACHE_PATH", tmp_path / "metadata.json")
     return tmp_path

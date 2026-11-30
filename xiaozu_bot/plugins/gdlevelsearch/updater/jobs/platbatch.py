@@ -248,8 +248,8 @@ def merge_plat_data() -> dict[str, PlatLevel]:
         # 有 ID：匹配 TPL / Pemon
         # -----------------------------------------------------
 
-        if level_id is not None:
-            level_id = str(level_id)
+        if level_id is not None and str(level_id).strip():
+            level_id = str(level_id).strip()
 
             # TPL
             tpl_item = tpl_by_id.get(level_id)

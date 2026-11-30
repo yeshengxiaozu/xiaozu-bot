@@ -22,11 +22,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
 
-# 把 gdlevelsearch/ 放进 sys.path，让 updater 变成一个顶层包。
-# 这样就不会去 import gdlevelsearch/__init__.py（那玩意要拉 onebot 适配器和
-# 一堆插件依赖），jobs/ 里那些 `except ImportError: from updater.paths import ...`
-# 的兜底分支也正好是为这个场景写的。
-sys.path.insert(0, str(PLUGIN_DIR))
+sys.path.insert(0, str(REPO_ROOT))
+
+from scripts._bootstrap import import_submodule
 
 
 def main() -> int:
@@ -50,8 +48,10 @@ def main() -> int:
 
     import asyncio
 
-    from updater import runner
-    from updater.paths import DATA_DIR, STAGING_DIR, ensure_dirs, publish
+    runner = import_submodule("updater.runner")
+    paths = import_submodule("updater.paths")
+    data_dir, staging_dir = paths.DATA_DIR, paths.STAGING_DIR
+    ensure_dirs, publish = paths.ensure_dirs, paths.publish
 
     ensure_dirs()
     started = time.time()
@@ -66,13 +66,22 @@ def main() -> int:
         # 只跑指定的几个：写进 staging，跑完手动发布。
         # 注意这样可能只发布一部分文件，其余的还是上一次的。
         print(f"== 只跑 {len(args.jobs)} 个任务：{', '.join(args.jobs)}")
-        print(f"   中间产物写到 {STAGING_DIR}")
+        print(f"   中间产物写到 {staging_dir}")
+        paths.clear_staging()
         ok, failed = [], []
+        metadata_outputs = set()
         for name in args.jobs:
             job_started = time.time()
             print(f"-- {name} ... ", end="", flush=True)
             try:
-                runner.JOBS[name]()
+                result = runner.JOBS[name]()
+                missing = [file for file in runner.OUTPUTS[name] if not (staging_dir / file).is_file()]
+                if missing:
+                    raise RuntimeError(f"任务没有生成输出：{', '.join(missing)}")
+                if name == "getmetadata":
+                    metadata_outputs.update(result["processed"])
+                    if result["failed"]:
+                        raise RuntimeError(f"metadata failures: {result['failed']}")
             except Exception as e:
                 failed.append((name, e))
                 print(f"失败 ({time.time() - job_started:.1f}s): {type(e).__name__}: {e}")
@@ -85,7 +94,18 @@ def main() -> int:
         if failed and not args.keep_going:
             print("\n有任务失败，不发布，data/ 保持原样")
         else:
-            moved = publish()
+            allowed = {f for name in ok for f in runner.OUTPUTS[name]}
+            if any(name == "getmetadata" for name, _ in failed):
+                allowed.difference_update(
+                    f for name in runner.DEPS["getmetadata"] for f in runner.OUTPUTS[name]
+                )
+            allowed.update(metadata_outputs)
+            moved = publish(allowed=allowed)
+            rejected = (allowed & set(paths.PUBLISHED_FILES)) - set(moved)
+            failed.extend(
+                (f"publish:{name}", RuntimeError("发布被拒绝"))
+                for name in sorted(rejected) if (staging_dir / name).exists()
+            )
             print(f"\n已发布 {len(moved)} 个文件：{', '.join(moved) or '（无）'}")
     else:
         # 跑完整流水线：按直接依赖调度，只发布成功的闭包
@@ -96,7 +116,7 @@ def main() -> int:
             results = asyncio.run(runner.run_all_async())
         except Exception as e:
             print(f"\n== 流水线异常：{e}")
-            print(f"   中间产物留在 {STAGING_DIR} 方便排查")
+            print(f"   中间产物留在 {staging_dir} 方便排查")
             return 1
         ok, failed = results["success"], results["failed"]
         skipped = results.get("skipped") or []
@@ -118,8 +138,8 @@ def main() -> int:
     for name, e in failed if args.jobs else []:
         print(f"   ✖ {name}: {type(e).__name__}: {e}")
 
-    print(f"\n== {DATA_DIR} 现状：")
-    data_files = sorted(DATA_DIR.glob("*.json")) if DATA_DIR.exists() else []
+    print(f"\n== {data_dir} 现状：")
+    data_files = sorted(data_dir.glob("*.json")) if data_dir.exists() else []
     if not data_files:
         print("   (空的 —— 一个 json 都没有，搜索会查不到任何东西)")
     for f in data_files:

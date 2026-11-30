@@ -58,6 +58,12 @@ def reload_all() -> None:
         except Exception:
             # 单个源挂了不影响别的，内存里保留旧数据总比清空好
             logger.exception(f"[gdlevelsearch] {name} 重载失败，保留原有数据")
+    try:
+        from .render.draw import reload_nong
+
+        reload_nong()
+    except Exception:
+        logger.exception("[gdlevelsearch] NONG 重载失败，保留原有数据")
     logger.info("[gdlevelsearch] 缓存重载完毕")
 
 

@@ -772,43 +772,20 @@ class TestLoadAndSave:
         redis.set("a", 2)
         assert _read_raw(path) == {"a": 2}
 
-    def test_non_utf8_file_is_not_quarantined(
-        self, tmp_path: Path, recording_logger: _RecordingLogger
+    @pytest.mark.parametrize("bad_data", [b"\xff\xfe", b"[1, 2]", b"null"])
+    def test_bad_storage_is_quarantined_without_overwriting_backup(
+        self, tmp_path: Path, bad_data: bytes
     ) -> None:
-        """**看着不对**：编码坏掉的文件不走隔离逻辑，异常直接抛出去。
-
-        _load 只接了 OSError 和 json.JSONDecodeError；解码是在 json.load 里
-        read() 的时候做的，抛的是 UnicodeDecodeError（ValueError 的子类，
-        既不是 OSError 也不是 JSONDecodeError），于是漏了出去 ——
-        插件在 import 期构造 JsonRedis，这条异常会让整个插件加载不了，
-        正好是这段容错想避免的事。
-        """
         path = tmp_path / "storage.json"
-        path.write_bytes(b"\xff\xfe\x00garbage")
-
-        with pytest.raises(UnicodeDecodeError):
-            JsonRedis(path)
-
-        assert not (tmp_path / "storage.json.broken").exists()
-        assert recording_logger.records == []
-
-    def test_valid_json_that_is_not_an_object_breaks_later_calls(
-        self, tmp_path: Path
-    ) -> None:
-        """**看着不对**：顶层不是 object 的合法 json（比如一个数组）不会被隔离。
-
-        json.load 成功 -> self.data 变成 list -> 之后任何一次
-        _clean_expired 里的 self.data.items() 直接 AttributeError。
-        坏 json 有兜底，"合法但类型不对"的 json 没有。
-        """
-        path = tmp_path / "storage.json"
-        path.write_text("[1, 2, 3]", encoding="utf-8")
-
+        backup = tmp_path / "storage.json.broken"
+        backup.write_bytes(b"previous")
+        path.write_bytes(bad_data)
         redis = JsonRedis(path)
-        assert redis.data == [1, 2, 3]
-
-        with pytest.raises(AttributeError):
-            redis.get("a")
+        assert redis.get("a") is None
+        assert backup.read_bytes() == b"previous"
+        assert (tmp_path / "storage.json.broken.1").read_bytes() == bad_data
+        redis.set("a", 2)
+        assert _read_raw(path) == {"a": 2}
 
     def test_save_writes_tmp_then_atomically_replaces(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1105,17 +1082,9 @@ class TestRunUpdaterScript:
         assert module.PLUGIN_DIR == REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
         assert (module.PLUGIN_DIR / "updater").is_dir()
 
-    def test_import_puts_plugin_dir_first_on_syspath(self) -> None:
-        """import 期就把 gdlevelsearch/ 塞到 sys.path[0]，让 `updater` 成为顶层包。
-
-        （测完立刻还原，别的测试还要用这个进程。）
-        """
-        saved = list(sys.path)
-        try:
-            module = _load_script("run_updater", restore_syspath=False)
-            assert sys.path[0] == str(module.PLUGIN_DIR)
-        finally:
-            sys.path[:] = saved
+    def test_import_uses_package_bootstrap(self) -> None:
+        module = _load_script("run_updater")
+        assert module.import_submodule.__module__ == "scripts._bootstrap"
 
     def test_refuses_to_run_outside_repo_root(
         self,
@@ -1184,6 +1153,29 @@ class _FakeRedis:
 
     def get(self, key: str) -> str | None:
         return self.strings.get(key)
+
+    def pipeline(self, transaction: bool = True) -> Any:
+        client = self
+
+        class Pipeline:
+            def __enter__(self) -> Any:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                pass
+
+            def get(self, key: str) -> Any:
+                self.key = key
+                return self
+
+            def pttl(self, key: str) -> Any:
+                return self
+
+            def execute(self) -> list[Any]:
+                ttl = client.ttl(self.key)
+                return [client.get(self.key), int(ttl * 1000) if ttl >= 0 else ttl]
+
+        return Pipeline()
 
     def exists(self, name: str) -> int:
         return int(name in self._all_keys())
@@ -1442,3 +1434,61 @@ class TestMigrateScriptRun:
 
         assert "不是 hash" in capsys.readouterr().out
         assert not migrate_env.target("guess").exists()
+
+
+def test_incr_preserves_expiry_and_does_not_revive_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import xiaozu_bot.utils.json_storage as storage
+
+    clock = [100.0]
+    monkeypatch.setattr(storage.time, "time", lambda: clock[0])
+    store = JsonRedis(tmp_path / "store.json")
+    store.set("counter", 10, ex=10)
+    clock[0] = 105
+    assert store.incr("counter") == 11
+    assert store.ttl("counter") == 5
+    clock[0] = 111
+    assert store.incr("counter") == 1
+    assert store.ttl("counter") == -1
+
+
+def test_migration_write_failure_preserves_old_file(
+    migrate_env: _MigrateEnv, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import xiaozu_bot.utils.json_storage as storage
+
+    target = migrate_env.target("jrrp")
+    target.parent.mkdir(parents=True)
+    target.write_text('{"old": 1}')
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise OSError("disk full")
+    monkeypatch.setattr(storage, "write_json_atomic", fail)
+    assert migrate_env.run("--write", "--force") == 1
+    assert _read_raw(target) == {"old": 1}
+    assert "写入失败" in capsys.readouterr().err
+
+
+def test_updater_unknown_job_in_clean_subprocess() -> None:
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "scripts/run_updater.py", "not_a_real_job"],
+        cwd=REPO_ROOT, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert result.returncode == 2
+    assert "没有这些任务" in result.stderr
+    assert "ImportError" not in result.stderr
+
+
+def test_migration_skips_expired_keys_and_keeps_subsecond_deadline(
+    migrate_env: _MigrateEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _FakeRedis(strings={"jrrp_short": "short", "jrrp_gone": "gone"})
+    migrate_env.client = client
+    monkeypatch.setattr(client, "ttl", lambda key: 0.5 if key == "jrrp_short" else -2)
+    monkeypatch.setattr(migrate_env.module.time, "time", lambda: 100.0)
+    assert migrate_env.run("--write") == 0
+    assert _read_raw(migrate_env.target("jrrp")) == {
+        "jrrp_short": {"_val": "short", "_exp": 100.5}
+    }

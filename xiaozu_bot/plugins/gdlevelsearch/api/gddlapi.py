@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import httpx
@@ -20,7 +21,7 @@ except ImportError:  # standalone updater script mode
         request as http_request,
     )
 
-apikey = "***REMOVED***"
+
 GDDL_PLAT_LENGTH = 6
 # 提交评分一页放几条。网页上是 10 条一页，跟着来。
 GDDL_SUBMISSION_LIMIT = 10
@@ -70,11 +71,11 @@ TAG_NAMES = { #apparenly they are no longer with the /tags response so time to h
 
 
 def _headers() -> dict[str, str]:
-    return {
-        "User-Agent": USER_AGENT,
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {apikey}",
-    }
+    headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+    key = os.getenv("GDDL_API_KEY")
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
 
 
 def _body_head(response: httpx.Response, limit: int = 200) -> str:

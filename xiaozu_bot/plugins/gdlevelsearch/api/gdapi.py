@@ -605,6 +605,7 @@ def search_levels_page(
     diff: str | int | None = None,
     demon_filter: int | None = None,
     star: bool | None = None,
+    raise_on_request_error: bool = False,
 ) -> SearchPage:
     """和 search_levels 一样，但把分页信息一起返回。
 
@@ -612,7 +613,8 @@ def search_levels_page(
     翻页翻过头和搜不到东西，服务器给的都是 -1。
     """
     return _search_levels(
-        query=query, page=page, diff=diff, demon_filter=demon_filter, star=star
+        query=query, page=page, diff=diff, demon_filter=demon_filter, star=star,
+        raise_on_request_error=raise_on_request_error
     )
 
 

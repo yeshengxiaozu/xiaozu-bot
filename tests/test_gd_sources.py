@@ -527,7 +527,8 @@ class TestSubmissionPage:
 # gddlapi —— HTTP
 # ==========================================================================
 class TestGddlGetSubmissions:
-    def test_happy_path(self, stub_requests: Any, make_response: Any) -> None:
+    def test_happy_path(self, stub_requests: Any, make_response: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GDDL_API_KEY", "test-key")
         stub_requests.get(
             "https://gdladder.com/api/levels/1000/submissions",
             make_response(json_data=make_submission_page_payload(ids=(1, 2))),
@@ -540,7 +541,7 @@ class TestGddlGetSubmissions:
         assert call["url"] == "https://gdladder.com/api/levels/1000/submissions"
         assert call["params"] == {"page": 0, "limit": GDDL_SUBMISSION_LIMIT}
         assert call["timeout"] == 15
-        assert call["headers"]["Authorization"] == f"Bearer {gddlapi.apikey}"
+        assert call["headers"]["Authorization"] == "Bearer test-key"
 
     @pytest.mark.parametrize(
         ("page_in", "expected"),

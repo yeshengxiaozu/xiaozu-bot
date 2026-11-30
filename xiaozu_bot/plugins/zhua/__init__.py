@@ -163,7 +163,8 @@ async def handle_show(bot: Bot, event: Event, arg: Message = CommandArg()) -> No
     # 原来校验用的是去扩展名的名字、发图那圈却拿带扩展名的键去比，永远相等不了，
     # 输对名字反而一声不吭。另外原来还把输入 lower() 了，UwU卒 这种带大写的永远匹配不上。
     query = args[0].strip().lower()
-    for file_name, description in descriptions.items():
+    for file_name in _available_files():
+        description = descriptions.get(file_name, "")
         stem = file_name.rsplit(".", 1)[0]
         if stem.lower() == query:
             await send_image(

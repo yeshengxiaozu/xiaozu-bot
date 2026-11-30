@@ -13,6 +13,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.gd_args import (
     NEXT_WORDS,
     PREV_WORDS,
@@ -100,19 +101,35 @@ def parse_args(text: str) -> RatingsQuery:
     )
 
 
-MIN_ID_LEN = 4
-
-
 def resolve_level(target: str) -> tuple[int | None, str | None, str]:
-    """把用户给的关卡名或 id 变成 level_id。
+    """Resolve an ID or name, requiring explicit IDs for ambiguous numbers."""
+    explicit_id = target.lower().startswith("id:")
+    number = target[3:].strip() if explicit_id else target
+    if explicit_id:
+        if not number.isdigit() or int(number) <= 0:
+            return None, None, "请在 id: 后输入正整数"
+        level_id = int(number)
+        level = Gddl.getlevelbyid(level_id)
+        return level_id, level.Name if level else None, ""
 
-    返回 (level_id, 关卡名, 出错时的提示)。
-    """
-    if len(target) > MIN_ID_LEN and target.isdigit():
+    if target.isdigit() and int(target) > 0:
         level_id = int(target)
         level = Gddl.getlevelbyid(level_id)
-        name = level.Name if level else None
-        return level_id, name, ""
+        named = Gddl.getlevelsbyname(target)
+        if named is None:
+            return None, None, "GDDL 名称查询无响应，无法排除数字关名；可用 id:数字 按 ID 查询"
+        exact = [lv for lv in named if lv and str(getattr(lv, "Name", "")).strip().lower() == target.lower()]
+        choices = {int(lv.ID): lv for lv in exact}
+        if level:
+            choices[level_id] = level
+        if len(choices) > 1:
+            lines = [f"「{target}」同时匹配 ID 和关卡名，请用 id:关卡ID 查询："]
+            lines.extend(f"  {lv.Name} (ID: {lid})" for lid, lv in list(choices.items())[:10])
+            return None, None, "\n".join(lines)
+        if choices:
+            lid, found = next(iter(choices.items()))
+            return lid, found.Name, ""
+        return level_id, None, ""
 
     candidates = Gddl.getlevelsbyname(target)
     if candidates is None:
@@ -159,6 +176,7 @@ class RatingsSession:
     pages: dict[int, list[Submission]] = field(default_factory=dict)
     total: int = 0
     total_pages: int = 1
+    navigation_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @property
     def current(self) -> list[Submission]:
@@ -328,9 +346,10 @@ async def handle_ratings_choice(bot: Bot, event: Event) -> None:
 
     if choice in NEXT_WORDS or choice in PREV_WORDS:
         go = session.go_next if choice in NEXT_WORDS else session.go_prev
-        ok, msg = await asyncio.to_thread(go)
-        _arm_ratings_timeout(bot, event, session_id)
-        await gdratingsselect.finish(session.render() if ok else msg)
+        async with session.navigation_lock:
+            ok, msg = await await_thread_completion(go)
+            _arm_ratings_timeout(bot, event, session_id)
+            await gdratingsselect.finish(session.render() if ok else msg)
 
     # 其他消息一概不理，别吞群聊
     await gdratingsselect.finish()

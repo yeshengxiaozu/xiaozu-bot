@@ -1,4 +1,3 @@
-import json
 import re
 import time
 from typing import Any
@@ -112,21 +111,13 @@ def _evict_idle_sessions() -> None:
     删过（只有管理员手动 clear），跑得久了一直涨。每轮顺便扫一次，成本是
     O(会话数)，比让它无界增长划算。
     """
-    if len(context_map) <= CONTEXT_MAX_SESSIONS:
-        cutoff = time.time() - CONTEXT_IDLE_TTL
-    else:
-        # 会话数超过上限时不再等 TTL，直接按最久没说话的顺序砍到上限
-        cutoff = time.time()
-    stale = [key for key, seen in _last_seen.items() if seen < cutoff]
-    if len(context_map) > CONTEXT_MAX_SESSIONS:
-        by_age = sorted(_last_seen.items(), key=lambda item: item[1])
-        extra = [
-            key
-            for key, _ in by_age[: len(context_map) - CONTEXT_MAX_SESSIONS]
-            if key not in stale
-        ]
-        stale.extend(extra)
-    for key in stale:
+    cutoff = time.time() - CONTEXT_IDLE_TTL
+    for key, seen in list(_last_seen.items()):
+        if seen <= cutoff:
+            context_map.pop(key, None)
+            _last_seen.pop(key, None)
+    excess = max(0, len(context_map) - CONTEXT_MAX_SESSIONS)
+    for key in sorted(context_map, key=lambda item: _last_seen.get(item, 0))[:excess]:
         context_map.pop(key, None)
         _last_seen.pop(key, None)
 
@@ -157,6 +148,8 @@ async def handle_ai(
         context_map.pop(session_id, None)
         _last_seen.pop(session_id, None)
         await ai_cmd.finish("上下文已清空")
+
+    _evict_idle_sessions()
 
     # ===== 初始化上下文 =====
     if session_id not in context_map:
@@ -196,9 +189,7 @@ async def handle_ai(
         api_key = API_KEY
 
     # ===== 调试输出（可选）=====
-    logger.debug("====== REQUEST ======")
-    for m in messages:
-        logger.debug(m)
+    logger.debug("AI request: model=%s, messages=%s", model, len(messages))
 
     # ===== 请求 API =====
     # 注意：下面每个 `ai_cmd.finish()` 都必须待在 try 之外。
@@ -225,23 +216,21 @@ async def handle_ai(
         resp.raise_for_status()
     except httpx.HTTPStatusError as e:
         status = e.response.status_code if e.response is not None else "?"
-        logger.exception("AI API returned HTTP %s", status)
+        logger.warning("AI API returned HTTP %s", status)
         await ai_cmd.finish(f"API请求失败: HTTP {status}")
-    except Exception:
-        logger.exception("Request to AI API failed")
+    except Exception as exc:
+        logger.warning("Request to AI API failed: %s", type(exc).__name__)
         await ai_cmd.finish("请求失败，请稍后再试")
 
     try:
         data = resp.json()
     except ValueError:
-        logger.exception("Failed to parse JSON from API response: %r", resp.text)
+        logger.warning("Failed to parse JSON from AI API response")
         await ai_cmd.finish("API返回了非JSON响应")
 
     reply = _extract_reply(data)
     if not reply:
-        logger.error(
-            "无法解析 API 返回: %s", json.dumps(data, ensure_ascii=False)[:1000]
-        )
+        logger.error("无法解析 API 返回")
         await ai_cmd.finish("无法解析 API 返回")
 
     # ===== 更新上下文 =====

@@ -44,7 +44,8 @@ _MODEL_LOCK = threading.Lock()
 # TTS 是重 CPU 活，一次推理要好几秒。不设上限的话几个人连发 *say 就会把
 # 默认线程池占满，连 guess 的 `asyncio.to_thread` 裁图都跟着排队卡住。
 _TTS_SEMAPHORE = asyncio.Semaphore(1)
-# 单次合成的硬超时，避免一个卡死的请求永远占着上面的信号量。
+_TTS_TASKS: set[asyncio.Task] = set()
+# User wait is bounded; the worker keeps its slot until inference ends.
 TTS_TIMEOUT = 120
 TTS_CHUNK_LENGTH = 200
 _TTS_BREAKS = re.compile(r"(?<=[。！？.!?；;，,\n ])")
@@ -166,30 +167,41 @@ def sync_generate_audio(text: str, instruct: str | None, output_dir: str) -> str
 async def _speak(
     matcher: Matcher, bot: Bot, event: Event, text: str, instruct: str | None
 ) -> None:
-    """合成一段语音并发出去，中间产物无论成败都清掉。
+    """Bound user wait while keeping worker capacity and cleanup coupled."""
+    abandoned = False
 
-    三个容易踩的点都在这里收口：
-    - TTS 是重 CPU 活，用信号量 + 超时卡住，否则几个人连发 *say 就会把默认
-      线程池占满，连 guess 的裁图都跟着排队。
-    - file_path 先初始化成 None。下面每个提前退出的分支都靠 finish() 抛
-      FinishedException 离开，一旦它不抛（比如被桩掉），就会带着未绑定的
-      名字走到 finally 里，把真正的错误盖成一个 UnboundLocalError。
-    - 给用户看的文案里不带 {e}：异常信息里有机器的绝对路径，不该发到群里，
-      细节一律只进日志。
-    """
-    file_path: str | None = None
-    try:
+    async def generate() -> str | None:
         async with _TTS_SEMAPHORE:
-            file_path = await asyncio.wait_for(
-                asyncio.to_thread(sync_generate_audio, text, instruct, os.getcwd()),
-                timeout=TTS_TIMEOUT,
-            )
-    except TimeoutError:
+            if abandoned:
+                return None
+            return await asyncio.to_thread(sync_generate_audio, text, instruct, os.getcwd())
+
+    def discard_result(task: asyncio.Task) -> None:
+        try:
+            path = task.result()
+        except (Exception, asyncio.CancelledError):
+            return
+        if path:
+            with suppress(OSError):
+                os.remove(path)
+
+    task = asyncio.create_task(generate())
+    _TTS_TASKS.add(task)
+    task.add_done_callback(_TTS_TASKS.discard)
+    try:
+        file_path = await asyncio.wait_for(asyncio.shield(task), timeout=TTS_TIMEOUT)
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+        abandoned = True
+        task.add_done_callback(discard_result)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         logger.warning("say: 合成超过 %s 秒，放弃", TTS_TIMEOUT)
         await matcher.finish("合成超时了，换短一点再试试")
+        return
     except Exception:
         logger.exception("say: 生成音频失败")
         await matcher.finish("生成音频失败，请稍后再试")
+        return
     try:
         await send_audio(bot, event, file_path)
     except Exception:

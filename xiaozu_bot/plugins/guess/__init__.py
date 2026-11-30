@@ -1,5 +1,6 @@
 import asyncio
 import random
+import weakref
 from pathlib import Path
 
 from nonebot import logger, on_command
@@ -363,7 +364,14 @@ async def guessstart(
         _crop_and_save, image_path, crop_width, crop_height, cropped_path
     )
 
-    r.set(f"{COOLDOWN_PREFIX}{session_id}", answer, ex=45)
+    old_fields = {
+        key: r.hget(key, session_id)
+        for key in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY)
+    }
+    cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+    old_cooldown = r.get(cooldown_key)
+    old_ttl = r.ttl(cooldown_key)
+    r.set(cooldown_key, answer, ex=45)
     r.hset(ANSWER_KEY, session_id, answer)
     r.hset(
         ANSWER_POSITION_KEY,
@@ -372,21 +380,39 @@ async def guessstart(
     )
     r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
 
-    await send_image(
-        bot,
-        event,
-        cropped_path,
-        after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
-        at_sender=True,
-        keyboard=GUESS_KEYBOARD,
-    )
+    try:
+        await send_image(
+            bot,
+            event,
+            cropped_path,
+            after="这个截图是出自哪张图呢？\n输入*guess 你的答案 以回答",
+            at_sender=True,
+            keyboard=GUESS_KEYBOARD,
+        )
+    except BaseException:
+        for key, value in old_fields.items():
+            if value is None:
+                r.hdel(key, session_id)
+            else:
+                r.hset(key, session_id, value)
+        if old_cooldown is None or old_ttl == -2:
+            r.delete(cooldown_key)
+        else:
+            r.set(cooldown_key, old_cooldown, ex=max(1, old_ttl) if old_ttl >= 0 else None)
+        raise
+
+
+_start_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 def _guess_start_handler(matcher: Matcher, size: tuple[int, int]):
     async def handler(bot: Bot, event: Event) -> None:
-        await can_start(matcher, event)
-        await guessstart(bot, size, matcher, event)
-        await matcher.finish()
+        session_id = getid(event)
+        lock = _start_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            await can_start(matcher, event)
+            await guessstart(bot, size, matcher, event)
+            await matcher.finish()
 
     return handler
 

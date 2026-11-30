@@ -13,6 +13,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.gd_args import (
     DEMON_DIFFICULTIES,
     DIFF_DEMON,
@@ -30,6 +31,7 @@ from xiaozu_bot.utils.gd_args import (
 from ..api.gdapi import (
     DEMON_STARS,
     GD_PAGE_SIZE,
+    GDAPIUnavailable,
     GDLevel,
     SearchPage,
     search_levels_page,
@@ -149,6 +151,7 @@ class FullSearchSession:
     total_is_capped: bool = True
     # 已知的最后一页（翻到服务器返回 -1 才知道）
     last_page: int | None = None
+    navigation_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @property
     def current_levels(self) -> list[GDLevel]:
@@ -176,6 +179,7 @@ class FullSearchSession:
         result: SearchPage = search_levels_page(
             query=self.query.query,
             page=page,
+            raise_on_request_error=True,
             **self.query.as_api_kwargs(),
         )
         # total 只在第一次拿到有意义的值时记下来
@@ -341,9 +345,13 @@ async def handle_fullsearch_choice(bot: Bot, event: Event) -> None:
 
     if choice in NEXT_WORDS or choice in PREV_WORDS:
         go = session.go_next if choice in NEXT_WORDS else session.go_prev
-        ok, msg = await asyncio.to_thread(go)
-        _arm_timeout(bot, event, session_id)
-        await gdfullsearchselect.finish(session.render() if ok else msg)
+        async with session.navigation_lock:
+            try:
+                ok, msg = await await_thread_completion(go)
+            except GDAPIUnavailable:
+                ok, msg = False, "搜索暂时不可用，请重试"
+            _arm_timeout(bot, event, session_id)
+            await gdfullsearchselect.finish(session.render() if ok else msg)
 
     if not choice.isdigit():
         # 不是给我们的消息，别吞群聊

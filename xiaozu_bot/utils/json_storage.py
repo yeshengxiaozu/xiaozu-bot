@@ -70,6 +70,7 @@ class JsonRedis:
         self.file_path = Path(file_path)
         self.lock = threading.Lock()
         self.data: dict[str, Any] = {}
+        self._write_disabled = False
         self._load()
 
     def _load(self) -> None:
@@ -78,26 +79,40 @@ class JsonRedis:
         A malformed file is moved aside with a ``.broken`` suffix and the
         store starts empty so one damaged plugin file cannot stop the bot.
         """
-        if not (self.file_path.exists() and self.file_path.stat().st_size > 0):
-            self.data = {}
-            self._save()
-            return
-
         try:
+            if not self.file_path.exists() or self.file_path.stat().st_size == 0:
+                self.data = {}
+                self._save()
+                return
             with self.file_path.open("r", encoding="utf-8") as f:
-                self.data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            logger.exception(f"[JsonRedis] 存储文件读不了：{self.file_path}")
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise TypeError("storage root must be an object")
+            self.data = loaded
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+            logger.exception(f"[JsonRedis] 存储文件损坏：{self.file_path}")
             broken = self.file_path.with_suffix(self.file_path.suffix + ".broken")
+            index = 1
+            while broken.exists():
+                broken = self.file_path.with_suffix(self.file_path.suffix + f".broken.{index}")
+                index += 1
             try:
                 os.replace(self.file_path, broken)
                 logger.warning(f"[JsonRedis] 已把坏文件挪到 {broken}，从空的开始")
             except OSError:
-                logger.exception("[JsonRedis] 连坏文件都挪不走")
+                self._write_disabled = True
+                logger.exception("[JsonRedis] 无法隔离坏文件，已禁止写入")
             self.data = {}
+        except OSError:
+            self._write_disabled = True
+            self.data = {}
+            logger.exception(f"[JsonRedis] 无法读取存储文件，已禁止写入：{self.file_path}")
 
     def _save(self) -> None:
         """Persist a complete snapshot through an atomic same-filesystem replace."""
+        if self._write_disabled:
+            logger.error(f"[JsonRedis] 写入已禁用：{self.file_path}")
+            return
         try:
             write_json_atomic(self.file_path, self.data, indent=4)
         except OSError:
@@ -140,14 +155,16 @@ class JsonRedis:
         counts. The whole update has to happen under one lock.
         """
         with self.lock:
+            self._clean_expired()
             current = self.data.get(key)
-            if isinstance(current, dict) and "_exp" in current:
+            expiry = current.get("_exp") if isinstance(current, dict) else None
+            if expiry is not None:
                 current = current["_val"]
             try:
                 value = int(current) + amount
             except (TypeError, ValueError):
                 value = amount
-            self.data[key] = value
+            self.data[key] = {"_val": value, "_exp": expiry} if expiry is not None else value
             self._save()
             return value
 

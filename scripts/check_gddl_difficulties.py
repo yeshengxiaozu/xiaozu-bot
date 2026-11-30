@@ -92,7 +92,9 @@ def load_levels(path: Path) -> list[dict[str, Any]]:
     levels = payload.get("levels") if isinstance(payload, dict) else payload
     if not isinstance(levels, list):
         raise TypeError(f"{path} does not contain a levels list")
-    return [level for level in levels if isinstance(level, dict)]
+    if any(not isinstance(level, dict) for level in levels):
+        raise TypeError(f"{path} contains a non-object level")
+    return levels
 
 
 def as_level_id(value: Any) -> int | None:
@@ -107,11 +109,10 @@ def build_gddl_difficulties(levels: list[dict[str, Any]]) -> dict[int, str | Non
     """Build the same ID -> record lookup used by gddl_store.by_id."""
     difficulties: dict[int, str | None] = {}
     for level in levels:
-        level_id = as_level_id(level.get("ID"))
-        if level_id is None:
-            continue
-        meta = level.get("Meta")
-        difficulty = meta.get("Difficulty") if isinstance(meta, dict) else None
+        level_id = as_level_id(level.get("id"))
+        difficulty = level.get("difficulty")
+        if level_id is None or "difficulty" not in level or (difficulty is not None and not isinstance(difficulty, str)):
+            raise ValueError("invalid GDDL snapshot row: id and difficulty are required")
         difficulties[level_id] = difficulty if isinstance(difficulty, str) else None
     return difficulties
 

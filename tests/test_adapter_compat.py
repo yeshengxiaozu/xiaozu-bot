@@ -484,3 +484,30 @@ async def test_qq_channel_image_keeps_channel_multipart_route(tmp_path) -> None:
     assert data["channel_id"] == "channel-1"
     assert data["content"] == "caption"
     assert data["file_image"] == b"channel-image"
+
+
+async def test_meow_uses_channel_route_not_group_route() -> None:
+    from xiaozu_bot.plugins import joy
+
+    bot = RecordingQQBot()
+    event = MessageCreateEvent.model_construct(id="channel-message", channel_id="channel-1")
+    await joy.handle_meow(bot, event)
+    assert bot.calls == [("send_to_channel", {"channel_id": "channel-1", "message": "喵"})]
+
+
+async def test_meow_uses_qq_group_route() -> None:
+    from xiaozu_bot.plugins import joy
+
+    bot = RecordingQQBot()
+    event = GroupMessageCreateEvent.model_construct(id="group-message", group_openid="group-1")
+    await joy.handle_meow(bot, event)
+    assert bot.calls[-1][0] == "post_group_messages"
+    assert bot.calls[-1][1]["group_openid"] == "group-1"
+
+
+async def test_meow_uses_onebot_group_route(fake_bot, make_group_event) -> None:
+    from xiaozu_bot.plugins import joy
+
+    await joy.handle_meow(fake_bot, make_group_event(group_id=123))
+    assert fake_bot.calls[-1][0] == "send_group_msg"
+    assert str(fake_bot.calls[-1][1]["group_id"]) == "123"

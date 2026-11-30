@@ -157,8 +157,10 @@ def load_source(data_dir: Path, name: str) -> list[Entry] | None:
         return None
     if isinstance(raw, dict):
         levels = raw.get("levels")
-        return levels if isinstance(levels, list) else None
-    return raw if isinstance(raw, list) else None
+        raw = levels
+    if not isinstance(raw, list) or not all(isinstance(entry, dict) for entry in raw):
+        return None
+    return raw
 
 
 def source_level_keys(levels: list[Entry]) -> set[tuple[str, str]]:
@@ -194,19 +196,19 @@ def compute_refs(
     refs: dict[int, list[str]] = {}
     for index, entry in enumerate(entries):
         key = (str(entry.get("name", "")), str(entry.get("creator", "")))
-        used = [SOURCE_SHORT[name] for name in DATA_SOURCES if key in source_keys[name]]
+        used = [SOURCE_SHORT[name] for name in DATA_SOURCES if key in source_keys.get(name, set())]
         if used:
             refs[index] = used
     return refs
 
 
-def format_refs(refs: dict[int, list[str]], index: int) -> str:
+def format_refs(refs: dict[int, list[str]], index: int, incomplete: bool = False) -> str:
     """条目的引用标注文本。"""
     used = refs.get(index)
-    return " ".join(used) if used else "无引用"
+    return " ".join(used) if used else ("未覆盖来源，引用未知" if incomplete else "无引用")
 
 
-def print_entries(items: Group, refs: dict[int, list[str]]) -> None:
+def print_entries(items: Group, refs: dict[int, list[str]], incomplete: bool = False) -> None:
     """逐条打印：数组下标、id、name、creator、引用数据源（无引用在前）。"""
     for index, entry in sorted(
         items,
@@ -216,7 +218,7 @@ def print_entries(items: Group, refs: dict[int, list[str]]) -> None:
         creator = str(entry.get("creator", "")).replace("\n", " ")
         print(
             f"  [{index}]  id={entry.get('id')}  \"{name}\"  (by {creator})"
-            f"  引用: {format_refs(refs, index)}"
+            f"  引用: {format_refs(refs, index, incomplete)}"
         )
 
 
@@ -224,6 +226,7 @@ def write_csv(
     path: Path,
     duplicates: dict[str, Group],
     refs: dict[int, list[str]],
+    incomplete: bool = False,
 ) -> None:
     """把全部同名条目导出为 CSV，引用数据源列和 note 列留给人工判断。"""
     with path.open("w", encoding="utf-8-sig", newline="") as handle:
@@ -244,7 +247,7 @@ def write_csv(
                         entry.get("id"),
                         entry.get("name"),
                         entry.get("creator"),
-                        format_refs(refs, index),
+                        format_refs(refs, index, incomplete),
                         "",
                     ]
                 )
@@ -307,6 +310,11 @@ def main() -> None:
     print(f"文件: {path}")
     print(f"数据目录: {data_dir}")
     source_keys = load_all_sources(data_dir)
+    missing = set(DATA_SOURCES) - set(source_keys)
+    if missing:
+        print(f"未覆盖的数据源: {', '.join(sorted(missing))}；未发现引用不等于无引用")
+        if args.prune:
+            sys.exit("数据源不完整，拒绝执行 --prune")
     refs = compute_refs(all_entries, source_keys)
 
     pairs = [
@@ -318,7 +326,7 @@ def main() -> None:
     duplicates = {key: items for key, items in groups.items() if len(items) > 1}
     same_id, diff_id = split_groups(duplicates)
 
-    unreferenced = [pair for pair in pairs if pair[0] not in refs]
+    unreferenced = [pair for pair in pairs if pair[0] not in refs] if not missing else []
     unreferenced.sort(
         key=lambda pair: (
             str(pair[1].get("name", "")).strip().lower(),
@@ -333,7 +341,9 @@ def main() -> None:
     )
 
     print(f"共 {len(all_entries)} 条（空 name {len(all_entries) - len(pairs)} 条为预期行为，已忽略）")
-    print(f"被数据源引用: {len(refs)} 条；无引用: {len(unreferenced)} 条（其中 {in_dup} 条在同名组里）")
+    label = "已加载来源未引用（其他来源未知）" if missing else "无引用"
+    unknown_count = sum(1 for index, _ in pairs if index not in refs) if missing else len(unreferenced)
+    print(f"被已加载来源引用: {len(refs)} 条；{label}: {unknown_count} 条（其中 {in_dup} 条在同名组里）")
     per_source = {
         short: sum(1 for used in refs.values() if short in used)
         for short in SOURCE_SHORT.values()
@@ -347,7 +357,10 @@ def main() -> None:
     print()
 
     shown = len(unreferenced) if args.limit <= 0 else min(args.limit, len(unreferenced))
-    print(f"== 无任何数据源引用的条目（最优先删除候选）: {len(unreferenced)} 条 ==")
+    if missing:
+        print("== 来源不完整，不列出删除候选 ==")
+    else:
+        print(f"== 无任何数据源引用的条目（最优先删除候选）: {len(unreferenced)} 条 ==")
     for index, entry in unreferenced[:shown]:
         key = name_key(entry)
         marker = f"  [同名{len(groups[key])}组]" if len(groups[key]) > 1 else ""
@@ -360,7 +373,7 @@ def main() -> None:
 
     print(f"== 同名同 id（完全重复，删任意一条即可）: {len(same_id)} 组 ==")
     for _, items in same_id:
-        print_entries(items, refs)
+        print_entries(items, refs, bool(missing))
     print()
 
     print(
@@ -369,11 +382,11 @@ def main() -> None:
     )
     for key, items in diff_id:
         print(f"「{key}」{len(items)} 条:")
-        print_entries(items, refs)
+        print_entries(items, refs, bool(missing))
     print()
 
     if args.csv:
-        write_csv(Path(args.csv), duplicates, refs)
+        write_csv(Path(args.csv), duplicates, refs, bool(missing))
         print(f"已导出: {args.csv}")
 
     if args.prune:

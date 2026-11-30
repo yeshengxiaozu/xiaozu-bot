@@ -77,10 +77,8 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "getmetadata": (),
 }
 
-# The GDDL background task stages this file outside the main pipeline. Keep
-# publishing it whenever present so the partial-publication change cannot
-# break the existing GDDL snapshot path.
-UNOWNED_FILES = ("gddl_levels.json",)
+# GDDL publishes independently under its own lock.
+UNOWNED_FILES: tuple[str, ...] = ()
 
 LAST_RUN_FILENAME = ".updater_last_run.json"
 
@@ -275,6 +273,12 @@ async def run_all_async() -> dict:
 
         allowed = _publishable_files(status, metadata_files, metadata_result)
         results["published"] = publish(allowed)
+        for name in sorted((set(allowed) & set(updater_paths.PUBLISHED_FILES)) - set(results["published"])):
+            if (updater_paths.STAGING_DIR / name).exists():
+                results["failed"].append({
+                    "job": f"publish:{name}", "type": "PublishError",
+                    "error": "staged output was rejected",
+                })
         results["finished_at"] = time.time()
         _write_last_run(results)
 

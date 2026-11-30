@@ -69,7 +69,7 @@ class SheetAPI:
     def get_service():
         api_key = os.getenv("GOOGLE_SHEETS_API_KEY")
         if not api_key:
-            api_key = "***REMOVED***"
+            raise RuntimeError("GOOGLE_SHEETS_API_KEY is not configured")
         return build("sheets", "v4", developerKey=api_key)
 
     @staticmethod

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ levels: list[dict[str, Any]] = []
 by_id: dict[int, dict[str, Any]] = {}
 _by_name: dict[str, list[dict[str, Any]]] = {}
 fetched_at: str | None = None
+_snapshot_lock = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -41,13 +43,15 @@ class FetchResult:
 
 def get_by_id(level_id: str | int) -> dict[str, Any] | None:
     try:
-        return by_id.get(int(level_id))
+        with _snapshot_lock:
+            return by_id.get(int(level_id))
     except (TypeError, ValueError):
         return None
 
 
 def get_by_name(name: str) -> list[dict[str, Any]]:
-    return list(_by_name.get(name.strip().lower(), ()))
+    with _snapshot_lock:
+        return list(_by_name.get(name.strip().lower(), ()))
 
 
 def _number(value: Any) -> float | None:
@@ -58,7 +62,7 @@ def _number(value: Any) -> float | None:
 
 
 def _matches(level: dict[str, Any], filters: dict[str, Any]) -> bool:
-    name = filters.get("Name")
+    name = filters.get("name")
     if name is not None and str(level.get("name") or "").strip().lower() != str(name).strip().lower():
         return False
 
@@ -68,6 +72,13 @@ def _matches(level: dict[str, Any], filters: dict[str, Any]) -> bool:
         != str(difficulty).strip().lower()
     ):
         return False
+
+    minimum_submissions = filters.get("minSubmissionCount")
+    if minimum_submissions is not None:
+        minimum = _number(minimum_submissions)
+        count = _number(level.get("submissionCount"))
+        if minimum is None or count is None or count < minimum:
+            return False
 
     rating = _number(level.get("rating"))
     enjoyment = _number(level.get("enjoyment"))
@@ -112,7 +123,9 @@ def search_levels(
     if any(key not in supported and value is not None for key, value in filters.items()):
         return None
 
-    result = [level for level in levels if _matches(level, filters)]
+    with _snapshot_lock:
+        snapshot = list(levels)
+    result = [level for level in snapshot if _matches(level, filters)]
     direction = (sort_direction or "asc").lower()
     if not result:
         return None
@@ -158,22 +171,23 @@ def reload(path: Path | None = None) -> None:
     """Load a usable local snapshot and rebuild its in-memory indexes."""
     if path is None:
         path = DATA_FILE
-    try:
-        with path.open(encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        logger.info(f"[gddl_store] no usable snapshot at {path}")
-        return
-    new_levels = payload.get("levels") if isinstance(payload, dict) else None
-    if not isinstance(new_levels, list) or not new_levels:
-        return
-    usable_levels = [
-        level for level in new_levels if isinstance(level, dict) and _valid_id(level)
-    ]
-    if not usable_levels:
-        return
-    _rebuild_indexes(usable_levels, payload.get("fetchedAt"))
-    logger.info(f"[gddl_store] loaded {len(levels)} levels ({fetched_at})")
+    with _snapshot_lock:
+        try:
+            with path.open(encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            logger.info(f"[gddl_store] no usable snapshot at {path}")
+            return
+        new_levels = payload.get("levels") if isinstance(payload, dict) else None
+        if not isinstance(new_levels, list) or not new_levels:
+            return
+        usable_levels = [
+            level for level in new_levels if isinstance(level, dict) and _valid_id(level)
+        ]
+        if not usable_levels:
+            return
+        _rebuild_indexes(usable_levels, payload.get("fetchedAt"))
+        logger.info(f"[gddl_store] loaded {len(levels)} levels ({fetched_at})")
 
 
 def _merge_old_data_for_failed_pages(
@@ -183,16 +197,15 @@ def _merge_old_data_for_failed_pages(
 ) -> tuple[list[dict[str, Any]], int]:
     """Merge old records only for IDs not returned by the successful scan.
 
-    Failed page numbers are hints for which old IDs may be retained. Remote
-    data always wins for an ID, so page-boundary shifts cannot overwrite a
-    newer snapshot record with stale data.
+    Page boundaries depend on rank, not ID; retain every unseen old ID on
+    partial scans. Remote data always wins for IDs seen in this scan.
     """
     if not failed_pages:
         return new_levels, 0
 
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         payload = None
     old_levels = payload.get("levels") if isinstance(payload, dict) else None
     if not isinstance(old_levels, list):
@@ -204,7 +217,7 @@ def _merge_old_data_for_failed_pages(
         if not _valid_id(level):
             continue
         level_id = int(level["id"])
-        if level_id in merged or level_id // PAGE_SIZE not in failed_pages:
+        if level_id in merged:
             continue
         merged[level_id] = level
         retained += 1
@@ -258,9 +271,15 @@ def fetch_all_levels() -> FetchResult | None:
         from gddlapi import Gddl
 
     def page(number: int) -> dict[str, Any] | None:
-        return Gddl._searchlevels_online(
+        payload = Gddl._searchlevels_online(
             page=number, limit=PAGE_SIZE, sort="ID", sort_direction="asc"
         )
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(rows, list) or not rows or not all(
+            isinstance(row, dict) and _valid_id(row) for row in rows
+        ):
+            return None
+        return payload
 
     def fetch_with_retry(number: int) -> dict[str, Any] | None:
         payload = page(number)
@@ -276,7 +295,14 @@ def fetch_all_levels() -> FetchResult | None:
         if not first or not first.get("data"):
             logger.warning("[gddl_store] first page was empty; abandoning scan")
             return None
-        total = int(first.get("total") or 0)
+        try:
+            total = int(first["total"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning("[gddl_store] invalid first-page total; abandoning scan")
+            return None
+        if total < len(first["data"]) or total <= 0:
+            logger.warning("[gddl_store] inconsistent first-page total; abandoning scan")
+            return None
         pages = max(1, -(-total // PAGE_SIZE))
         seen: dict[int, dict[str, Any]] = {}
         failed_pages: list[int] = []
@@ -323,21 +349,22 @@ def refresh(path: Path | None = None, reload_after: bool = True) -> bool:
     result = fetch_all_levels()
     if result is None:
         return False
-    levels_to_save, retained_count = _merge_old_data_for_failed_pages(
-        result.levels, result.failed_pages, path
-    )
-    try:
-        stamp = _save(levels_to_save, result.failed_pages, path)
-    except OSError:
-        logger.exception("[gddl_store] snapshot write failed")
-        return False
-    if result.failed_pages:
-        logger.warning(
-            f"[gddl_store] partial snapshot published: failed_pages={result.failed_pages}, "
-            f"reused_old_levels={retained_count}"
+    with _snapshot_lock:
+        levels_to_save, retained_count = _merge_old_data_for_failed_pages(
+            result.levels, result.failed_pages, path
         )
-    if reload_after:
-        _rebuild_indexes(levels_to_save, stamp)
+        try:
+            stamp = _save(levels_to_save, result.failed_pages, path)
+        except OSError:
+            logger.exception("[gddl_store] snapshot write failed")
+            return False
+        if result.failed_pages:
+            logger.warning(
+                f"[gddl_store] partial snapshot published: failed_pages={result.failed_pages}, "
+                f"reused_old_levels={retained_count}"
+            )
+        if reload_after:
+            _rebuild_indexes(levels_to_save, stamp)
     return True
 
 

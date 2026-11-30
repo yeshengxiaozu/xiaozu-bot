@@ -12,12 +12,15 @@ jrrp / guess / zhua 这些插件已经从 redis 换成 JsonRedis 了。
     python scripts/migrate_redis_to_json.py            # 只看不写，先确认搬什么
     python scripts/migrate_redis_to_json.py --write    # 真的写
 
-已经存在的 storage.json 默认不覆盖，要覆盖加 --force。
+已经存在的 storage.json 默认跳过，要合并迁移数据加 --force。
+迁移前请停止 bot，避免两个进程同时写入同一份文件。
 Redis 里的东西一个都不会删，随时可以重来。
 """
 
 import argparse
+import json
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,7 +45,7 @@ PLANS = {
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--write", action="store_true", help="真的写文件（默认只看不写）")
-    parser.add_argument("--force", action="store_true", help="覆盖已存在的 storage.json")
+    parser.add_argument("--force", action="store_true", help="将数据合并进已存在的 storage.json")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=6379)
     parser.add_argument("--db", type=int, default=0)
@@ -54,7 +57,7 @@ def main() -> int:
 
     import redis
 
-    from xiaozu_bot.utils.json_storage import JsonRedis
+    from xiaozu_bot.utils.json_storage import write_json_atomic
 
     src = redis.Redis(
         host=args.host, port=args.port, db=args.db, decode_responses=True
@@ -72,6 +75,7 @@ def main() -> int:
     claimed: set[str] = set()
 
     total = 0
+    failed = False
     for plugin, plan in PLANS.items():
         target = REPO_ROOT / "xiaozu_bot" / "plugins" / plugin / "data" / "storage.json"
 
@@ -87,8 +91,14 @@ def main() -> int:
                 if src.type(key) != "string":
                     print(f"   ? {key} 不是 string（是 {src.type(key)}），跳过")
                     continue
-                ttl = src.ttl(key)
-                moved.append((key, src.get(key), ttl if ttl and ttl > 0 else None))
+                # MULTI prevents the value and TTL from describing different versions.
+                started = time.time()
+                with src.pipeline(transaction=True) as pipe:
+                    value, ttl = pipe.get(key).pttl(key).execute()
+                if value is None or ttl == -2:
+                    continue
+                deadline = None if ttl == -1 else started + ttl / 1000
+                moved.append((key, value, deadline))
 
         hashes = []
         for name in plan["hashes"]:
@@ -102,24 +112,35 @@ def main() -> int:
         count = len(moved) + sum(len(fields) for _, fields in hashes)
         total += count
         print(f"-- {plugin}: {len(moved)} 个键 + {len(hashes)} 张哈希表，共 {count} 项")
-        for key, value, ttl in moved[:5]:
-            shown = f"{value[:40]}..." if len(str(value)) > 40 else value
-            print(f"     {key} = {shown}" + (f"  (ttl {ttl}s)" if ttl else ""))
-        if len(moved) > 5:
-            print(f"     ... 另外 {len(moved) - 5} 个")
         for name, fields in hashes:
             print(f"     {name}: {len(fields)} 个字段")
 
         if not args.write or count == 0:
             continue
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        dst = JsonRedis(str(target))
-        for key, value, ttl in moved:
-            dst.set(key, value, ex=ttl)
-        for name, fields in hashes:
-            for field, value in fields.items():
-                dst.hset(name, field, value)
+        try:
+            if target.exists():
+                snapshot = json.loads(target.read_text(encoding="utf-8"))
+                if not isinstance(snapshot, dict):
+                    raise ValueError("storage.json must contain an object")
+            else:
+                snapshot = {}
+            now = time.time()
+            for key, value, deadline in moved:
+                if deadline is not None and deadline <= now:
+                    continue
+                snapshot[key] = value if deadline is None else {"_val": value, "_exp": deadline}
+            for name, fields in hashes:
+                existing = snapshot.get(name)
+                if not isinstance(existing, dict) or "_exp" in existing:
+                    existing = {}
+                existing.update(fields)
+                snapshot[name] = existing
+            write_json_atomic(target, snapshot, indent=4)
+        except (OSError, ValueError, TypeError) as e:
+            print(f"     -> 写入失败 {target}: {e}", file=sys.stderr)
+            failed = True
+            continue
         print(f"     -> 已写入 {target}")
 
     print(f"\n== 合计 {total} 项")
@@ -138,7 +159,7 @@ def main() -> int:
         print("\n   （预演，没写任何东西。加 --write 真正执行）")
     else:
         print("\n   Redis 里的数据一条都没删，对不上的话可以删掉 json 重来。")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

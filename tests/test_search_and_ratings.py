@@ -526,7 +526,7 @@ class TestResolveLevel:
 
         assert (level_id, name, err) == (10565740, "Bloodbath", "")
         assert fake.id_queries == [10565740]
-        assert fake.name_queries == []
+        assert fake.name_queries == ["10565740"]
 
     def test_id_lookup_failure_still_returns_the_id(
         self, monkeypatch: pytest.MonkeyPatch
@@ -536,23 +536,16 @@ class TestResolveLevel:
 
         assert ratings.resolve_level("10565740") == (10565740, None, "")
 
-    def test_exactly_min_id_len_digits_is_treated_as_a_name(
+    def test_short_numeric_ids_and_ambiguous_numeric_names(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """判定是 `len > MIN_ID_LEN`，所以 4 位纯数字走的是按名字搜。
-
-        GD 上确实存在 4 位数 id 的老关卡，这个边界看起来偏严（见返回值里的说明）。
-        """
-        assert ratings.MIN_ID_LEN == 4
-        fake = FakeGddl(by_name=[])
+        fake = FakeGddl(by_id=_gddl_detail(1234, "Old level"), by_name=[_gddl_level(42, "1234")])
         monkeypatch.setattr(ratings, "Gddl", fake)
-
-        level_id, name, err = ratings.resolve_level("1234")
-
+        level_id, _, message = ratings.resolve_level("1234")
         assert level_id is None
-        assert fake.name_queries == ["1234"]
-        # 走的是「按名字搜、搜不到」这一支，提示里要把用户输的东西回显出来
-        assert "1234" in err
+        assert "id:关卡ID" in message
+        assert ratings.resolve_level("id:1234") == (1234, "Old level", "")
+        assert ratings.resolve_level("id:1")[0] == 1
 
     def test_digits_mixed_with_letters_go_to_name_lookup(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1504,7 +1497,7 @@ class TestFullSearchSessionFetch:
         session.fetch(2)
 
         assert fake.calls == [
-            {"query": "bloodbath", "page": 2, "diff": -2, "demon_filter": 5}
+            {"query": "bloodbath", "page": 2, "diff": -2, "demon_filter": 5, "raise_on_request_error": True}
         ]
 
     def test_cached_page_is_not_refetched(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1833,7 +1826,7 @@ class TestFullSearchStartSession:
         assert list(session.pages) == [0]
         assert session.query.diff == 3
         assert fake.calls == [
-            {"query": "bloodbath", "page": 0, "star": True, "diff": 3}
+            {"query": "bloodbath", "page": 0, "star": True, "diff": 3, "raise_on_request_error": True}
         ]
 
 
@@ -1906,7 +1899,5 @@ class TestFullSearchAgainstStubbedHttp:
 
         stub_requests.post(self.GD_URL, _requests.ConnectTimeout("boom"))
 
-        session, err = fullsearch.start_session("bloodbath")
-
-        assert session is None
-        assert "bloodbath" in err  # 网络挂了也走「没找到」那条提示，不是异常
+        with pytest.raises(fullsearch.GDAPIUnavailable):
+            fullsearch.start_session("bloodbath")

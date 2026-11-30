@@ -120,7 +120,9 @@ def load_gddl(data_dir: Path):
 
 def load_levels(data_dir: Path, filename: str) -> list[dict]:
     payload = json.loads((data_dir / filename).read_text(encoding="utf-8"))
-    return payload.get("levels", payload if isinstance(payload, list) else [])
+    if isinstance(payload, list):
+        return payload
+    return payload.get("levels", []) if isinstance(payload, dict) else []
 
 
 def suggest(key: str, pool: list[str], display: dict[str, str]) -> str | None:
@@ -153,12 +155,13 @@ def collect(data_dir: Path):
             creator = mapping.get(raw, raw).strip()
             if norm(creator) not in KNOWN_OK:
                 sheet_names[sheet][norm(creator)] += 1
-            if any(part in gddl_names for part in components(creator)):
-                continue
             if norm(creator) in KNOWN_OK:
                 continue
             level_id = str(level.get("id") or "").strip()
             publisher = gddl_by_id.get(level_id)
+            names = components(creator)
+            if publisher is not None and norm(publisher) in names:
+                continue
 
             if publisher is None:
                 kind = "unknown"

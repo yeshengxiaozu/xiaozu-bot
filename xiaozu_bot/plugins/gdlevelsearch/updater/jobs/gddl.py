@@ -2,7 +2,6 @@
 
 try:
     from ...api import gddl_store
-    from ..paths import staged
 except ImportError:  # standalone scripts/run_updater.py mode
     import sys
     from importlib import import_module
@@ -13,9 +12,8 @@ except ImportError:  # standalone scripts/run_updater.py mode
         if str(import_dir) not in sys.path:
             sys.path.insert(0, str(import_dir))
     gddl_store = import_module("gddl_store")
-    staged = import_module("updater.paths").staged
 
 
 def fetch() -> None:
-    if not gddl_store.refresh(staged("gddl_levels.json"), reload_after=False):
+    if not gddl_store.refresh():
         raise RuntimeError("GDDL snapshot refresh failed")

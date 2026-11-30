@@ -77,6 +77,9 @@ jobs:
       - name: ruff check（门禁，红了就是这次改动引入的）
         run: ruff check --output-format=github .
 
+      - name: Check for exposed key literals
+        run: python scripts/check_exposed_keys.py
+
   # ==========================================================================
   # 测试
   # ==========================================================================

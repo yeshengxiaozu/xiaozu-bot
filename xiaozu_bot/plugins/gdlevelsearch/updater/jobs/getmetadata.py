@@ -36,7 +36,9 @@ def save_json_file(filepath, data):
     """写入 JSON 文件；写失败必须让调用方知道，不能悄悄留下没补完的数据。"""
     write_json_atomic(Path(filepath), data, indent=4)
 
-def main(sources: Iterable[str] | None = None) -> dict[str, object]:
+def main(
+    sources: Iterable[str] | None = None, *, from_published: bool = False
+) -> dict[str, object]:
     """给本轮成功抓到的榜单补 metadata。
 
     ``sources`` 由 runner 传入，只包含本轮成功获取的上游文件；失败的上游
@@ -53,7 +55,8 @@ def main(sources: Iterable[str] | None = None) -> dict[str, object]:
     failed: dict[str, str] = {}
     for source in selected:
         try:
-            data = load_json_file(staged_or_published(source))
+            source_path = DATA_DIR / source if from_published else staged_or_published(source)
+            data = load_json_file(source_path)
             if not data:
                 failed[source] = "no usable data"
                 continue
