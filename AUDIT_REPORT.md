@@ -65,7 +65,7 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 
 - **位置**：`xiaozu_bot/plugins/gdlevelsearch/api/gddlapi.py:22`
   ```python
-  apikey = "3244ce47ed4cf932ec348d68cdf72496de68ee48a2846044db906baa28a7cf7d"
+  apikey = "<已移除；见 MAINTAINING.md「公开凭据」>"
   ```
   该值在 `gddlapi.py:283 / 332 / 352 / 381 / 427 / 471` 六处拼入 `Authorization` 头。
 - **根本原因**：配置外置化从未建立。项目有 `.env` 机制（NoneBot 标准）但插件层没有
@@ -86,7 +86,7 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
   ```python
   api_key = os.getenv("GOOGLE_SHEETS_API_KEY")
   if not api_key:
-      api_key = "AIzaSyALLzmrnlwXvymi4OdzysGS3rM77_0Qo2E"
+      api_key = "<已移除；见 MAINTAINING.md「公开凭据」>"
   ```
 - **根本原因**：同 C-1，但危害更大——**回退分支把"配置缺失"这个故障信号吞掉了**。
   原本"没配 key 就报错"能立刻暴露运维问题，现在会静默使用一个共享 key，

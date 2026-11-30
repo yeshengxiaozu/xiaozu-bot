@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import httpx
@@ -20,7 +21,16 @@ except ImportError:  # standalone updater script mode
         request as http_request,
     )
 
-apikey = "3244ce47ed4cf932ec348d68cdf72496de68ee48a2846044db906baa28a7cf7d"
+# GDDL access key. It used to be a literal here and leaked through git history,
+# so it must be revoked and reissued on the server side; put the new value in
+# GDDL_API_KEY (.env). With no key the header is simply omitted: GDDL answers
+# 401, online search degrades to the local snapshot, and the log says why,
+# instead of a shared key silently serving every deployment.
+apikey = os.getenv("GDDL_API_KEY", "")
+if not apikey:
+    logger.warning(
+        "[gddlapi] GDDL_API_KEY 未配置；GDDL 在线接口会返回 401，搜索退回本地快照"
+    )
 GDDL_PLAT_LENGTH = 6
 # 提交评分一页放几条。网页上是 10 条一页，跟着来。
 GDDL_SUBMISSION_LIMIT = 10
@@ -70,11 +80,13 @@ TAG_NAMES = { #apparenly they are no longer with the /tags response so time to h
 
 
 def _headers() -> dict[str, str]:
-    return {
+    headers = {
         "User-Agent": USER_AGENT,
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {apikey}",
     }
+    if apikey:
+        headers["Authorization"] = f"Bearer {apikey}"
+    return headers
 
 
 def _body_head(response: httpx.Response, limit: int = 200) -> str:

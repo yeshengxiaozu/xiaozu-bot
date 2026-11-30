@@ -1,4 +1,3 @@
-import json
 import re
 import time
 from typing import Any
@@ -161,6 +160,13 @@ async def handle_ai(
         await ai_cmd.finish("上下文已清空")
 
     # ===== 初始化上下文 =====
+    # 过期判断必须用旧的时间戳，而且必须在刷新 _last_seen 之前做：如果这 30
+    # 分钟里没有别的请求触发回收，先写 _last_seen = now 会把这个会话重新
+    # 标成活跃，上一轮本该丢掉的内容又被发进模型。
+    last_seen = _last_seen.get(session_id)
+    if last_seen is not None and time.time() - last_seen > CONTEXT_IDLE_TTL:
+        context_map.pop(session_id, None)
+
     if session_id not in context_map:
         context_map[session_id] = []
     _last_seen[session_id] = time.time()
@@ -198,9 +204,14 @@ async def handle_ai(
         api_key = API_KEY
 
     # ===== 调试输出（可选）=====
-    logger.debug("====== REQUEST ======")
-    for m in messages:
-        logger.debug(m)
+    # 只记规模，不记原文：DEBUG 一旦落盘或转发出去，日志接收方就能看到本轮
+    # 和之前的全部聊天内容。
+    logger.debug(
+        "AI request: model=%s messages=%d chars=%d",
+        model,
+        len(messages),
+        sum(len(m.get("content") or "") for m in messages),
+    )
 
     # ===== 请求 API =====
     # 注意：下面每个 `ai_cmd.finish()` 都必须待在 try 之外。
@@ -236,14 +247,18 @@ async def handle_ai(
     try:
         data = resp.json()
     except ValueError:
-        logger.exception("Failed to parse JSON from API response: %r", resp.text)
+        # Never dump the body: it can carry the echoed conversation.
+        logger.error(
+            "AI response is not JSON (status=%s, %d chars)",
+            getattr(resp, "status_code", "?"),
+            len(getattr(resp, "text", "")),
+        )
         await ai_cmd.finish("API返回了非JSON响应")
 
     reply = _extract_reply(data)
     if not reply:
-        logger.error(
-            "无法解析 API 返回: %s", json.dumps(data, ensure_ascii=False)[:1000]
-        )
+        shape = list(data) if isinstance(data, dict) else type(data).__name__
+        logger.error("无法解析 API 返回，顶层字段: %s", shape)
         await ai_cmd.finish("无法解析 API 返回")
 
     # ===== 更新上下文 =====

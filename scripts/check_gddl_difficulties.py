@@ -103,17 +103,30 @@ def as_level_id(value: Any) -> int | None:
         return None
 
 
-def build_gddl_difficulties(levels: list[dict[str, Any]]) -> dict[int, str | None]:
-    """Build the same ID -> record lookup used by gddl_store.by_id."""
+def build_gddl_difficulties(
+    levels: list[dict[str, Any]],
+) -> tuple[dict[int, str | None], int]:
+    """Build the same ID -> difficulty lookup used by gddl_store.
+
+    Reads the *search snapshot* shape (``id`` / ``difficulty``) -- that is what
+    ``gddl_levels.json`` actually holds. Reading ``ID`` / ``Meta.Difficulty``
+    (the detail-endpoint shape) silently mapped nothing, so every list entry
+    looked like "<not found>".
+
+    Returns the mapping plus the number of rows that had no usable id, so a
+    format change is reported as a format error instead of as dozens of
+    difficulty mismatches.
+    """
     difficulties: dict[int, str | None] = {}
+    malformed = 0
     for level in levels:
-        level_id = as_level_id(level.get("ID"))
+        level_id = as_level_id(level.get("id"))
         if level_id is None:
+            malformed += 1
             continue
-        meta = level.get("Meta")
-        difficulty = meta.get("Difficulty") if isinstance(meta, dict) else None
+        difficulty = level.get("difficulty")
         difficulties[level_id] = difficulty if isinstance(difficulty, str) else None
-    return difficulties
+    return difficulties, malformed
 
 
 def normalized(value: Any) -> str:
@@ -150,12 +163,17 @@ def check_rule(
     return mismatches
 
 
-def check_data(data_dir: Path) -> list[Mismatch]:
-    gddl = build_gddl_difficulties(load_levels(data_dir / "gddl_levels.json"))
+def check_data(data_dir: Path) -> tuple[list[Mismatch], int, int]:
+    """Return (mismatches, gddl rows, malformed gddl rows).
+
+    An empty or unparsable snapshot must not turn into "every entry is wrong":
+    the caller reports that as a format error.
+    """
+    gddl, malformed = build_gddl_difficulties(load_levels(data_dir / "gddl_levels.json"))
     mismatches: list[Mismatch] = []
     for rule in RULES:
         mismatches.extend(check_rule(rule, load_levels(data_dir / rule.filename), gddl))
-    return mismatches
+    return mismatches, len(gddl), malformed
 
 
 def print_report(mismatches: list[Mismatch]) -> None:
@@ -186,12 +204,24 @@ def main() -> int:
     args = parse_args()
     try:
         data_dir = resolve_data_dir(args.data_dir)
-        mismatches = check_data(data_dir)
+        mismatches, gddl_rows, malformed = check_data(data_dir)
     except (FileNotFoundError, RuntimeError, TypeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     print(f"Data directory: {data_dir}")
+    if not gddl_rows:
+        print(
+            "error: gddl_levels.json has no usable records; expected rows with "
+            "the search-snapshot fields 'id' and 'difficulty'",
+            file=sys.stderr,
+        )
+        return 2
+    if malformed:
+        print(
+            f"warning: {malformed} GDDL row(s) have no usable id and were skipped",
+            file=sys.stderr,
+        )
     print_report(mismatches)
     return 1 if mismatches else 0
 

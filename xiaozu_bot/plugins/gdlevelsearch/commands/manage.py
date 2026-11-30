@@ -152,6 +152,20 @@ def _apply_manual_id(entry: dict, level_id: int) -> None:
     _save_json(METADATA_CACHE_PATH, cache)
 
 
+def _processed_files(result: object) -> set[str]:
+    """本轮 getmetadata 真正改写过的文件名。
+
+    拿不到就返回空集：宁可这一次不发布（下一轮定时更新会带走），
+    也不能把共享 staging 里别的任务留下、还没被判定的文件推上线。
+    """
+    if isinstance(result, dict):
+        processed = result.get("processed")
+        if isinstance(processed, list):
+            return {str(name) for name in processed}
+    logger.warning("[gdsearch_manage] getmetadata 没给出 processed 列表，跳过发布")
+    return set()
+
+
 async def _process_input(event: Event, text: str) -> str | None:
     """处理一次管理输入；返回要发的文本，None 表示看不懂（调用方决定怎么回）。"""
     session_id = event.get_session_id()
@@ -193,9 +207,12 @@ async def _process_input(event: Event, text: str) -> str | None:
         remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
         save_unmatched(remaining)
         # Trigger getmetadata so the manual id is applied immediately.
+        # publish() must be told which files this run rewrote: with no allowed
+        # set it pushes every file it finds in the shared staging directory,
+        # including leftovers another (scheduled) run has not accepted yet.
         try:
-            await asyncio.to_thread(getmetadata.main)
-            publish()
+            result = await asyncio.to_thread(getmetadata.main)
+            await asyncio.to_thread(publish, _processed_files(result))
         except Exception:
             logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
         prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"

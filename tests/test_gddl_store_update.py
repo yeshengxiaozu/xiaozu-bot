@@ -198,3 +198,46 @@ async def test_gdsearch_store_update_command_reports_success(
 
 async def _successful_update() -> bool:
     return True
+
+
+def test_offline_search_refuses_a_minimum_it_cannot_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """快照行里没有提交数，就不该假装能按 minSubmissionCount 过滤。
+
+    *dailydemon 的条件里带 minSubmissionCount=10；离线匹配器以前直接忽略它，
+    于是 3 次提交的关卡也能入选，还会被缓存成当天结果。宁可回"回答不了"。
+    """
+    monkeypatch.setattr(
+        gddl_store,
+        "_snapshot",
+        lambda: [
+            {"id": 1, "name": "Rarely played", "difficulty": "Extreme", "rating": 5},
+        ],
+    )
+
+    assert (
+        gddl_store.search_levels(
+            page=0, limit=1, sort="ID", minRating=1, maxRating=9, minEnjoyment=7,
+            minSubmissionCount=10,
+        )
+        is None
+    )
+
+
+def test_offline_search_still_filters_on_fields_it_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        gddl_store,
+        "_snapshot",
+        lambda: [
+            {"id": 1, "name": "A", "difficulty": "Extreme", "rating": 5, "enjoyment": 2},
+            {"id": 2, "name": "B", "difficulty": "Extreme", "rating": 5, "enjoyment": 9},
+        ],
+    )
+
+    payload = gddl_store.search_levels(page=0, limit=1, sort="ID", minEnjoyment=7)
+
+    assert payload is not None
+    assert [level["id"] for level in payload["data"]] == [2]

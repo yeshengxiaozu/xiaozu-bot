@@ -401,7 +401,7 @@ python scripts/run_updater.py tpl
 
 | 编号 | 问题 | 为什么还没修 | 详情 |
 |---|---|---|---|
-| C-1 / C-2 | GDDL、Google Sheets 两个 API key 硬编码进源码并进了 Git 历史 | 按「两个 key 没有半分钱」有意保留；但**想把仓库公开前必须先吊销并清理历史** | `AUDIT_REPORT.md` §2.1 |
+| C-1 / C-2 | GDDL、Google Sheets 两个 API key 曾硬编码进源码并进了 Git 历史 | 源码与旧报告里的副本已删（改读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`），但**历史提交里还是明文**：必须先在服务端吊销重签，再决定要不要清理历史 | `AUDIT_REPORT.md` §2.1 |
 | L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手 | §6.4 |
 | M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.5 |
 
@@ -427,3 +427,45 @@ python scripts/run_updater.py tpl
 - **L-15**：`.env.dev.bak` 明文含 bot 凭据的备份，躺在工作目录（已被 `.gitignore` 盖住、未入库）。确认无需保留后删掉，或移出仓库目录。
 - **L-16**：`pyproject` 没启用 ruff `S`（flake8-bandit）规则集，没有任何安全类静态门禁。评估只对新代码生效地引入。
 
+
+---
+
+## 11. 2026-11-30 复核：审计里点名的「成功」回报
+
+外部审计（`XIAOZU_BOT_AUDIT.md`，不在仓库里）挑的是同一类问题：**流程说成功了，
+数据或状态其实没到位**。这一轮把其中能本地验证的都改了，并给每条补了回归测试。
+下面按「原来错在哪 / 现在为什么对」记，方便以后别照着旧行为改回去。
+
+| 位置 | 原来的问题 | 现在的行为 |
+|---|---|---|
+| `scripts/run_updater.py` | 把插件目录塞进 `sys.path`、按顶层包 `updater` 导入，`jobs/metadata.py` 的 `from ...api.http` 直接 "beyond top-level package"，选任务之前就 ImportError | 走 `_bootstrap` + `xiaozu_bot.plugins.gdlevelsearch.updater`；任务名写错会正常报「没有这些任务」并退出 2（有子进程测试） |
+| `scripts/migrate_redis_to_json.py` | `JsonRedis` 写盘失败只记日志，脚本照样打印「已写入」并返回 0；所有非正 TTL 都被当成永久键 | 按插件在内存组装后一次原子写（`JsonRedis.set_many`，失败抛 `OSError`），写不成退出 1 且保留旧文件；`ttl=0` / `-2` 的键跳过并回显原因；正 TTL 按读取时刻的绝对截止时间换算 |
+| `utils/json_storage.py` | 非 UTF-8、顶层不是 object 的「合法 JSON」都不进隔离分支：前者让插件 import 失败，后者启动看似成功、第一条命令才炸 | 两类都隔离成 `.broken`（不覆盖上一份备份）并从空开始；`OSError` 属于「读不到」而不是「坏了」，直接抛，不拿空数据覆盖它 |
+| `utils/json_storage.py` | `incr` 不看过期时间、写完还丢掉 TTL | 过期键从 `amount` 重新开始且无 TTL；未过期的键保留原截止时间 |
+| `updater/paths.py` | 条数无法计算的文件（坏 JSON / 类型不对 / `nong_index.json` 这种映射）不触发任何保护，照常 `os.replace` | 读不出条数就拒绝发布该文件；映射表也按 key 数参与 50% 缩水保护 |
+| `commands/manage.py` | 手工补 id 后 `publish()` 不带 `allowed`，把共享 staging 里别的任务留下的文件一起推上线 | 只发布本轮 `getmetadata` 写过的文件；拿不到 `processed` 就这一次不发布 |
+| `api/gddl_store.py` | 离线快照匹配器忽略 `minSubmissionCount`，*dailydemon 可能选中提交数不足的关卡并缓存一天 | 快照没有提交数字段，带这个条件的查询直接返回「回答不了」，不再给出没验证过的候选 |
+| `say/__init__.py` | `wait_for` 超时后推理线程还在跑，信号量立刻释放（下一句并行），那份迟到音频没人删 | 名额跟着推理线程走（线程结束才 release），被放弃的结果由 worker 自己删文件；等待时长仍是 `TTS_TIMEOUT` |
+| `commands/fullsearch.py` | 请求重试耗尽和「服务器回 -1」都返回空页，翻页会话把它缓存成最后一页 | `raise_on_request_error=True` 区分两者：失败页不缓存、不写 `last_page`，提示「服务暂时不可用」 |
+| `commands/fullsearch.py` / `ratings.py` | 同一会话两次「下一页」并发时会各取同一页、各加一次页码，最后停在空页 | 每个会话一把 `asyncio.Lock`，锁住「翻页 + 排版」整段 |
+| `commands/ratings.py` | 纯数字只有 `len > 4` 才当 ID，4 位 ID 被当名字搜；1-3 位 ID 永远搜不到 | 先按 ID 查，ID 不在 GDDL 里再看名字；名字也没有时 4 位以上仍按 ID 用（数字关名不受影响） |
+| `joy/__init__.py` | 频道消息也过 `is_group_event()`，但 `get_group_id()` 给的是 channel_id，却被拼成 `qq:group:` | 用 `get_group_target(event)` 决定目标；频道走 `send_to_channel`，键盘只给群 |
+| `ai/__init__.py` | 先刷新 `_last_seen` 再读历史：空闲 30 分钟后的第一句仍带旧上下文 | 先用旧时间戳判断过期、清掉，再更新；回复后的回收逻辑不变 |
+| `ai/__init__.py` | DEBUG 日志逐条打印发给模型的 messages，错误响应整段转储 | 只记模型、条数、字符数和顶层字段名；测试用哨兵文本钉住 |
+| `zhua/__init__.py` | `*show` 只遍历 `descriptions`，目录里有但没写描述的图「显示得出名字、点播说名字错误」 | 候选以磁盘为准，描述只是可选文案 |
+| `render/draw.py` | enjoyment 0 分被当成缺值，卡片显示 `Enj: N/A`；双人 0 分连 `(2p)` 一起丢 | 判 `is not None`；单人 0、双人 0、缺值三种情况都有测试 |
+| `jobs/platbatch.py` | 表格解析把缺 ID 的格子写成空串，只有 `None` 算「没有 ID」，多个空 ID 变体挤在 `""` 键上互相覆盖 | 合并边界统一 `strip()` 后把空串当缺失，派生阶段仍能从主关继承 ID |
+| `api/gddlapi.py` / `jobs/googlesheetapi.py` | 两个第三方 key 是源码字面量（旧报告里也抄了一份） | 只读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`；缺 GDDL key 不带 Authorization 并 warning（退回本地快照），缺 Sheets key 直接报错。`tests/test_audit_scripts.py` 会扫整棵树，防止再抄回来 |
+| `scripts/check_gddl_difficulties.py` | 按详情接口的 `ID` / `Meta.Difficulty` 读搜索快照，正常记录全部变成 `<not found>` | 读 `id` / `difficulty`；快照读不出记录时报「格式不对」并退出 2，不和「难度不一致」混在一起 |
+| `scripts/find_metadata_duplicates.py` | 五个数据源缺一个就在引用分析里 KeyError；`--prune` 在同条件下也可能删掉仍在用的条目 | 只遍历真正加载到的来源，报告里写明「未覆盖」；`--prune` 要求五源齐全，否则中止且不写任何文件 |
+| `scripts/audit_creator_names.py` | 先用全库姓名集合放行，两个真实作者对调也查不出来 | 先和**这一关**的 `publisherName` 比；只有快照里没有这一关时才退回全局姓名集合 |
+
+还没做的：
+
+- **轮换两个 key。** 源码和文档里的副本已删，但 git 历史里仍是明文，必须先在服务端
+  吊销重签，再决定要不要 `git filter-repo` 清理历史。
+- **L-15 / L-16** 同上一节，没动。
+
+另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
+手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照
+（还能把 `.staging` 里上一轮留下的中间产物提前发布）。

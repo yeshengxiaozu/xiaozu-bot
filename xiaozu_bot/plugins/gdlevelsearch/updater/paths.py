@@ -60,18 +60,28 @@ MIN_KEEP_RATIO = 0.5
 
 
 def _entry_count(path: Path) -> "int | None":
-    """Count records in a snapshot, returning ``None`` when it is unreadable."""
+    """Count the records in a snapshot, returning ``None`` when uncountable.
+
+    Two shapes are in use: ``{"levels": [...]}`` (or a bare list) for level
+    snapshots, and a flat mapping (``nong_index.json``: id -> song data) whose
+    keys are the entries. Anything else -- unparsable JSON, a string, a nested
+    object that is neither -- counts as unknown so the caller can refuse to
+    publish it instead of trusting it.
+    """
     import json
 
     try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
+    if isinstance(data, list):
+        return len(data)
     if isinstance(data, dict):
         levels = data.get("levels")
-        return len(levels) if isinstance(levels, list) else None
-    return len(data) if isinstance(data, list) else None
+        if isinstance(levels, list):
+            return len(levels)
+        return len(data)
+    return None
 
 
 def publish(allowed: Iterable[str] | None = None) -> list[str]:
@@ -89,9 +99,10 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
     replacements can leave a mixed snapshot; rerunning the updater converges
     it to a consistent state.
 
-    Before replacing an existing file, compare record counts and reject a
-    near-empty result. Upstream format changes can otherwise produce a
-    successful job with a truncated file and destroy the only live snapshot.
+    A staged file whose record count cannot be determined is never published:
+    that is what a truncated or mis-serialized write looks like, and replacing
+    a readable snapshot with it would destroy the only good copy. When the old
+    count is known, a result below ``MIN_KEEP_RATIO`` of it is rejected too.
     """
     whitelist = None if allowed is None else set(allowed)
     moved: list[str] = []
@@ -104,8 +115,15 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
         dst = DATA_DIR / name
 
         new_n = _entry_count(src)
+        if new_n is None:
+            logger.error(
+                f"[UPDATER] 拒绝发布 {name}：新文件读不出条数（格式不对或写了一半）。"
+                f"已保留旧数据，新文件留在 staging 里可以自己看一眼。"
+            )
+            continue
+
         old_n = _entry_count(dst) if dst.exists() else None
-        if new_n is not None and old_n and new_n < old_n * MIN_KEEP_RATIO:
+        if old_n and new_n < old_n * MIN_KEEP_RATIO:
             logger.error(
                 f"[UPDATER] 拒绝发布 {name}：新数据只有 {new_n} 条，"
                 f"旧数据有 {old_n} 条（不到 {MIN_KEEP_RATIO:.0%}）。"

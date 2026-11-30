@@ -162,15 +162,20 @@ async def handle_show(bot: Bot, event: Event, arg: Message = CommandArg()) -> No
     # descriptions 的键是带扩展名的文件名（"mc卒.png"），但用户输入的是不带扩展名的名字。
     # 原来校验用的是去扩展名的名字、发图那圈却拿带扩展名的键去比，永远相等不了，
     # 输对名字反而一声不吭。另外原来还把输入 lower() 了，UwU卒 这种带大写的永远匹配不上。
+    #
+    # 候选来自磁盘而不是 descriptions：*zhua 抽的是目录里的图片，没写描述的图也
+    # 会显示名字，只查字典就会出现「照着刚显示的名字点播，返回名字错误」。
     query = args[0].strip().lower()
-    for file_name, description in descriptions.items():
+    for file_name in _available_files():
         stem = file_name.rsplit(".", 1)[0]
         if stem.lower() == query:
+            description = descriptions.get(file_name, "")
+            after = f"\n{stem}\n{description}" if description else f"\n{stem}"
             await send_image(
                 bot,
                 event,
                 folder_path / file_name,
-                after=f"\n{stem}\n{description}",
+                after=after,
                 at_sender=True,
             )
             await show.finish()

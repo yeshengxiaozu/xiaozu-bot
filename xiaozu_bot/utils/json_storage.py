@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +76,12 @@ class JsonRedis:
     def _load(self) -> None:
         """Load the snapshot without breaking plugin import on bad data.
 
-        A malformed file is moved aside with a ``.broken`` suffix and the
-        store starts empty so one damaged plugin file cannot stop the bot.
+        Corrupt snapshots (bad encoding, invalid JSON, or a JSON value that is
+        not an object) are moved aside with a ``.broken`` suffix and the store
+        starts empty, so one damaged plugin file cannot stop the bot. An
+        *unreadable* file (``OSError``: locked, permission, transient I/O) is
+        not corruption: starting empty there would let the next save overwrite
+        a snapshot we never managed to read, so the error propagates instead.
         """
         if not (self.file_path.exists() and self.file_path.stat().st_size > 0):
             self.data = {}
@@ -85,16 +90,43 @@ class JsonRedis:
 
         try:
             with self.file_path.open("r", encoding="utf-8") as f:
-                self.data = json.load(f)
-        except (OSError, json.JSONDecodeError):
+                payload = json.load(f)
+        except UnicodeDecodeError:
+            self._quarantine("not valid UTF-8")
+            return
+        except json.JSONDecodeError:
+            self._quarantine("not valid JSON")
+            return
+        except OSError:
             logger.exception(f"[JsonRedis] 存储文件读不了：{self.file_path}")
-            broken = self.file_path.with_suffix(self.file_path.suffix + ".broken")
-            try:
-                os.replace(self.file_path, broken)
-                logger.warning(f"[JsonRedis] 已把坏文件挪到 {broken}，从空的开始")
-            except OSError:
-                logger.exception("[JsonRedis] 连坏文件都挪不走")
-            self.data = {}
+            raise
+
+        if not isinstance(payload, dict):
+            self._quarantine(f"top-level {type(payload).__name__} is not an object")
+            return
+        self.data = payload
+
+    def _quarantine(self, reason: str) -> None:
+        """Move an unusable snapshot aside and continue with an empty store.
+
+        The backup name must stay unique: overwriting the previous ``.broken``
+        file would destroy the only copy of data that is already known bad.
+        """
+        broken = self.file_path.with_suffix(self.file_path.suffix + ".broken")
+        index = 1
+        while broken.exists():
+            broken = self.file_path.with_suffix(
+                f"{self.file_path.suffix}.broken{index}"
+            )
+            index += 1
+        try:
+            os.replace(self.file_path, broken)
+            logger.warning(
+                f"[JsonRedis] 存储文件不可用（{reason}），已挪到 {broken}，从空的开始"
+            )
+        except OSError:
+            logger.exception("[JsonRedis] 连坏文件都挪不走")
+        self.data = {}
 
     def _save(self) -> None:
         """Persist a complete snapshot through an atomic same-filesystem replace."""
@@ -132,22 +164,62 @@ class JsonRedis:
                 self.data[key] = value
             self._save()
 
+    def set_many(
+        self, items: Iterable[tuple[str, Any, int | None]]
+    ) -> None:
+        """Apply several keys through one snapshot write.
+
+        ``items`` yields ``(key, value, ttl_seconds)``; ``None`` means a
+        persistent key. A plain dict value is stored as a hash, so migration
+        code can hand over whole hash tables without per-field writes.
+
+        Unlike :meth:`set`, a failed write raises ``OSError`` instead of only
+        logging it: callers that report success to a human (the Redis
+        migration script) must not claim data landed when it did not. A
+        non-positive ``ttl`` raises as well, because "0 seconds left" is a
+        value about to disappear, not a request to make it permanent.
+        """
+        with self.lock:
+            now = time.time()
+            for key, value, ttl in items:
+                if ttl is not None and ttl <= 0:
+                    raise ValueError(f"{key}: ttl must be positive or None, got {ttl}")
+                if ttl is not None:
+                    self.data[key] = {"_val": value, "_exp": now + ttl}
+                else:
+                    self.data[key] = value
+            write_json_atomic(self.file_path, self.data, indent=4)
+
     def incr(self, key: str, amount: int = 1) -> int:
         """Atomically increase a counter and return the new value.
 
         Doing ``set(key, get(key) + 1)`` from a handler is a read-modify-write
         across two lock acquisitions, so concurrent callers silently drop
         counts. The whole update has to happen under one lock.
+
+        An already expired key counts as missing: the result starts from
+        ``amount`` and is persistent, like Redis ``INCR`` on a dead key. A live
+        key keeps its original deadline instead of being made permanent.
         """
         with self.lock:
+            now = time.time()
             current = self.data.get(key)
+            expires: float | None = None
             if isinstance(current, dict) and "_exp" in current:
-                current = current["_val"]
+                expires = current["_exp"]
+                current = current["_val"] if now < expires else None
+                if expires <= now:
+                    # Expired: Redis would have deleted it, so the new counter
+                    # starts without a TTL.
+                    expires = None
             try:
                 value = int(current) + amount
             except (TypeError, ValueError):
                 value = amount
-            self.data[key] = value
+            if expires is not None:
+                self.data[key] = {"_val": value, "_exp": expires}
+            else:
+                self.data[key] = value
             self._save()
             return value
 
