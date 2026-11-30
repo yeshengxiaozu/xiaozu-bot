@@ -40,10 +40,14 @@ python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 
 | 变量 | 缺了会怎样 |
 | --- | --- |
-| `GDDL_API_KEY` | GDDL 在线接口 401，`*gdsearch` / `*gdratings` 的在线查询退化到本地快照（会少 tier 细节），日志有一条 warning |
+| `GDDL_API_KEY` | **可以不配**：GDDL 的读接口目前免鉴权（实测不带 key 返回 200）。配了才会在请求里带 `Authorization`，留给以后要求 key 或给配额的情况 |
 | `GOOGLE_SHEETS_API_KEY` | 榜单表格抓取直接报错，`run_updater.py` 里 `tpl` / `pemonlist` / `platdiff` 那几条会失败，其它任务照常发布 |
 
 两个 key 都只在运行时从环境变量读，源码里没有任何回退值。
+
+**注意优先级**：真实环境变量优先于 `.env`（dotenv 不覆盖已存在的变量）。系统里
+已经用 `setx` 设过同名变量时，改 `.env` 是不生效的 —— 要改就改系统那份，或者先
+删掉它。`python scripts/run_updater.py` 这类独立脚本也会自己读一次 `.env`，规则相同。
 
 ## 跑起来
 

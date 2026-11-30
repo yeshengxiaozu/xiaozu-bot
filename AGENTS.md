@@ -23,8 +23,9 @@ OneBot V11 和 QQ 适配器，并从 `pyproject.toml` 加载 `xiaozu_bot/plugins
 - 需要迁移旧 Redis 数据时再安装：`python -m pip install -e ".[migrate]"`
 - `tts` extra 中的 `mlx-audio` 面向 Apple Silicon；不要把它加入 Linux CI 的安装步骤。
 - `.env`、插件 `data/`、临时音频和缓存都属于本地运行产物，不要提交凭据或生成数据。
-- 两个第三方 key 只从环境变量读：`GDDL_API_KEY`（缺了只是在线查询退回本地快照）、
-  `GOOGLE_SHEETS_API_KEY`（缺了 `tpl` / `pemonlist` / `platdiff` 那几条抓取任务会失败）。
+- 两个第三方 key 只从环境变量读：`GDDL_API_KEY`（可选 —— GDDL 读接口目前免鉴权，
+  不配也能用）、`GOOGLE_SHEETS_API_KEY`（缺了 `tpl` / `pemonlist` / `platdiff`
+  那几条抓取任务会失败）。
   源码里不再有回退值，`tests/test_audit_scripts.py` 会扫描整棵树防止写回去。
 
 ## 运行与本地脚本

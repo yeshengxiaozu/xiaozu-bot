@@ -21,16 +21,11 @@ except ImportError:  # standalone updater script mode
         request as http_request,
     )
 
-# GDDL access key. It used to be a literal here and leaked through git history,
-# so it must be revoked and reissued on the server side; put the new value in
-# GDDL_API_KEY (.env). With no key the header is simply omitted: GDDL answers
-# 401, online search degrades to the local snapshot, and the log says why,
-# instead of a shared key silently serving every deployment.
+# GDDL 的读接口不要求鉴权：/api/levels、/api/levels/<id>/submissions、/tags
+# 实测不带任何头也返回 200，所以**没有 key 是正常状态**，不是降级。
+# 这个变量只留给「GDDL 以后要求 key 或给配额」的情况，值来自环境变量而不是源码：
+# 以前那把是字面量，随着公开仓库一起泄漏了。
 apikey = os.getenv("GDDL_API_KEY", "")
-if not apikey:
-    logger.warning(
-        "[gddlapi] GDDL_API_KEY 未配置；GDDL 在线接口会返回 401，搜索退回本地快照"
-    )
 GDDL_PLAT_LENGTH = 6
 # 提交评分一页放几条。网页上是 10 条一页，跟着来。
 GDDL_SUBMISSION_LIMIT = 10
