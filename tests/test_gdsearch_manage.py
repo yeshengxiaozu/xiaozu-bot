@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from tests.conftest import FakeBot, run_handler, sent_texts
+from tests.conftest import SUPERUSER_ID, FakeBot, run_handler, sent_texts
 from xiaozu_bot.plugins.gdlevelsearch import (
     gdsearchmanage,
     gdsearchmanage_select,
@@ -425,3 +425,26 @@ class TestGdsearchManageReload:
 
         assert result is True
         assert "重载失败" in sent_texts(fake_bot)[-1]
+
+
+class TestManagePermission:
+    """两个命令都声明了 SUPERUSER，别只靠注释。
+
+    handler 是直接调的（run_handler 不经过权限检查），所以这里单独问一次
+    matcher 的权限对象：非管理员必须是 False，否则一个普通群成员就能用
+    `*gdsearch_manage 1 123` 改线上榜单。
+    """
+
+    async def test_superuser_passes(self, fake_bot: FakeBot, make_group_event: Any) -> None:
+        event = make_group_event("*gdsearch_manage", user_id=int(SUPERUSER_ID))
+
+        assert await gdsearchmanage.permission(fake_bot, event) is True
+        assert await gdsearchstatus.permission(fake_bot, event) is True
+
+    async def test_ordinary_member_is_rejected(
+        self, fake_bot: FakeBot, make_group_event: Any
+    ) -> None:
+        event = make_group_event("*gdsearch_manage", user_id=12345678)
+
+        assert await gdsearchmanage.permission(fake_bot, event) is False
+        assert await gdsearchstatus.permission(fake_bot, event) is False
