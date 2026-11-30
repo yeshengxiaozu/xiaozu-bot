@@ -36,12 +36,18 @@ def save_json_file(filepath, data):
     """写入 JSON 文件；写失败必须让调用方知道，不能悄悄留下没补完的数据。"""
     write_json_atomic(Path(filepath), data, indent=4)
 
-def main(sources: Iterable[str] | None = None) -> dict[str, object]:
+def main(
+    sources: Iterable[str] | None = None, *, from_published: bool = False
+) -> dict[str, object]:
     """给本轮成功抓到的榜单补 metadata。
 
     ``sources`` 由 runner 传入，只包含本轮成功获取的上游文件；失败的上游
     不读、不补、不写回 staging，于是发布时线上保留它的旧快照。单个源在
     补全过程中坏掉也只影响这一个源。
+
+    ``from_published=True`` 只读 data/ 里的正式快照，用于人工补 id 这类
+    流水线之外的调用：那时 staging 里可能躺着上一次失败留下的、还没被
+    任何任务确认过的文件，读它会把这些数据绕道发布出去。
 
     返回 processed / failed 文件名，runner 只发布 processed 里的文件。
     metadata.json 是跨次运行的缓存，一直放在 DATA_DIR，不参与发布。
@@ -53,7 +59,8 @@ def main(sources: Iterable[str] | None = None) -> dict[str, object]:
     failed: dict[str, str] = {}
     for source in selected:
         try:
-            data = load_json_file(staged_or_published(source))
+            source_path = DATA_DIR / source if from_published else staged_or_published(source)
+            data = load_json_file(source_path)
             if not data:
                 failed[source] = "no usable data"
                 continue

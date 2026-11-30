@@ -82,12 +82,23 @@ def main() -> int:
         # 注意这样可能只发布一部分文件，其余的还是上一次的。
         print(f"== 只跑 {len(args.jobs)} 个任务：{', '.join(args.jobs)}")
         print(f"   中间产物写到 {STAGING_DIR}")
+        # 上一次失败留下的中间产物不能被这一轮当成自己的输出发布出去：
+        # 不带 allowed 的 publish() 会搬走 staging 里所有文件。
+        runner.clear_staging()
         ok, failed = [], []
+        published_names: set[str] = set()
         for name in args.jobs:
             job_started = time.time()
             print(f"-- {name} ... ", end="", flush=True)
             try:
-                runner.JOBS[name]()
+                result = runner.JOBS[name]()
+                # A job that "succeeds" without writing its declared outputs
+                # would otherwise be published as nothing while looking fine.
+                missing = [
+                    f for f in runner.OUTPUTS[name] if not (STAGING_DIR / f).exists()
+                ]
+                if missing:
+                    raise RuntimeError(f"没有生成输出：{', '.join(missing)}")
             except Exception as e:
                 failed.append((name, e))
                 print(f"失败 ({time.time() - job_started:.1f}s): {type(e).__name__}: {e}")
@@ -96,11 +107,22 @@ def main() -> int:
                     break
             else:
                 ok.append(name)
+                published_names.update(runner.OUTPUTS[name])
+                if name == "getmetadata" and isinstance(result, dict):
+                    # getmetadata rewrites the files it managed to enrich; the
+                    # rest keep their live snapshot.
+                    published_names.update(result.get("processed") or ())
                 print(f"OK ({time.time() - job_started:.1f}s)")
         if failed and not args.keep_going:
             print("\n有任务失败，不发布，data/ 保持原样")
         else:
-            moved = publish()
+            moved = publish(allowed=published_names)
+            print(f"\n已发布 {len(moved)} 个文件：{', '.join(moved) or '（无）'}")
+            rejected = sorted(
+                n for n in published_names - set(moved) if (STAGING_DIR / n).exists()
+            )
+            if rejected:
+                print(f"! 这些文件被拒绝发布（旧快照保留）：{', '.join(rejected)}")
             print(f"\n已发布 {len(moved)} 个文件：{', '.join(moved) or '（无）'}")
     else:
         # 跑完整流水线：按直接依赖调度，只发布成功的闭包

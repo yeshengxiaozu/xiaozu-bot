@@ -13,6 +13,7 @@ from nonebot.params import CommandArg
 from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.gd_args import (
     DEMON_DIFFICULTIES,
     DIFF_DEMON,
@@ -363,7 +364,11 @@ async def handle_fullsearch_choice(bot: Bot, event: Event) -> None:
         # 锁住「翻页 + 排版」整段：两次并发输入都读到同一个旧页码时，会各取
         # 同一页、各自把页码加一，最后停在一个从没取过的页上。
         async with session.lock:
-            ok, msg = await asyncio.to_thread(go)
+            try:
+                ok, msg = await await_thread_completion(go)
+            except GDAPIUnavailable:
+                # 线程里抛的「服务不可用」不能变成「到底了」：见 fetch()。
+                ok, msg = False, "搜索服务暂时不可用，等会再试试"
             reply = session.render() if ok else msg
         _arm_timeout(bot, event, session_id)
         await gdfullsearchselect.finish(reply)

@@ -93,24 +93,26 @@ def main() -> int:
                 if src.type(key) != "string":
                     print(f"   ? {key} 不是 string（是 {src.type(key)}），跳过")
                     continue
-                # Read the value before the TTL: a cooldown that expires in
-                # between must be seen as gone, not resurrected with a fresh
-                # lifetime. TTL semantics are -1 persistent, -2 missing and 0
-                # "less than a second left".
-                value = src.get(key)
-                ttl = src.ttl(key)
-                if value is None or ttl == -2:
+                # Value and TTL must describe the same instant. Read separately,
+                # a cooldown that expires between GET and TTL either gets a
+                # fresh lifetime or is dropped after the value was already
+                # taken; MULTI makes both come from one command execution.
+                # TTL semantics are -1 persistent, -2 missing, 0 "under 1s left".
+                started = time.time()
+                with src.pipeline(transaction=True) as pipe:
+                    value, pttl = pipe.get(key).pttl(key).execute()
+                if value is None or pttl == -2:
                     print(f"   ? {key} 在迁移过程中过期，跳过")
                     continue
-                if ttl == -1:
+                if pttl == -1:
                     moved.append((key, value, None))
                     continue
-                if ttl <= 0:
+                if pttl <= 0:
                     # Less than a second left: copying it would either invent a
                     # lifetime or write an already dead value. Drop and report.
-                    print(f"   ? {key} 剩不到 1 秒（ttl={ttl}），跳过")
+                    print(f"   ? {key} 剩不到 1 秒（ttl≈{pttl / 1000:.2f}s），跳过")
                     continue
-                moved.append((key, value, time.time() + ttl))
+                moved.append((key, value, started + pttl / 1000))
 
         hashes = []
         for name in plan["hashes"]:
@@ -124,10 +126,12 @@ def main() -> int:
         count = len(moved) + sum(len(fields) for _, fields in hashes)
         total += count
         print(f"-- {plugin}: {len(moved)} 个键 + {len(hashes)} 张哈希表，共 {count} 项")
+        # Never echo the values: some of these keys hold what players answered
+        # and keys themselves carry user/group ids. The preview is for deciding
+        # *whether* to migrate, and counts plus deadlines answer that.
         for key, value, deadline in moved[:5]:
-            shown = f"{value[:40]}..." if len(str(value)) > 40 else value
             left = "" if deadline is None else f"  (还剩 {max(0, round(deadline - time.time()))}s)"
-            print(f"     {key} = {shown}{left}")
+            print(f"     {key} = <{len(str(value))} 字符>{left}")
         if len(moved) > 5:
             print(f"     ... 另外 {len(moved) - 5} 个")
         for name, fields in hashes:

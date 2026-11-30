@@ -439,8 +439,8 @@ python scripts/run_updater.py tpl
 | 位置 | 原来的问题 | 现在的行为 |
 |---|---|---|
 | `scripts/run_updater.py` | 把插件目录塞进 `sys.path`、按顶层包 `updater` 导入，`jobs/metadata.py` 的 `from ...api.http` 直接 "beyond top-level package"，选任务之前就 ImportError | 走 `_bootstrap` + `xiaozu_bot.plugins.gdlevelsearch.updater`；任务名写错会正常报「没有这些任务」并退出 2（有子进程测试） |
-| `scripts/migrate_redis_to_json.py` | `JsonRedis` 写盘失败只记日志，脚本照样打印「已写入」并返回 0；所有非正 TTL 都被当成永久键 | 按插件在内存组装后一次原子写（`JsonRedis.set_many`，失败抛 `OSError`），写不成退出 1 且保留旧文件；`ttl=0` / `-2` 的键跳过并回显原因；正 TTL 按读取时刻的绝对截止时间换算 |
-| `utils/json_storage.py` | 非 UTF-8、顶层不是 object 的「合法 JSON」都不进隔离分支：前者让插件 import 失败，后者启动看似成功、第一条命令才炸 | 两类都隔离成 `.broken`（不覆盖上一份备份）并从空开始；`OSError` 属于「读不到」而不是「坏了」，直接抛，不拿空数据覆盖它 |
+| `scripts/migrate_redis_to_json.py` | `JsonRedis` 写盘失败只记日志，脚本照样打印「已写入」并返回 0；所有非正 TTL 都被当成永久键 | 按插件在内存组装后一次原子写（`JsonRedis.set_many`，失败抛 `OSError`），写不成退出 1 且保留旧文件；`ttl=0` / `-2` 的键跳过并回显原因；值和毫秒 TTL 走同一次 MULTI（`GET`+`PTTL`），按绝对截止时间提交；预演不再回显键值 |
+| `utils/json_storage.py` | 非 UTF-8、顶层不是 object 的「合法 JSON」都不进隔离分支：前者让插件 import 失败，后者启动看似成功、第一条命令才炸 | 两类都隔离成 `.broken`（不覆盖上一份备份）并从空开始；`OSError` 属于「读不到」而不是「坏了」，不拿空数据覆盖，也不抛（抛了插件就加载失败）：本次运行转成只读，写入一律记 error |
 | `utils/json_storage.py` | `incr` 不看过期时间、写完还丢掉 TTL | 过期键从 `amount` 重新开始且无 TTL；未过期的键保留原截止时间 |
 | `updater/paths.py` | 条数无法计算的文件（坏 JSON / 类型不对 / `nong_index.json` 这种映射）不触发任何保护，照常 `os.replace` | 读不出条数就拒绝发布该文件；映射表也按 key 数参与 50% 缩水保护 |
 | `commands/manage.py` | 手工补 id 后 `publish()` 不带 `allowed`，把共享 staging 里别的任务留下的文件一起推上线 | 只发布本轮 `getmetadata` 写过的文件；拿不到 `processed` 就这一次不发布 |
@@ -460,6 +460,15 @@ python scripts/run_updater.py tpl
 | `scripts/check_gddl_difficulties.py` | 按详情接口的 `ID` / `Meta.Difficulty` 读搜索快照，正常记录全部变成 `<not found>` | 读 `id` / `difficulty`；快照读不出记录时报「格式不对」并退出 2，不和「难度不一致」混在一起 |
 | `scripts/find_metadata_duplicates.py` | 五个数据源缺一个就在引用分析里 KeyError；`--prune` 在同条件下也可能删掉仍在用的条目 | 只遍历真正加载到的来源，报告里写明「未覆盖」；`--prune` 要求五源齐全，否则中止且不写任何文件 |
 | `scripts/audit_creator_names.py` | 先用全库姓名集合放行，两个真实作者对调也查不出来 | 先和**这一关**的 `publisherName` 比；只有快照里没有这一关时才退回全局姓名集合 |
+
+| `updater/paths.py`（复核补） | 单个文件 `os.replace` 失败（Windows 上被占用）直接把异常抛出 `publish()`，整批停住 | 只跳过那一个文件，其余照常发布；读不出条数/行不是对象的文件仍然拒发 |
+| `updater/runner.py`（复核补） | 文件被发布器拒绝时只有一行日志，`*gdsearch_status` 仍显示本轮全成功；`UNOWNED_FILES` 还会把旧版本留在 staging 的 gddl 快照推上线 | 被拒的文件进 `failed`（`PublishRejected`）；`UNOWNED_FILES` 删除 —— GDDL 现在自己发布，staging 里不该有它 |
+| `scripts/run_updater.py`（复核补） | 「只跑指定任务」模式先不清理 staging、再 `publish()` 不带 allowed：上一轮失败的中间产物会被当成这一轮的输出推上线；任务没写出声明输出也算成功 | 开跑前 `clear_staging()`，只发布本轮 `OUTPUTS`（getmetadata 另加 processed），输出缺失算失败，被拒文件单独回显 |
+| `commands/manage.py`（复核补） | 手工补 id 读的是 `staged_or_published()`，会吃到 staging 里的半成品；发布完不重载，内存里还是旧榜单 | 走更新器那把锁（等更新跑完），只读正式快照（`from_published=True`），发布后 `reload_all(offline=True)` |
+| `commands/ratings.py`（复核补） | 数字既是 ID 又是另一个关卡名时静默按 ID 查，用户拿到的不是想查的那关 | 两边都查，指向不同关卡就列候选并要求 `id:关卡ID`；`id:` 前缀强制按 ID 查 |
+| `commands/fullsearch.py` / `ratings.py`（复核补） | 翻页协程被取消时锁已经释放，而线程还在改页码，等于没串行 | 线程完成前不返回（`await_thread_completion`），锁跟着线程走 |
+| `guess/__init__.py`（复核补） | 发图失败时答案和 45 秒冷却已经写进去了：群里没人看到题，却在冷却里、答案也换了 | 开题前快照旧状态，发图失败按原 TTL 恢复（没有旧题就删掉这些键） |
+| `render/draw.py`（复核补） | nong 索引只判 JSON 能不能解析，换成合法数组也会替换进来，之后每张卡片 `AttributeError` | 只接受 object，解析或形状不对保留上一份索引 |
 
 还没做的：
 

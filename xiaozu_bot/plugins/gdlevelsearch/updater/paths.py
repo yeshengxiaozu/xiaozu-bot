@@ -62,11 +62,12 @@ MIN_KEEP_RATIO = 0.5
 def _entry_count(path: Path) -> "int | None":
     """Count the records in a snapshot, returning ``None`` when uncountable.
 
-    Two shapes are in use: ``{"levels": [...]}`` (or a bare list) for level
+    Two shapes are in use: a bare list or ``{"levels": [...]}`` for level
     snapshots, and a flat mapping (``nong_index.json``: id -> song data) whose
-    keys are the entries. Anything else -- unparsable JSON, a string, a nested
-    object that is neither -- counts as unknown so the caller can refuse to
-    publish it instead of trusting it.
+    keys are the entries. Rows must actually be objects -- a list of strings
+    or a mapping of scalars is a parse accident, not a snapshot with N rows --
+    and anything else counts as unknown so the caller refuses to publish it
+    instead of trusting it.
     """
     import json
 
@@ -75,13 +76,17 @@ def _entry_count(path: Path) -> "int | None":
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if isinstance(data, list):
-        return len(data)
-    if isinstance(data, dict):
-        levels = data.get("levels")
-        if isinstance(levels, list):
-            return len(levels)
-        return len(data)
-    return None
+        rows = data
+    elif isinstance(data, dict):
+        if "levels" in data:
+            rows = data["levels"]
+        else:
+            return len(data) if all(isinstance(v, dict) for v in data.values()) else None
+    else:
+        return None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None
+    return len(rows)
 
 
 def publish(allowed: Iterable[str] | None = None) -> list[str]:
@@ -132,7 +137,14 @@ def publish(allowed: Iterable[str] | None = None) -> list[str]:
             )
             continue
 
-        os.replace(src, dst)
+        try:
+            os.replace(src, dst)
+        except OSError:
+            # One un-replaceable file (locked by a reader on Windows, full
+            # disk) must not abort the rest of the batch: the others can still
+            # be published, and the rejected name is reported by the caller.
+            logger.exception(f"[UPDATER] 替换 {name} 失败，保留旧快照")
+            continue
         moved.append(name)
     if moved:
         logger.info(f"[UPDATER] 已发布 {len(moved)} 个文件: {', '.join(moved)}")

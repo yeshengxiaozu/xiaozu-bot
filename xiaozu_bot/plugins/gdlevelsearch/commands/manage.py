@@ -25,9 +25,11 @@ from xiaozu_bot.utils.json_storage import write_json_atomic
 from .. import paths, reload_all
 
 try:
+    from ..updater import runner
     from ..updater.jobs import getmetadata
     from ..updater.paths import publish
 except ImportError:
+    from updater import runner
     from updater.jobs import getmetadata
     from updater.paths import publish
 
@@ -207,19 +209,32 @@ async def _process_input(event: Event, text: str) -> str | None:
         if index < start + 1 or index > last_on_page:
             return "序号超出范围"
         entry = entries[index - 1]
-        _apply_manual_id(entry, level_id)
-        remaining = [e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)]
-        save_unmatched(remaining)
-        # Trigger getmetadata so the manual id is applied immediately.
-        # publish() must be told which files this run rewrote: with no allowed
-        # set it pushes every file it finds in the shared staging directory,
-        # including leftovers another (scheduled) run has not accepted yet.
-        try:
-            result = await asyncio.to_thread(getmetadata.main)
-            await asyncio.to_thread(publish, _processed_files(result))
-        except Exception:
-            logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
         prefix = f"已记录：{entry['name']} by {entry['creator']} -> {level_id}"
+
+        # 整个「改清单 + 补 metadata + 发布 + 重载」走更新器那把锁：定时更新
+        # 正在写同一份 staging 时插进去，会把还没被它确认的文件当成自己的
+        # 输出去发布。锁在整个更新期间持有，所以这里可能要等到更新跑完。
+        async with runner._lock:
+            _apply_manual_id(entry, level_id)
+            remaining = [
+                e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
+            ]
+            save_unmatched(remaining)
+            try:
+                # from_published：只读正式快照。流水线之外的这次调用不该把
+                # staging 里上一次失败留下的中间产物当成输入绕道发布。
+                result = await asyncio.to_thread(
+                    getmetadata.main, from_published=True
+                )
+                processed = _processed_files(result)
+                # publish() must be told which files this run rewrote: with no
+                # allowed set it pushes every file in the shared staging dir.
+                await asyncio.to_thread(publish, processed)
+                # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
+                # 还是 import 时读进来的旧榜单。
+                await asyncio.to_thread(reload_all, offline=True)
+            except Exception:
+                logger.exception("[gdsearch_manage] 自动触发 getmetadata 失败")
         if remaining:
             return f"{prefix}（剩余 {len(remaining)} 条）"
         _drop_session(session_id)

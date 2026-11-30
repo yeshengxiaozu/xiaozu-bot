@@ -528,7 +528,9 @@ class TestResolveLevel:
 
         assert (level_id, name, err) == (10565740, "Bloodbath", "")
         assert fake.id_queries == [10565740]
-        assert fake.name_queries == []
+        # 名字那边也要查一次：纯数字可能同时是另一个关卡的名字，不查就
+        # 没法发现"用户想查的其实是那个叫 10565740 的关卡"。
+        assert fake.name_queries == ["10565740"]
 
     def test_id_lookup_failure_still_returns_the_id(
         self, monkeypatch: pytest.MonkeyPatch
@@ -553,7 +555,7 @@ class TestResolveLevel:
 
         assert (level_id, name, err) == (1234, "Old Level", "")
         assert fake.id_queries == [1234]
-        assert fake.name_queries == []
+        assert fake.name_queries == ["1234"]
 
     def test_short_digits_with_no_such_id_fall_back_to_the_name(
         self, monkeypatch: pytest.MonkeyPatch
@@ -566,6 +568,7 @@ class TestResolveLevel:
 
         assert level_id is None
         assert fake.id_queries == [123]
+        # 先查名字判断歧义，没命中之后再按名字搜一遍（这里就是同一次查询）
         assert fake.name_queries == ["123"]
         # 走的是「按名字搜、搜不到」这一支，提示里要把用户输的东西回显出来
         assert "123" in err
@@ -584,7 +587,51 @@ class TestResolveLevel:
         level_id, name, err = ratings.resolve_level("7")
 
         assert (level_id, name, err) == (7, "First Levels", "")
+        assert fake.name_queries == ["7"]
+
+    def test_number_that_is_both_an_id_and_another_level_name_asks_which(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """数字两边都命中且指向不同关卡时不能替用户选。
+
+        以前只看 ID：ID 存在就直接用，于是想查那个名字叫 "1000" 的关卡时
+        拿到的是 ID=1000 的另一关，界面没有任何提示。
+        """
+        fake = FakeGddl(
+            by_id=_gddl_detail(1000, "Not The One"),
+            by_name=[_gddl_level(555, "1000")],
+        )
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, name, err = ratings.resolve_level("1000")
+
+        assert level_id is None and name is None
+        assert "id:1000" in err, "要告诉用户怎么强制按 ID 查"
+        assert "555" in err and "Not The One" in err, "候选要列全"
+
+    def test_id_prefix_forces_the_id_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`id:1000` 明确按 ID 查，绕过同名的另一关。"""
+        fake = FakeGddl(
+            by_id=_gddl_detail(1000, "Not The One"),
+            by_name=[_gddl_level(555, "1000")],
+        )
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        assert ratings.resolve_level("id:1000") == (1000, "Not The One", "")
         assert fake.name_queries == []
+
+    def test_id_prefix_requires_a_positive_integer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeGddl()
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        for bad in ("id:", "id:abc", "id:0", "id:-5"):
+            level_id, _name, err = ratings.resolve_level(bad)
+            assert level_id is None
+            assert "正整数" in err
 
     def test_numeric_level_name_still_resolves_when_the_id_is_missing(
         self, monkeypatch: pytest.MonkeyPatch

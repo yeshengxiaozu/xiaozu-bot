@@ -268,14 +268,21 @@ def reload_nong_index() -> None:
     """Reload the NONG song index from disk.
 
     The updater rewrites this file daily; without a reload hook the bot keeps
-    the version it read at import time until the next restart.
+    the version it read at import time until the next restart. The in-memory
+    dict is replaced only after the whole file parsed into an object, so a
+    half-written or wrong-shaped file keeps the previous index instead of
+    turning every card lookup into a TypeError.
     """
     global nong_index
     try:
         with NONG_PATH.open(encoding="utf-8") as f:
-            nong_index = json.load(f)
-    except (OSError, json.JSONDecodeError):
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise TypeError(f"song index is a {type(data).__name__}, not an object")
+    except (OSError, ValueError, TypeError):
         logger.warning(f"NONG index not available: {NONG_PATH}")
+        return
+    nong_index = data
 
 
 def reload() -> None:
