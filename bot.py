@@ -3,11 +3,12 @@ from nonebot.adapters.onebot.v11 import Adapter as ONEBOT_V11Adapter
 from nonebot.adapters.qq import Adapter as QQAdapter
 
 from xiaozu_bot.utils.adapter_compat import install_qq_rich_media_compat
-from xiaozu_bot.utils.env import load_env
+from xiaozu_bot.utils.env import PLUGIN_ENV_KEYS, load_env
 
 # Plugins read keys with os.getenv(); nonebot.init() only fills its own config
-# and leaves os.environ untouched. Export .env before anything imports plugins.
-load_env()
+# and leaves os.environ untouched. Export only plugin keys: pushing NoneBot's
+# own settings (QQ_BOTS='') into os.environ breaks pydantic parsing.
+load_env(keys=PLUGIN_ENV_KEYS)
 
 nonebot.init(driver="~fastapi+~httpx+~websockets")
 

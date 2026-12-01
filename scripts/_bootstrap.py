@@ -28,9 +28,10 @@ def load_env(path: Path | None = None) -> None:
     """
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
+    from xiaozu_bot.utils.env import PLUGIN_ENV_KEYS
     from xiaozu_bot.utils.env import load_env as _load_env
 
-    _load_env(path)
+    _load_env(path, keys=PLUGIN_ENV_KEYS)
 
 
 def load_gdlevelsearch() -> types.ModuleType:

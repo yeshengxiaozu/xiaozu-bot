@@ -74,3 +74,20 @@ def test_quoted_values_are_unwrapped(
 
     assert os.environ["QQ_BOTS"] == ""
     assert os.environ["NAME"] == "quoted"
+
+
+def test_only_selected_keys_are_exported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NoneBot settings must stay out of os.environ; only plugin keys go there."""
+    env = tmp_path / ".env"
+    env.write_text(
+        "GOOGLE_SHEETS_API_KEY=from-file\nQQ_BOTS=''\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("GOOGLE_SHEETS_API_KEY", raising=False)
+    monkeypatch.delenv("QQ_BOTS", raising=False)
+
+    load_env(env, keys=("GOOGLE_SHEETS_API_KEY",))
+
+    assert os.environ["GOOGLE_SHEETS_API_KEY"] == "from-file"
+    assert "QQ_BOTS" not in os.environ
