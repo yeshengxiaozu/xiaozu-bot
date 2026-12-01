@@ -115,6 +115,89 @@ CI 中 `ruff check .` 是阻塞合并的门禁；大多数自动修复可以使�
 - 不要在测试中改写仓库内的生产数据；发现生产代码问题时修改生产代码并补测试，
   不要让测试悄悄绕过问题。
 
+## 已经踩过的坑（2026-12 两轮审计沉淀）
+
+下面每一条都真的在线上或测试里出过事。改相关代码前先扫一眼，能省一次排查。
+`MAINTAINING.md` 第 8/10/11 节和 `REVIEW_2026-12-01.md` 有更细的来龙去脉。
+
+### 关卡 id 有四种状态，别用一个"有没有值"糊过去
+
+| 值 | 含义 | 处理 |
+|---|---|---|
+| `> 0` | 真实 GD 关卡 id | 正常使用 |
+| `0` | **墓碑**：这关不存在 | 快照里**保留**，但搜索/查询必须排除 |
+| `< 0` | **官方关**：没有实体 id（-4 = The Secret Hollow） | 只用来查 `gdapi.OFFICIAL_LEVELS`，不发 boomlings 请求 |
+| `None` / `""` / `"---"` / `See "X"` | 表格占位或缺 id | 不参与任何查询 |
+
+- 任何新的搜索/查询入口，先过 `services/search.py::_coerce_level_id`（或
+  `platapi._plat_id` / `nlwapi._usable_id`），**不要**把 id 直接交给渲染或 `int()`。
+- `id == 0` 那是"这关不存在"的合法记录，不是脏数据：不要从快照里删除它们，也不要让
+  `metadata` 缓存跳过它们——要修的是**读的一侧**。
+- 官方关没有缩略图（levelthumbs 上没有任何 id 对得上），`fetch_thumbnail` 对负 id 直接返回
+  `None`，别为了"统一"又去发两次注定 404 的请求。
+
+### 上游表格：空行不是表尾
+
+`updater/jobs/{nlw,ids,lw,hds}.py` 以前写的是 `if not lvl: break`。手维护的表格里
+分隔行、被清空的行、公式还没回填的行很常见，**一个空格子就会让后面所有关卡消失**，而
+`publish()` 的 50% 下限拦不住"丢 40%"。现在是 `continue`，真正的结束只由哨兵文本决定。
+
+同理两件事要记住：
+
+- `SheetAPI.get_column_values` 是**逐列**取值的，空单元格会被省略，所以各列的行号会错开；
+  想稳妥就整行取（`A1:G`）再补齐。
+- 表格里出现异常 tier 值（`Demote`/`Promoted`/rerates）时，先对账生产快照再动手，
+  本轮就是"看起来会漏、实测没漏"的典型，别照直觉改。
+
+### `Path()` 是 truthy 的
+
+`bool(Path()) is True`，而且它代表 `"."`。用 `field(default_factory=Path)` 当"没有这个
+文件"的哨兵，会让 `if data.x:` 永远成立，然后 `Image.open(".")` 抛 `PermissionError` 被吞掉——
+**每张卡都走一次异常路径**，日志还刷屏。占位一律用 `Path | None = None`。
+
+### 会话型命令：并发是会真出事的
+
+`on_command` 默认 `block=False`，同一用户 30 秒内发两次 `*gdsearch` 会**并发**跑两个 handler。
+慢的那个返回时不能覆盖快的新会话，否则：结果错位、超时任务失去引用、30 秒后醒来的旧任务
+把新会话一起删掉。做法是**会话代际号** + 超时任务身份校验：
+
+```python
+if timeout_tasks.get(key) is not asyncio.current_task():
+    return          # 槽位已经换人，什么都别做
+```
+
+另一条：`on_message` 选择器的 `priority` 必须**小于**命令的 `priority`（数值越小越先跑），
+否则任何 `block=True` 的 matcher 都能把"选序号 / n / 结束"截胡。需要"不吞群聊"就靠
+`block=False`，而不是靠把优先级调到 100。
+
+### 同步大 I/O 与共享缓存
+
+- `publish()` 会 `json.loads` 两份 6-10MB 快照；这类调用必须 `await asyncio.to_thread(...)`，
+  否则 03:00 那次更新会把整个 bot 卡住十几秒。反过来，`to_thread` 里的函数**不能**碰
+  asyncio 对象（锁、Task、Semaphore）。
+- `render/draw.py` 的 `create_vertical_gradient` / `_load_static_rgba` / `_no_thumb_image`
+  和 `_load_font` 都带 `lru_cache`，**同一参数返回同一个对象**。要改返回值先 `.copy()`，
+  否则污染缓存会让后续用例连环失败。
+- `nlwapi` 的 `getlevelbyname` 读的是 `namelevel_dict` 名称索引，不是 list。测试或工具里
+  直接往 `nlwlevels` 塞完数据，必须补一次 `nlwapi._rebuild_dicts()`。
+
+### `JsonRedis` 的过期包装壳
+
+`set(key, value, ex=N)` 存的是 `{"_val": ..., "_exp": ...}`。这个壳**不是 hash**：
+hash 系列 API 一律走 `_as_hash()` 判定，否则 `hget` 会把 `_val`/`_exp` 泄露给调用方，
+`hset` 会把业务字段塞进壳里，四套 API 各说各话。另外 `get()` 现在会复查 `_exp`，
+依赖"过期窗口内还能读到旧值"的代码不再成立。
+
+### 审查与测试
+
+- **先复现再下结论**。本轮有 6 条"高危"经取证后不成立（`API.__get__` 在 `to_thread` 里、
+  `--prune` 的键归一化、`sort="random"` 的回退、`platapi` 的"变量分裂"等），
+  `REVIEW_2026-12-01.md` 第六节专门列了误报清单——怀疑到这些点时先去看它。
+- **断言别钉整句文案**。改个标点就会红，而红的地方跟你的改动毫无关系；换成断言稳定片段
+  或行为/数字。改文案时记得全仓库 grep 一下断言里的同款字符串。
+- CI 的「干净检出守卫」用 `git status` 判断污染，覆盖面被 `.gitignore` 吃掉了大半，
+  它绿不等于"测试没写工作区"。
+
 ## 修改原则
 
 - 保持改动聚焦，避免顺手重排或重命名无关文件。
