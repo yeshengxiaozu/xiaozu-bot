@@ -73,8 +73,8 @@ class SheetAPI:
             # every deployment hides the missing configuration and gets its
             # quota drained without anyone noticing. Fail loud instead.
             raise RuntimeError(
-                "GOOGLE_SHEETS_API_KEY 未配置：榜单表格抓取不可用，"
-                "在 .env 里填上 Google Sheets API key 后重跑"
+                "GOOGLE_SHEETS_API_KEY 未配置：榜单表格抓取不可用。"
+                "检查 .env 或环境变量，改完要重启 bot（启动时读一次）"
             )
         return build("sheets", "v4", developerKey=api_key)
 

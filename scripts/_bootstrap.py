@@ -20,27 +20,17 @@ PLUGIN_DIR = REPO_ROOT / "xiaozu_bot" / "plugins" / "gdlevelsearch"
 
 
 def load_env(path: Path | None = None) -> None:
-    """把仓库根的 .env 读进环境变量，已经存在的值不覆盖。
+    """Export .env values for standalone scripts (shared with bot.py).
 
-    这些脚本不是 `nb run`，NoneBot 那套 .env 加载不会发生。而 key
-    （`GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`）现在只从环境变量读，
-    不加载就会变成「配置明明写在 .env 里，脚本却说没配置」。
-    `override=False`：命令行显式 export 的值优先，方便临时换成测试 key。
-    缺 .env 不是错误 —— 全部从真实环境变量来也是正常用法。
+    Existing environment variables win, so an explicit export can override
+    the file. The implementation lives in xiaozu_bot.utils.env to avoid a
+    python-dotenv dependency in deployment environments.
     """
-    env_path = Path(path or REPO_ROOT / ".env")
-    if not env_path.is_file():
-        return
-    try:
-        from dotenv import load_dotenv
-    except ImportError:
-        # 不静默改语义：宁可让调用方看到「没加载」，也不要假装读过了。
-        print(
-            f"! 没装 python-dotenv，跳过 {env_path}；key 请用环境变量传入",
-            file=sys.stderr,
-        )
-        return
-    load_dotenv(env_path, override=False)
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from xiaozu_bot.utils.env import load_env as _load_env
+
+    _load_env(path)
 
 
 def load_gdlevelsearch() -> types.ModuleType:

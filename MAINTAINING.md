@@ -534,6 +534,12 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
   200），所以 `GDDL_API_KEY` 是可选项，不再打「会 401」的 warning。
 - `scripts/` 下的独立脚本不是 `nb run`，要自己 `_bootstrap.load_env()` 读一次 `.env`，
   且必须在导入 jobs **之前**（key 是 import 期就进了模块级变量的）。
+- **`nb run` 同样不会把 `.env` 注入 `os.environ`。** 实测 `nonebot.init()` 只读它自己的
+  配置，插件里 `os.getenv("GOOGLE_SHEETS_API_KEY")` 仍是空。2026-12-01 03:00 的
+  daily_update 因此把 nlw / ids / lw / hds / platdiff 五个表格任务全判成「未配置」，
+  只有不依赖表格的任务发布了。现在 `bot.py` 在 `init()` 之前调
+  `xiaozu_bot.utils.env.load_env()`，和 `_bootstrap.load_env()` 共用同一个标准库实现——
+  服务器环境没装 `python-dotenv`，不能依赖它。改 `.env` 之后仍然要重启进程才生效。
 
 ### 历史清理（2026-11-30 已完成）
 
