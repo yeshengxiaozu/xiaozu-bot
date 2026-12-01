@@ -540,6 +540,10 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
   只有不依赖表格的任务发布了。现在 `bot.py` 在 `init()` 之前调
   `xiaozu_bot.utils.env.load_env()`，和 `_bootstrap.load_env()` 共用同一个标准库实现——
   服务器环境没装 `python-dotenv`，不能依赖它。改 `.env` 之后仍然要重启进程才生效。
+  **只导出 `PLUGIN_ENV_KEYS`（两个 key）**：第一版把整个 `.env` 塞进 `os.environ`，
+  `QQ_BOTS=''` 变成空串后 pydantic 按 JSON 解析失败，bot 在
+  `register_adapter(QQAdapter)` 阶段直接起不来（14:47 复现，8080 无监听）。NoneBot
+  自己的配置继续由它解析。
 
 ### 历史清理（2026-11-30 已完成）
 
