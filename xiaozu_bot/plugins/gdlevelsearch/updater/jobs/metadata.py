@@ -1,9 +1,19 @@
-"""
-从 Geometry Dash History API 获取关卡 online_id，
-并利用本地 JSON 缓存避免重复请求。
+"""Match sheet levels to official Geometry Dash level ids.
+
+The official boomlings search is the only matching source. The third-party
+GDDL history mirror lagged behind newly added levels, so a fresh list entry
+could end up matched against another level that merely shared its name; that
+wrong id was then cached forever and every later update reused it.
+
+Cache, unmatched-list and manual-fix behavior is unchanged. A name-only hit
+is accepted only when it is the lone same-name candidate: the official server
+is authoritative and every rated list level is in it, so a single hit is
+almost always the right level with a changed credit. When several same-name
+candidates exist, the creator must pick exactly one.
 """
 
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -13,40 +23,133 @@ from nonebot import logger
 
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
-from ...api.http import RequestSession
+from ...api.gdapi import DEMON_STARS, GDLevel, search_levels_page
 
-# ---------- 证书修复 ----------
-# certifi 是本项目的硬依赖（见 pyproject.toml）。拿不到 CA 包时**不能**悄悄
-# 退化成 verify=False：那会把 history.geometrydash.eu 的流量变成可 MITM 的
-# 明文通道，而下面的 disable_warnings 还会顺手关掉唯一的告警，运维根本看不出来。
-# 缺依赖就该立刻炸，而不是用不安全的方式"继续能跑"。
-try:
-    import certifi
-
-    CA_BUNDLE = certifi.where()
-except ImportError as exc:  # pragma: no cover - 环境缺依赖
-    raise RuntimeError(
-        "certifi 是必需依赖，缺少它会导致 TLS 校验被禁用；请先 pip install certifi"
-    ) from exc
-
-# ---------- 配置 ----------
-GD_HISTORY_API = "https://history.geometrydash.eu/api/v1/search/level/advanced/"
 CACHE_FILENAME = "metadata.json"
 UNMATCHED_FILENAME = "metadata_unmatched.json"
-# 并发控制
-MAX_CONCURRENT = 3          # Geometry Dash History API 的并发上限
-REQUEST_INTERVAL = 0.5      # 秒
+# Boomlings is happier with a few concurrent requests than with a burst.
+MAX_CONCURRENT = 3
+REQUEST_INTERVAL = 0.5
+# A common name can match dozens of rated levels. Three pages (30 results) is
+# enough to contain every same-name demon we have seen; beyond that stop and
+# let the row go to manual matching instead of crawling the whole search.
+MAX_SEARCH_PAGES = 3
 
-# ---------- HTTP 会话（统一走插件共享的重试策略） ----------
-# 永远显式带上 certifi 的 CA 包，不留下 "or False" 这种会静默关校验的口子。
-DEFAULT_VERIFY = CA_BUNDLE
+# "Alice and more", "Alice & more", "Alice, more" are all credit suffixes, not
+# separate creators. Split the rest on the usual collaborator separators.
+_MORE_SUFFIX = re.compile(r"(?:,?\s*(?:and|&|\+)\s*more)\s*$", re.IGNORECASE)
+_CREATOR_SPLIT = re.compile(r"\s*(?:,|&|\+|\band\b)\s*", re.IGNORECASE)
 
-http = RequestSession(verify=DEFAULT_VERIFY, trust_env=False)
 
-# ---------- 辅助函数 ----------
+class AmbiguousLevelMatch(Exception):
+    """Same-name candidates exist, but the creator cannot pick exactly one."""
+
+
 def normalize_creator_name(name: str) -> str:
-    """规范化作者名，与原 JS 逻辑保持一致"""
-    return name.replace('&', 'and').strip().lower()
+    """Normalize a creator name for the metadata cache key."""
+    return name.replace("&", "and").strip().lower()
+
+
+def _normalize_text(value: object) -> str:
+    return " ".join(str(value or "").split()).casefold()
+
+
+def _creator_parts(value: object) -> list[str]:
+    text = _normalize_text(value)
+    text = _MORE_SUFFIX.sub("", text)
+    return [part.strip() for part in _CREATOR_SPLIT.split(text) if part.strip()]
+
+
+def _creators_match(sheet_creator: object, gd_creator: object) -> bool:
+    """True when the sheet credit and the in-game creator overlap.
+
+    Sheet cells list collaborators ("Alice, Bob & Carol", "Alice and more")
+    while boomlings stores one uploader account. A shared component is enough;
+    short prefixes are tolerated because Boomlings and the sheets disagree on
+    trailing digits ("nikver" vs "nikver19"). Anything shorter than four
+    characters must match exactly so "A" does not match every creator.
+    """
+    for left in _creator_parts(sheet_creator):
+        for right in _creator_parts(gd_creator):
+            if left == right:
+                return True
+            short, long = (left, right) if len(left) <= len(right) else (right, left)
+            if len(short) >= 4 and short in long:
+                return True
+    return False
+
+
+def _is_exact_demon(level: GDLevel, normalized_name: str) -> bool:
+    try:
+        stars = int(level.stars or 0)
+    except (TypeError, ValueError):
+        return False
+    return stars >= DEMON_STARS and _normalize_text(level.level_name) == normalized_name
+
+
+def fetch_level_id(name: str, creator: str) -> int | None:
+    """Return the id of the one official level matching name + creator.
+
+    Returns None when the search contains no exact-name demon at all.
+    Raises AmbiguousLevelMatch when exact-name candidates exist but zero or
+    several of them match the creator; those rows need a human. Network errors
+    propagate so the caller can skip the row without recording it as
+    "not found".
+    """
+    normalized_name = _normalize_text(name)
+    if not normalized_name:
+        return None
+
+    candidates: dict[int, GDLevel] = {}
+    page = 0
+    while page < MAX_SEARCH_PAGES:
+        result = search_levels_page(
+            query=name,
+            page=page,
+            star=True,
+            raise_on_request_error=True,
+        )
+        for level in result.levels:
+            if not isinstance(level.level_id, int) or level.level_id <= 0:
+                continue
+            if _is_exact_demon(level, normalized_name):
+                candidates[level.level_id] = level
+
+        page_size = result.page_size or len(result.levels) or 1
+        total = result.total or 0
+        if not result.levels or len(result.levels) < page_size:
+            break
+        if total and (page + 1) * page_size >= total:
+            break
+        page += 1
+
+    if not candidates:
+        return None
+
+    matches = [
+        level
+        for level in candidates.values()
+        if _creators_match(creator, level.creator_name)
+    ]
+    if len(matches) == 1:
+        return matches[0].level_id
+    if not matches and len(candidates) == 1:
+        # Credit changes (a new uploader, a removed collaborator) can leave
+        # the sheet without any overlap with the official creator list. A
+        # lone same-name demon is still overwhelmingly likely to be the
+        # right level, and accepting it avoids a manual match for every
+        # such rename.
+        only = next(iter(candidates.values()))
+        logger.warning(
+            f"Unique same-name fallback for {name!r} by {creator!r}: "
+            f"official creator is {only.creator_name!r}"
+        )
+        return only.level_id
+    raise AmbiguousLevelMatch(
+        f"{name!r} by {creator!r}: {len(candidates)} same-name demon(s), "
+        f"{len(matches)} creator match(es)"
+    )
+
 
 def save_metadata_cache(cache: list[dict], cache_dir: str):
     """保存 metadata 缓存到文件"""
@@ -55,12 +158,13 @@ def save_metadata_cache(cache: list[dict], cache_dir: str):
     write_json_atomic(path, cache, indent=4)
     return []
 
+
 def load_metadata_cache(cache_dir: Path):
     """读取 metadata 缓存到文件"""
     path = Path(cache_dir) / CACHE_FILENAME
     if path.exists():
         try:
-            with open(path, encoding='utf-8') as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             logger.warning("Failed to load metadata cache, starting fresh")
@@ -100,62 +204,10 @@ def _prune_unmatched(cache_dir: Path, unmatched_map: dict, resolved_keys: set) -
         ),
     )
 
-# ---------- API 抓取 ----------
-# 原来这里还有第三个参数 `loose: bool = False`，函数体里**从来没读过它**，
-# 而唯一的调用方（下面 enrich 那段）却一直传 True 进来，也就是说
-# 「松匹配」这个开关接上了但根本没实现，代码在说谎。
-# 调用方本来就有兜底（拿不到 online_id 就转去问 gdapi），所以直接把这个
-# 参数删掉，行为不变，只是不再假装支持一个不存在的功能。
-def fetch_level_data(name: str, creator: str) -> dict | None:
-    name = name.replace(" and more","")
-    params = {
-        "query": name,
-        "limit": 100,
-        "filter": "cache_stars = 10",
-    }
 
-    try:
-        resp = http.get(GD_HISTORY_API, params=params, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as e:
-        logger.error(f"API request failed for '{name}' by '{creator}': {type(e).__name__}: {e}")
-        return None
-
-    hits = data.get("hits", [])
-
-    # 只有一个结果直接返回
-    if len(hits) == 1:
-        return hits[0]
-
-    # 尝试按作者名匹配
-    creator_lower = creator.lower()
-    exact_creator_matches = [
-        h for h in hits
-        if creator_lower in (h.get("cache_username", "") or "").lower()
-        or (h.get("cache_username", "") or "").lower() in creator_lower
-    ]
-    if len(exact_creator_matches) == 1:
-        return exact_creator_matches[0]
-
-    # 如果没有结果
-    if len(hits) == 0:
-        logger.info(f"gdhistory: No results found for '{name}' by '{creator}'")
-        return None
-
-    # 过滤出名称匹配的关卡
-    name_normalized = name.strip()
-    hits = [level for level in hits if level.get('cache_level_name', '').strip() == name_normalized]
-
-    if len(hits) == 1:
-        return hits[0]
-
-    logger.info("Multiple levels found, manual selection required")
-    return None
-
-# ---------- 并发队列控制 ----------
 class RateLimiter:
     """简单的间隔控速器"""
+
     def __init__(self, interval: float) -> None:
         self.interval = interval
         self._last = 0.0
@@ -168,6 +220,7 @@ class RateLimiter:
                 time.sleep(self.interval - elapsed)
             self._last = time.time()
 
+
 # ---------- 主功能：为关卡列表填充 ID ----------
 def enrich_levels_with_ids(
     levels: list[dict],
@@ -175,8 +228,8 @@ def enrich_levels_with_ids(
     max_workers: int = MAX_CONCURRENT,
     interval: float = REQUEST_INTERVAL,
 ) -> None:
-    """
-    为 levels 列表中的每个关卡添加 'id' 字段（online_id）。
+    """为 levels 列表中的每个关卡添加 'id' 字段（官方服 level_id）。
+
     该操作直接修改传入的 levels 对象。
 
     levels: 列表，每个元素应包含 'name' 和 'creator' 键。
@@ -219,7 +272,6 @@ def enrich_levels_with_ids(
         return
 
     logger.info(f"Fetching metadata for {len(to_fetch)} levels...")
-
     rate_limiter = RateLimiter(interval)
     lock = Lock()
     new_entries = []
@@ -249,46 +301,31 @@ def enrich_levels_with_ids(
         rate_limiter.wait()
 
         try:
-            data = fetch_level_data(name, creator_raw)
-
-            if data is None or data.get("online_id", None) is None:
-                #尝试使用gdapi
-                # 用插件主目录那份 gdapi。updater/jobs 下原来还有一份 571 行的
-                # 副本，已经和主的分叉了（主的重构成了 parse_server_key_value_pairs
-                # 那套并多了 GDUser），留着只会让 bug 要修两遍，所以删掉了。
-                try:
-                    from ...api.gdapi import search_levels_by_name  # bot 里跑
-                except ImportError:
-                    from gdapi import search_levels_by_name  # 单独跑脚本时
-                levels = search_levels_by_name(name)
-                if not levels:
-                    logger.error(f"Could not find metadata for '{name}' by '{creator_raw}'")
-                    record_unmatched(name, creator_norm, "not-found")
-                    return
-                levels = [level for level in levels if level.stars == 10 and level.level_name.strip().lower() == name.strip().lower()]
-                if len(levels) == 0:
-                    logger.error(f"Could not find metadata for '{name}' by '{creator_raw}'")
-                    record_unmatched(name, creator_norm, "not-found")
-                    return
-                if len(levels) > 1:
-                    logger.error(f"Multiple levels found, manual selection required for '{name}' by '{creator_raw}'")
-                    record_unmatched(name, creator_norm, "ambiguous")
-                    return
-                logger.info(f"fallback to gdapi for '{name}' by '{creator_raw}' successfully")
-                online_id = levels[0].level_id
-            else:
-                online_id = data.get("online_id", None)
-
-            level_obj["id"] = int(online_id)
-            entry = {"name": name, "creator": creator_norm, "id": online_id}
-
-            with lock:
-                cache_map[(name, creator_norm)] = online_id
-                new_entries.append(entry)
-                resolved_keys.add((name, creator_norm))
-
+            level_id = fetch_level_id(name, creator_raw)
+        except AmbiguousLevelMatch as exc:
+            logger.info(f"Multiple same-name candidates: {exc}")
+            record_unmatched(name, creator_norm, "ambiguous")
+            return
         except Exception as e:
-            logger.error(f"Error fetching metadata for '{name}' by '{creator_raw}': {e}")
+            # 网络/格式异常不落盘：多半是瞬时的，下一次跑大概率自愈。
+            logger.error(
+                f"Error fetching metadata for '{name}' by '{creator_raw}': "
+                f"{type(e).__name__}: {e}"
+            )
+            return
+
+        if level_id is None:
+            logger.error(f"Could not find metadata for '{name}' by '{creator_raw}'")
+            record_unmatched(name, creator_norm, "not-found")
+            return
+
+        level_obj["id"] = int(level_id)
+        entry = {"name": name, "creator": creator_norm, "id": level_id}
+
+        with lock:
+            cache_map[(name, creator_norm)] = level_id
+            new_entries.append(entry)
+            resolved_keys.add((name, creator_norm))
 
     # 使用线程池并发
     with ThreadPoolExecutor(max_workers=effective_workers) as executor:

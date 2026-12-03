@@ -105,6 +105,12 @@ def parse_args(text: str) -> RatingsQuery:
 MIN_ID_LEN = 4
 
 
+# GD level ids are far below this; the cap keeps Python 3.10 (which has no
+# int-from-str digit limit) consistent with 3.11+ and rejects the 4300-digit
+# input the tests use.
+MAX_ID_DIGITS = 20
+
+
 def _positive_int(text: str) -> int | None:
     """Parse a positive integer, or None when the text is not one.
 
@@ -113,7 +119,7 @@ def _positive_int(text: str) -> int | None:
     guarded instead of assuming isdigit() implies success. Full-width digits
     stay accepted, as int() has always accepted them.
     """
-    if not text.isdigit():
+    if not text.isdigit() or len(text) > MAX_ID_DIGITS:
         return None
     try:
         number = int(text)

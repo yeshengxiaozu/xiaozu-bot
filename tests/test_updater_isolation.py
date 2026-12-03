@@ -5,7 +5,7 @@
   - 这个文件测的是「更新器出事的时候，bot 还能不能正常跑」。
 
 之所以单独拎出来，是因为更新器是整个程序里最脆的一块 —— 它依赖 7 个外部
-数据源（Google Sheets、GD History API、GitHub raw、boomlings），任何一个
+数据源（Google Sheets、GitHub raw、boomlings），任何一个
 超时、改格式、限流都可能让它挂掉，而它是在 bot 进程里跑的定时任务。
 这里每一条都对应一个「本来可能把 bot 拖垮」的路径。
 

@@ -5,7 +5,21 @@ import functools
 
 from nonebot import get_driver, logger
 
+from xiaozu_bot.utils.http_client import set_forbidden_listener
+
 from .runner import run_all_async
+
+
+def _flag_gd_forbidden(request: str) -> None:
+    # Import lazily: notify pulls in the QQ adapter, and standalone updater
+    # scripts must be able to import this package without a bot.
+    from .notify import flag_gd_forbidden
+
+    flag_gd_forbidden(request)
+
+
+# The HTTP layer calls this from worker threads; it only enqueues.
+set_forbidden_listener(_flag_gd_forbidden)
 
 # GDDL 是独立于主 updater 的后台更新任务。
 #
@@ -313,6 +327,13 @@ def register_gddl_snapshot_refresh_job() -> bool:
     )
 
 
+async def _start_gd_forbidden_watcher() -> None:
+    """Forward boomlings 403 alerts to SUPERUSERS without blocking callers."""
+    from .notify import watch_gd_forbidden
+
+    _create_background_task(watch_gd_forbidden())
+
+
 def _register_daily_update_job_on_startup() -> None:
     """Register the jobs, logging when automatic updates are unavailable.
 
@@ -338,6 +359,7 @@ setup_updater()
 # standalone updater scripts can still import this package safely.
 try:
     get_driver().on_startup(_register_daily_update_job_on_startup)
+    get_driver().on_startup(_start_gd_forbidden_watcher)
 except ValueError:
     logger.warning(
         "[UPDATER] NoneBot is not initialized; skipping scheduler setup "

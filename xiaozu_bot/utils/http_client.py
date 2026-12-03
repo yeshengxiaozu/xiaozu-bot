@@ -60,6 +60,28 @@ _sync_custom_clients: set[httpx.Client] = set()
 _async_clients: dict[int, httpx.AsyncClient] = {}
 _async_client_lock = asyncio.Lock()
 
+# Set by the GD plugin; called from worker threads, so it must only enqueue.
+_forbidden_listener: Callable[[str], None] | None = None
+
+
+def set_forbidden_listener(listener: Callable[[str], None] | None) -> None:
+    """Register a thread-safe callback for a boomlings 403 response."""
+    global _forbidden_listener
+    _forbidden_listener = listener
+
+
+def _notify_forbidden(method: str, url: str, response: httpx.Response) -> None:
+    """Alert on a boomlings 403 (usually a blocked egress node)."""
+    if response.status_code != 403 or "boomlings.com" not in url:
+        return
+    listener = _forbidden_listener
+    if listener is None:
+        return
+    try:
+        listener(f"{method} {url}")
+    except Exception:
+        logger.exception("[http] forbidden listener failed")
+
 
 def _new_sync_client(
     *, verify: str | bool = True, trust_env: bool = True
@@ -156,6 +178,7 @@ def request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
+            _notify_forbidden(method, url, response)
             if response.status_code not in policy.retry_statuses:
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
@@ -204,6 +227,7 @@ async def async_request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
+            _notify_forbidden(method, url, response)
             retry_response = response.status_code in policy.retry_statuses or (
                 retry_if is not None and retry_if(response)
             )

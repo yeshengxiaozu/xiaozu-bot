@@ -201,16 +201,6 @@ def test_no_network_blocks_requests() -> None:
         requests.post("http://www.boomlings.com/database/getGJLevels21.php", timeout=1)
 
 
-def test_no_network_blocks_module_level_session() -> None:
-    """updater/jobs/metadata.py 里那个 import 期就建好的 Session 也拦得住"""
-    metadata = importlib.import_module(
-        "xiaozu_bot.plugins.gdlevelsearch.updater.jobs.metadata"
-    )
-
-    with pytest.raises(NetworkBlocked):
-        metadata.http.get(metadata.GD_HISTORY_API, timeout=1)
-
-
 async def test_no_network_blocks_httpx_async() -> None:
     """httpx 的异步 client 也拦得住（ai 插件和 draw.py 用的就是它）"""
     with pytest.raises(NetworkBlocked):

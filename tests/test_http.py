@@ -15,6 +15,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api.http import (
     async_request,
     request,
 )
+from xiaozu_bot.utils.http_client import set_forbidden_listener
 
 
 class TestRequest:
@@ -224,3 +225,55 @@ class TestRetryPolicy:
         assert 502 in policy.retry_statuses
         assert 503 in policy.retry_statuses
         assert 504 in policy.retry_statuses
+
+class TestForbiddenListener:
+    @pytest.fixture
+    def forbidden_calls(self) -> Any:
+        calls: list[str] = []
+        set_forbidden_listener(calls.append)
+        try:
+            yield calls
+        finally:
+            set_forbidden_listener(None)
+
+    def test_boomlings_403_notifies(
+        self, stub_httpx: Any, forbidden_calls: list[str]
+    ) -> None:
+        url = "http://www.boomlings.com/database/getGJLevels21.php"
+        stub_httpx.post(url, httpx.Response(403))
+
+        response = request("POST", url, timeout=5)
+
+        assert response.status_code == 403
+        assert forbidden_calls == [f"POST {url}"]
+
+    async def test_async_boomlings_403_notifies(
+        self, stub_httpx: Any, forbidden_calls: list[str]
+    ) -> None:
+        url = "http://www.boomlings.com/database/getGJLevels21.php"
+        stub_httpx.post(url, httpx.Response(403))
+
+        response = await async_request("POST", url, timeout=5)
+
+        assert response.status_code == 403
+        assert forbidden_calls == [f"POST {url}"]
+
+    def test_non_boomlings_403_is_ignored(
+        self, stub_httpx: Any, forbidden_calls: list[str]
+    ) -> None:
+        url = "https://example.test/a"
+        stub_httpx.get(url, httpx.Response(403))
+
+        request("GET", url, timeout=5)
+
+        assert forbidden_calls == []
+
+    def test_boomlings_200_is_ignored(
+        self, stub_httpx: Any, forbidden_calls: list[str]
+    ) -> None:
+        url = "http://www.boomlings.com/database/getGJLevels21.php"
+        stub_httpx.post(url, httpx.Response(200, content=b"ok"))
+
+        request("POST", url, timeout=5)
+
+        assert forbidden_calls == []

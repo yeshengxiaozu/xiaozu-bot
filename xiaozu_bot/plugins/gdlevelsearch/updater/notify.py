@@ -1,5 +1,8 @@
 # updater/notify.py
 
+import asyncio
+import queue
+import time
 import traceback
 
 from nonebot import get_bot, logger
@@ -105,3 +108,77 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
             continue
         logger.info(f"[NOTIFY] error sent to {admin}")
         return
+
+# ---------------------------------------------------------------------------
+# GD API 403 (usually a blocked egress node)
+# ---------------------------------------------------------------------------
+# The HTTP layer calls flag_gd_forbidden() from worker threads. Keep that path
+# lock-free: the watcher task is the only consumer and does the sending.
+_forbidden_queue: queue.Queue[str] = queue.Queue(maxsize=1)
+_last_forbidden_alert = 0.0
+FORBIDDEN_ALERT_COOLDOWN = 10 * 60
+
+
+def flag_gd_forbidden(request: str) -> None:
+    """Enqueue one boomlings 403 without blocking the requesting thread."""
+    logger.error(f"[NOTIFY] GD API 403: {request}")
+    try:
+        _forbidden_queue.put_nowait(request)
+    except queue.Full:
+        # Keep the newest request; the old one is already stale.
+        try:
+            _forbidden_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            _forbidden_queue.put_nowait(request)
+        except queue.Full:
+            pass
+
+
+async def _send_forbidden_alert(request: str) -> bool:
+    """Send the 403 alert to SUPERUSERS. Returns False when nobody was told."""
+    msg = (
+        "🚨 GD API 403\n\n"
+        f"请求: {request}\n\n"
+        "这通常是被 Cloudflare / 节点风控了。换节点后重试；"
+        "在恢复之前，依赖 GD 官方接口的搜索和 metadata 匹配都会失败。"
+    )
+    try:
+        bot = get_bot()
+    except Exception:
+        logger.error(f"[NOTIFY] 没有可用的 bot，GD API 403 只能写进日志：{request}")
+        return False
+
+    admins = [str(admin) for admin in bot.config.superusers]
+    if not admins:
+        logger.error(f"[NOTIFY] 没有配置 SUPERUSERS，GD API 403 只能写进日志：{request}")
+        return False
+
+    for admin in admins:
+        try:
+            await send_private(
+                bot, _private_target(admin, qq=isinstance(bot, QQBot)), msg
+            )
+        except Exception:
+            logger.exception(f"[NOTIFY] 发给 {admin} 失败，GD API 403 通知写进日志")
+            continue
+        logger.info(f"[NOTIFY] GD API 403 alert sent to {admin}")
+        return True
+    return False
+
+
+async def watch_gd_forbidden() -> None:
+    """Consume 403 notifications and forward at most one per cooldown window."""
+    global _last_forbidden_alert
+    while True:
+        request = await asyncio.to_thread(_forbidden_queue.get)
+        now = time.monotonic()
+        if now - _last_forbidden_alert < FORBIDDEN_ALERT_COOLDOWN:
+            logger.warning("[NOTIFY] duplicate GD API 403 ignored")
+            continue
+        _last_forbidden_alert = now
+        try:
+            await _send_forbidden_alert(request)
+        except Exception:
+            logger.exception("[NOTIFY] 发送 GD API 403 通知失败")

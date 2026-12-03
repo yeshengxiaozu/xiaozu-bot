@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import queue
 import threading
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import httpx
 import pytest
 import requests
 
@@ -3445,103 +3445,164 @@ class TestRateLimiter:
         assert clock.slept == []
 
 
-class FakeHttp:
-    """替换 metadata 模块级那个 requests.Session。"""
+class FakeSearchPage:
+    """Minimal stand-in for gdapi.SearchPage."""
 
-    def __init__(self, result: Any) -> None:
-        self.result = result
-        self.calls: list[dict] = []
-
-    def get(self, url: str, **kwargs: Any) -> Any:
-        self.calls.append({"url": url, **kwargs})
-        if isinstance(self.result, BaseException):
-            raise self.result
-        return self.result
+    def __init__(self, levels: list[Any], total: int | None = None, page_size: int = 10) -> None:
+        self.levels = levels
+        self.total = len(levels) if total is None else total
+        self.page_size = page_size
 
 
-class TestFetchLevelData:
-    def _resp(self, make_response: Any, hits: list) -> Any:
-        return make_response(200, json_data={"hits": hits})
+def _gd_level(
+    level_id: int, name: str, creator: str | None, stars: int = 10
+) -> Any:
+    return SimpleNamespace(
+        level_id=level_id,
+        level_name=name,
+        creator_name=creator,
+        stars=stars,
+    )
 
-    def test_只有一条结果直接返回(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
+
+class TestFetchLevelId:
+    def test_same_name_creator_picks_the_right_level(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        hit = {"online_id": 1, "cache_username": "Whoever", "cache_level_name": "Null"}
-        http = FakeHttp(self._resp(make_response, [hit]))
-        monkeypatch.setattr(metadata, "http", http)
-
-        assert metadata.fetch_level_data("Null", "Someone") is hit
-        assert http.calls[0]["params"] == {
-            "query": "Null",
-            "limit": 100,
-            "filter": "cache_stars = 10",
-        }
-
-    def test_查询名去掉_and_more(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
-    ) -> None:
-        http = FakeHttp(self._resp(make_response, [{"online_id": 1}]))
-        monkeypatch.setattr(metadata, "http", http)
-
-        metadata.fetch_level_data("Null and more", "Someone")
-        assert http.calls[0]["params"]["query"] == "Null"
-
-    def test_按作者名唯一匹配(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
-    ) -> None:
-        hits = [
-            {"online_id": 1, "cache_username": "Alice", "cache_level_name": "Null"},
-            {"online_id": 2, "cache_username": "Bob", "cache_level_name": "Null"},
-        ]
-        monkeypatch.setattr(metadata, "http", FakeHttp(self._resp(make_response, hits)))
-
-        assert metadata.fetch_level_data("Null", "Bob")["online_id"] == 2
-
-    def test_作者匹配不出来就按关卡名精确过滤(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
-    ) -> None:
-        hits = [
-            {"online_id": 1, "cache_username": "Alice", "cache_level_name": "Null"},
-            {"online_id": 2, "cache_username": "Bob", "cache_level_name": "Null 2"},
-        ]
-        monkeypatch.setattr(metadata, "http", FakeHttp(self._resp(make_response, hits)))
-
-        assert metadata.fetch_level_data("Null", "Zed")["online_id"] == 1
-
-    def test_过滤完还剩多条就放弃(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
-    ) -> None:
-        hits = [
-            {"online_id": 1, "cache_username": "Alice", "cache_level_name": "Null"},
-            {"online_id": 2, "cache_username": "Bob", "cache_level_name": "Null"},
-        ]
-        monkeypatch.setattr(metadata, "http", FakeHttp(self._resp(make_response, hits)))
-
-        assert metadata.fetch_level_data("Null", "Zed") is None
-
-    def test_一条结果都没有返回_None(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
-    ) -> None:
-        monkeypatch.setattr(metadata, "http", FakeHttp(self._resp(make_response, [])))
-        assert metadata.fetch_level_data("Null", "Someone") is None
-
-    def test_超时被吞成_None(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            metadata, "http", FakeHttp(httpx.TimeoutException("timed out"))
+        page = FakeSearchPage(
+            [_gd_level(1, "Null", "Alice"), _gd_level(2, "Null", "Bob")]
         )
-        assert metadata.fetch_level_data("Null", "Someone") is None
+        calls: list[dict] = []
 
-    def test_连接失败被吞成_None(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(
-            metadata, "http", FakeHttp(httpx.ConnectError("no route"))
-        )
-        assert metadata.fetch_level_data("Null", "Someone") is None
+        def fake_search(**kwargs: Any) -> FakeSearchPage:
+            calls.append(kwargs)
+            return page
 
-    def test_HTTP_错误被吞成_None(
-        self, monkeypatch: pytest.MonkeyPatch, make_response: Any
+        monkeypatch.setattr(metadata, "search_levels_page", fake_search)
+
+        assert metadata.fetch_level_id("Null", "Bob") == 2
+        assert calls[0]["query"] == "Null"
+        assert calls[0]["page"] == 0
+        assert calls[0]["star"] is True
+
+    def test_collab_creator_component_matches(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(metadata, "http", FakeHttp(make_response(500)))
-        assert metadata.fetch_level_data("Null", "Someone") is None
+        monkeypatch.setattr(
+            metadata,
+            "search_levels_page",
+            lambda **kwargs: FakeSearchPage([_gd_level(1, "Null", "Bob")]),
+        )
+
+        assert metadata.fetch_level_id("Null", "Alice, Bob & Carol") == 1
+
+    def test_and_more_suffix_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            metadata,
+            "search_levels_page",
+            lambda **kwargs: FakeSearchPage([_gd_level(1, "Null", "Alice")]),
+        )
+
+        assert metadata.fetch_level_id("Null", "Alice and more") == 1
+
+    def test_short_creator_prefix_matches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Boomlings sometimes carries a longer account name than the sheet."""
+        monkeypatch.setattr(
+            metadata,
+            "search_levels_page",
+            lambda **kwargs: FakeSearchPage([_gd_level(1, "Null", "nikver19")]),
+        )
+
+        assert metadata.fetch_level_id("Null", "nikver") == 1
+
+    def test_same_name_without_creator_match_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = FakeSearchPage(
+            [_gd_level(1, "Null", "Alice"), _gd_level(2, "Null", "Bob")]
+        )
+        monkeypatch.setattr(metadata, "search_levels_page", lambda **kwargs: page)
+
+        with pytest.raises(metadata.AmbiguousLevelMatch):
+            metadata.fetch_level_id("Null", "Zed")
+
+    def test_single_same_name_is_accepted_without_creator_match(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A lone same-name level is accepted even when the credit changed.
+
+        GD is the authoritative source and every rated list level is in it, so
+        a single exact-name hit is almost always the right level. Requiring a
+        creator match here would send every renamed credit to manual matching.
+        """
+        monkeypatch.setattr(
+            metadata,
+            "search_levels_page",
+            lambda **kwargs: FakeSearchPage([_gd_level(79548377, "Mariana", "ArtsiBurn")]),
+        )
+
+        assert metadata.fetch_level_id("Mariana", "bv57") == 79548377
+
+    def test_multiple_same_names_without_creator_match_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Two same-name demons and no creator match must not be guessed."""
+        page = FakeSearchPage(
+            [
+                _gd_level(79548377, "Mariana", "ArtsiBurn"),
+                _gd_level(144448963, "Mariana", "bv57"),
+            ]
+        )
+        monkeypatch.setattr(metadata, "search_levels_page", lambda **kwargs: page)
+
+        with pytest.raises(metadata.AmbiguousLevelMatch):
+            metadata.fetch_level_id("Mariana", "somebody else")
+
+    def test_non_exact_name_and_non_demon_are_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        page = FakeSearchPage(
+            [_gd_level(1, "Null 2", "Alice"), _gd_level(2, "Null", "Alice", stars=5)]
+        )
+        monkeypatch.setattr(metadata, "search_levels_page", lambda **kwargs: page)
+
+        assert metadata.fetch_level_id("Null", "Alice") is None
+
+    def test_second_page_is_searched(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = FakeSearchPage(
+            [_gd_level(i, f"Other {i}", "Alice") for i in range(10)],
+            total=20,
+        )
+        second = FakeSearchPage([_gd_level(99, "Null", "Bob")], total=20)
+
+        def fake_search(**kwargs: Any) -> FakeSearchPage:
+            return first if kwargs["page"] == 0 else second
+
+        monkeypatch.setattr(metadata, "search_levels_page", fake_search)
+
+        assert metadata.fetch_level_id("Null", "Bob") == 99
+
+    def test_search_error_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def boom(**kwargs: Any) -> Any:
+            raise gdapi.GDAPIUnavailable("down")
+
+        monkeypatch.setattr(metadata, "search_levels_page", boom)
+
+        with pytest.raises(gdapi.GDAPIUnavailable):
+            metadata.fetch_level_id("Null", "Alice")
+
+    def test_no_candidates_is_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            metadata, "search_levels_page", lambda **kwargs: FakeSearchPage([])
+        )
+
+        assert metadata.fetch_level_id("Null", "Alice") is None
 
 
 class TestEnrichLevelsWithIds:
@@ -3552,7 +3613,7 @@ class TestEnrichLevelsWithIds:
         maximum = 0
         lock = threading.Lock()
 
-        def fetch(name: str, creator: str) -> dict[str, int]:
+        def fetch(name: str, creator: str) -> int:
             nonlocal active, maximum
             with lock:
                 active += 1
@@ -3560,9 +3621,9 @@ class TestEnrichLevelsWithIds:
             threading.Event().wait(0.03)
             with lock:
                 active -= 1
-            return {"online_id": int(name)}
+            return int(name)
 
-        monkeypatch.setattr(metadata, "fetch_level_data", fetch)
+        monkeypatch.setattr(metadata, "fetch_level_id", fetch)
         levels = [{"name": str(i), "creator": "Someone"} for i in range(8)]
 
         metadata.enrich_levels_with_ids(
@@ -3580,7 +3641,7 @@ class TestEnrichLevelsWithIds:
         )
         called: list[str] = []
         monkeypatch.setattr(
-            metadata, "fetch_level_data", lambda *a, **k: called.append("x")
+            metadata, "fetch_level_id", lambda *a, **k: called.append("x")
         )
 
         levels = [{"name": "Null", "creator": "  Someone  "}]
@@ -3592,9 +3653,7 @@ class TestEnrichLevelsWithIds:
     def test_没缓存就去抓并写回缓存(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(
-            metadata, "fetch_level_data", lambda name, creator, loose=False: {"online_id": 999}
-        )
+        monkeypatch.setattr(metadata, "fetch_level_id", lambda name, creator: 999)
 
         levels = [{"name": "Null", "creator": "A & B"}]
         metadata.enrich_levels_with_ids(
@@ -3606,65 +3665,15 @@ class TestEnrichLevelsWithIds:
             {"name": "Null", "creator": "a and b", "id": 999}
         ]
 
-    def test_抓不到_id_时退回_gdapi(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            metadata, "fetch_level_data", lambda name, creator, loose=False: None
-        )
-        fake_level = SimpleNamespace(stars=10, level_name="Null", level_id=777)
-        monkeypatch.setattr(gdapi, "search_levels_by_name", lambda name: [fake_level])
-
-        levels = [{"name": "Null", "creator": "Someone"}]
-        metadata.enrich_levels_with_ids(
-            levels, cache_dir=tmp_path, max_workers=1, interval=0
-        )
-
-        assert levels[0]["id"] == 777
-
-    def test_gdapi_也匹配不上时该关卡没有_id(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            metadata, "fetch_level_data", lambda name, creator, loose=False: None
-        )
-        monkeypatch.setattr(gdapi, "search_levels_by_name", lambda name: [])
-
-        levels = [{"name": "Null", "creator": "Someone"}]
-        metadata.enrich_levels_with_ids(
-            levels, cache_dir=tmp_path, max_workers=1, interval=0
-        )
-
-        assert "id" not in levels[0]
-        assert metadata.load_metadata_cache(tmp_path) == []
-
-    def test_gdapi_返回多条时也放弃(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(
-            metadata, "fetch_level_data", lambda name, creator, loose=False: None
-        )
-        two = [
-            SimpleNamespace(stars=10, level_name="Null", level_id=1),
-            SimpleNamespace(stars=10, level_name="null", level_id=2),
-        ]
-        monkeypatch.setattr(gdapi, "search_levels_by_name", lambda name: two)
-
-        levels = [{"name": "Null", "creator": "Someone"}]
-        metadata.enrich_levels_with_ids(
-            levels, cache_dir=tmp_path, max_workers=1, interval=0
-        )
-        assert "id" not in levels[0]
-
     def test_单个关卡抓取抛异常不影响整体(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        def flaky(name: str, creator: str, loose: bool = False) -> dict:
+        def flaky(name: str, creator: str) -> int:
             if name == "Bad":
                 raise RuntimeError("boom")
-            return {"online_id": 1}
+            return 1
 
-        monkeypatch.setattr(metadata, "fetch_level_data", flaky)
+        monkeypatch.setattr(metadata, "fetch_level_id", flaky)
 
         levels = [{"name": "Bad", "creator": "X"}, {"name": "Good", "creator": "Y"}]
         metadata.enrich_levels_with_ids(
@@ -3679,11 +3688,11 @@ class TestEnrichLevelsWithIds:
     ) -> None:
         calls: list[str] = []
 
-        def counting(name: str, creator: str, loose: bool = False) -> dict:
+        def counting(name: str, creator: str) -> int:
             calls.append(name)
-            return {"online_id": 5}
+            return 5
 
-        monkeypatch.setattr(metadata, "fetch_level_data", counting)
+        monkeypatch.setattr(metadata, "fetch_level_id", counting)
 
         levels = [
             {"name": "Null", "creator": "Someone"},
@@ -3933,6 +3942,27 @@ class TestNotify:
         assert "Traceback (most recent call last)" in msg
         assert "test_在_except_里调用时带上真实_traceback" in msg
 
+    async def test_gd_403_私聊提醒换节点(self, notify_env: Any) -> None:
+        ok = await notify._send_forbidden_alert(
+            "POST http://www.boomlings.com/database/getGJLevels21.php"
+        )
+
+        assert ok is True
+        msg = notify_env.calls[0][1]["message"]
+        assert "403" in msg
+        assert "换节点" in msg
+
+    def test_gd_403_队列只保留最新请求(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fresh = queue.Queue(maxsize=1)
+        monkeypatch.setattr(notify, "_forbidden_queue", fresh)
+
+        notify.flag_gd_forbidden("first")
+        notify.flag_gd_forbidden("second")
+
+        assert fresh.get_nowait() == "second"
+
 
 # ==========================================================================
 # updater/__init__.py —— 每日任务入口
@@ -4175,17 +4205,21 @@ class TestMetadataUnmatched:
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
     @staticmethod
-    def _entries(levels: list[dict], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                 fetch_data: Any, fallback: Any) -> None:
-        monkeypatch.setattr(metadata, "fetch_level_data", fetch_data)
-        monkeypatch.setattr(gdapi, "search_levels_by_name", fallback)
+    def _entries(
+        levels: list[dict],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fetch: Any,
+    ) -> None:
+        monkeypatch.setattr(metadata, "fetch_level_id", fetch)
         metadata.enrich_levels_with_ids(levels, tmp_path, max_workers=2, interval=0)
 
-    def test_not_found_records_unmatched(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """gdapi 兜底也 0 条 -> 清单记 not-found，关卡没有 id。"""
+    def test_not_found_records_unmatched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """官方搜索里没有同名 demon -> 记 not-found，关卡没有 id。"""
         levels = [{"name": "X", "creator": "Alice"}]
-        self._entries(levels, tmp_path, monkeypatch,
-                      fetch_data=lambda n, c: None, fallback=lambda n: [])
+        self._entries(levels, tmp_path, monkeypatch, fetch=lambda n, c: None)
         assert "id" not in levels[0]
         entry = self._unmatched(tmp_path)[0]
         assert entry["name"] == "X"
@@ -4193,36 +4227,38 @@ class TestMetadataUnmatched:
         assert entry["reason"] == "not-found"
         assert "added_at" in entry
 
-    def test_ambiguous_records_unmatched(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """gdapi 兜底多条 -> 记 ambiguous，等人工选择。"""
-        hits = [
-            SimpleNamespace(stars=10, level_name="X", level_id=1),
-            SimpleNamespace(stars=10, level_name="X", level_id=2),
-        ]
+    def test_ambiguous_records_unmatched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """同名候选有多个、作者选不出唯一 -> 记 ambiguous，等人工选择。"""
+        def ambiguous(name: str, creator: str) -> int:
+            raise metadata.AmbiguousLevelMatch("two candidates")
+
         levels = [{"name": "X", "creator": "Bob"}]
-        self._entries(levels, tmp_path, monkeypatch,
-                      fetch_data=lambda n, c: None, fallback=lambda n: hits)
+        self._entries(levels, tmp_path, monkeypatch, fetch=ambiguous)
         assert "id" not in levels[0]
         entry = self._unmatched(tmp_path)[0]
         assert entry["name"] == "X" and entry["creator"] == "bob"
         assert entry["reason"] == "ambiguous"
 
-    def test_outer_exception_is_not_recorded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_outer_exception_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """网络/其他异常不落盘：多半是瞬时问题，下次跑大概率自愈。"""
         def boom(name: str, creator: str) -> Any:
             raise RuntimeError("network down")
 
         levels = [{"name": "X", "creator": "Alice"}]
-        self._entries(levels, tmp_path, monkeypatch,
-                      fetch_data=boom, fallback=lambda n: [])
+        self._entries(levels, tmp_path, monkeypatch, fetch=boom)
         assert "id" not in levels[0]
         assert self._unmatched(tmp_path) == []
 
-    def test_success_fetch_does_not_record_unmatched(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_success_fetch_does_not_record_unmatched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """抓取成功：关卡有 id，清单不新增条目，metadata 缓存照常扩展。"""
         levels = [{"name": "X", "creator": "Alice"}]
-        self._entries(levels, tmp_path, monkeypatch,
-                      fetch_data=lambda n, c: {"online_id": 123}, fallback=None)
+        self._entries(levels, tmp_path, monkeypatch, fetch=lambda n, c: 123)
         assert levels[0]["id"] == 123
         assert self._unmatched(tmp_path) == []
         cache = json.loads((tmp_path / "metadata.json").read_text(encoding="utf-8"))
