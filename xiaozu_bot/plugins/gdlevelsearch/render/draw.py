@@ -189,8 +189,9 @@ CARD_BG_COLOR = (28, 28, 28, 220)
 RIGHT_BG_SPACING = 20
 
 # ---------- 配置 ----------
-# Append instead of overwrite: the user may already route other hosts through
-# NO_PROXY, and replacing the whole variable silently breaks their setup.
+# Keep the QQ websocket and other plain clients off the system SOCKS proxy.
+# http_client captures the system proxy before this module sets NO_PROXY and
+# passes it explicitly, so HTTP requests still use Clash.
 _no_proxy = os.environ.get("NO_PROXY", "")
 os.environ["NO_PROXY"] = ",".join(
     filter(None, [_no_proxy, "history.geometrydash.eu,geometrydash.eu"])

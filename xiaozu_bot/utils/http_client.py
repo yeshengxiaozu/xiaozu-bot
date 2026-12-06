@@ -15,9 +15,27 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.request import getproxies
 
 import httpx
 from nonebot import logger
+
+
+def _detect_system_proxy() -> str | None:
+    """Capture the system proxy before draw.py adds NO_PROXY.
+
+    On macOS, urllib.getproxies() returns only the bypass list once NO_PROXY
+    is set, dropping the system HTTP/SOCKS proxy entirely. Keeping the value
+    here lets httpx use Clash explicitly instead of silently going direct.
+    """
+    try:
+        proxies = getproxies()
+    except Exception:
+        return None
+    return proxies.get("https") or proxies.get("http") or None
+
+
+_SYSTEM_PROXY = _detect_system_proxy()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -86,12 +104,14 @@ def _notify_forbidden(method: str, url: str, response: httpx.Response) -> None:
 def _new_sync_client(
     *, verify: str | bool = True, trust_env: bool = True
 ) -> httpx.Client:
+    proxy = _SYSTEM_PROXY if trust_env else None
     return httpx.Client(
+        proxy=proxy,
         verify=verify,
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
         limits=_CLIENT_LIMITS,
-        trust_env=trust_env,
+        trust_env=False if proxy else trust_env,
     )
 
 
@@ -111,11 +131,15 @@ async def _get_async_client() -> httpx.AsyncClient:
         async with _async_client_lock:
             client = _async_clients.get(loop_id)
             if client is None:
-                client = httpx.AsyncClient(
-                    headers={"User-Agent": USER_AGENT},
-                    follow_redirects=True,
-                    limits=_CLIENT_LIMITS,
-                )
+                kwargs: dict[str, Any] = {
+                    "headers": {"User-Agent": USER_AGENT},
+                    "follow_redirects": True,
+                    "limits": _CLIENT_LIMITS,
+                }
+                if _SYSTEM_PROXY:
+                    kwargs["proxy"] = _SYSTEM_PROXY
+                    kwargs["trust_env"] = False
+                client = httpx.AsyncClient(**kwargs)
                 _async_clients[loop_id] = client
     return client
 
