@@ -279,6 +279,55 @@ class TestFindMetadataDuplicates:
 
         assert refs == {0: ["nlw"]}
 
+    def test_unreferenced_entry_lists_same_name_siblings(
+        self,
+        duplicates: types.ModuleType,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """Same-name siblings should be printed with refs for in-place comparison."""
+        metadata, data_dir = self._setup(
+            tmp_path,
+            {
+                "nlw_levels.json": [{"name": "Twin", "creator": "alice", "id": 7}],
+                "ids_levels.json": [],
+                "lw_levels.json": [],
+                "hds_levels.json": [],
+                "idl.json": [],
+            },
+        )
+        _write_json(
+            metadata,
+            [
+                {"name": "Twin", "creator": "alice", "id": 7},
+                {"name": "Twin", "creator": "bob", "id": 7},
+            ],
+        )
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "find_metadata_duplicates.py",
+                "--path",
+                str(metadata),
+                "--data-dir",
+                str(data_dir),
+            ],
+        )
+
+        duplicates.main()
+
+        out = capsys.readouterr().out
+        assert "[同名2组]" in out
+        sibling_lines = [line for line in out.splitlines() if "-> [0]" in line]
+        assert sibling_lines
+        assert "id=7" in sibling_lines[0]
+        assert "by alice" in sibling_lines[0]
+        assert "引用: nlw" in sibling_lines[0]
+        assert "[同id]" in sibling_lines[0]
+        assert not [line for line in out.splitlines() if "-> [1]" in line]
+
 
 # ===========================================================================
 # scripts/audit_creator_names.py

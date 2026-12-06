@@ -19,6 +19,10 @@ lw_levels.json / hds_levels.json / idl.json（.staging 优先，其次 data/）�
 方便对照原文件定位。「无引用」条目 = 当前没有任何数据源在用的缓存，
 是最优先的人工删除候选；空 name 条目（id 0 占位符等）是预期行为，不列出。
 
+Unreferenced entries in a same-name group also list their siblings with
+index/id/creator/reference, so the group can be judged without jumping to
+the duplicate sections below.
+
 --prune 会删除全部「无引用」条目（不影响空 name 条目），删除前先在
 同目录生成 metadata.json.bak 备份；写回格式与原文件一致（indent=4、
 非 ASCII 原样、CRLF、原子替换），和 getmetadata 的写盘方式相同。
@@ -220,6 +224,40 @@ def format_refs(
     return "无引用" if coverage_complete else "未覆盖（有数据源缺失）"
 
 
+def format_sibling_entry(
+    index: int,
+    entry: Entry,
+    refs: dict[int, list[str]],
+    coverage_complete: bool,
+) -> str:
+    """Format one same-name sibling as a compact one-line summary."""
+    creator = str(entry.get("creator", "")).replace("\n", " ")
+    return (
+        f"[{index}]  id={entry.get('id')}  (by {creator})"
+        f"  引用: {format_refs(refs, index, coverage_complete)}"
+    )
+
+
+def print_same_name_siblings(
+    items: Group,
+    current_index: int,
+    refs: dict[int, list[str]],
+    coverage_complete: bool,
+) -> None:
+    """List the other entries in the group to judge the current entry in place."""
+    current_id = next(
+        entry.get("id") for index, entry in items if index == current_index
+    )
+    siblings = [(index, entry) for index, entry in items if index != current_index]
+    siblings.sort(
+        key=lambda pair: (pair[0] not in refs, int(pair[1].get("id") or 0))
+    )
+    for index, entry in siblings:
+        same_id = "  [同id]" if entry.get("id") == current_id else ""
+        summary = format_sibling_entry(index, entry, refs, coverage_complete)
+        print(f"      -> {summary}{same_id}")
+
+
 def print_entries(
     items: Group, refs: dict[int, list[str]], coverage_complete: bool = True
 ) -> None:
@@ -386,11 +424,13 @@ def main() -> None:
     if not coverage_complete:
         print("   （有数据源缺失，这些条目只能算「未覆盖」，不能直接当无引用删）")
     for index, entry in unreferenced[:shown]:
-        key = name_key(entry)
-        marker = f"  [同名{len(groups[key])}组]" if len(groups[key]) > 1 else ""
+        group = groups[name_key(entry)]
+        marker = f"  [同名{len(group)}组]" if len(group) > 1 else ""
         name = str(entry.get("name", "")).replace("\n", " ")
         creator = str(entry.get("creator", "")).replace("\n", " ")
         print(f"  [{index}]  id={entry.get('id')}  \"{name}\"  (by {creator}){marker}")
+        if len(group) > 1:
+            print_same_name_siblings(group, index, refs, coverage_complete)
     if shown < len(unreferenced):
         print(f"  ... 其余 {len(unreferenced) - shown} 条未列出（--limit）")
     print()
