@@ -220,6 +220,9 @@ class TestSheetsProxy:
         )
 
         assert captured["mode"] == googlesheetapi.TransportMode.PROXY_ONLY
+        # 429 must reach googleapiclient so _execute can apply its 60s quota
+        # backoff; the shared HTTP client only retries transport failures here.
+        assert captured["policy"].retry_statuses == frozenset()
         assert captured["headers"] == {"Accept": "application/json"}
         assert response.status == 200
         assert response.reason == "OK"

@@ -9,12 +9,20 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from nonebot import logger
 
-from xiaozu_bot.utils.http_client import TransportMode
+from xiaozu_bot.utils.http_client import (
+    RetryPolicy,
+    ServiceUnavailable,
+    TransportMode,
+)
 from xiaozu_bot.utils.http_client import request as http_request
 
 _SHEETS_EXECUTE_SEMAPHORE = Semaphore(1)
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _SHEETS_TIMEOUT = 30
+# The Sheets layer already waits 60s for 429s in _execute. Letting the shared
+# HTTP client retry those statuses first would burn that quota window and then
+# raise a generic ServiceUnavailable that _execute could not classify.
+_SHEETS_HTTP_POLICY = RetryPolicy(retry_statuses=frozenset())
 
 
 class _SheetsResponse(dict):
@@ -54,6 +62,7 @@ class _SheetsHttp:
             headers=dict(headers or {}),
             content=content,
             mode=TransportMode.PROXY_ONLY,
+            policy=_SHEETS_HTTP_POLICY,
         )
         return (
             _SheetsResponse(
@@ -106,7 +115,9 @@ def _execute(request: Callable[[], Any], *, label: str = "Sheets request") -> An
                 raise
             logger.info(f"[Sheets] waiting {wait}s before retry: {label}")
             time.sleep(wait)
-        except (TimeoutError, ConnectionError) as error:
+        except (TimeoutError, ConnectionError, ServiceUnavailable) as error:
+            # http_client has exhausted its transport budget; retry at this
+            # layer instead of dropping the whole Sheet job.
             logger.warning(
                 f"[Sheets] transient error {type(error).__name__}; retry "
                 f"{attempt + 1}/{max_tries}: {label}"

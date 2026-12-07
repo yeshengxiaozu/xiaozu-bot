@@ -50,6 +50,22 @@ class TestRequest:
 
         assert len(stub_requests.calls) == 3
 
+    def test_error_message_redacts_api_key(
+        self, stub_requests: Any, make_response: Any
+    ) -> None:
+        stub_requests.get("https://example.test/a", make_response(429))
+
+        with pytest.raises(ServiceUnavailable) as caught:
+            request(
+                "GET",
+                "https://example.test/a?key=SECRET123&x=1",
+                timeout=5,
+                policy=RetryPolicy(backoff=0),
+            )
+
+        assert "SECRET123" not in str(caught.value)
+        assert "key=REDACTED" in str(caught.value)
+
     def test_non_retryable_status_returns_immediately(
         self, stub_requests: Any, make_response: Any
     ) -> None:

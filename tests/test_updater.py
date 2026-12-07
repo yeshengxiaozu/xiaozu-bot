@@ -48,6 +48,7 @@ from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     sfh,
     tpl,
 )
+from xiaozu_bot.utils.http_client import ServiceUnavailable
 
 pytestmark = pytest.mark.updater
 
@@ -2828,6 +2829,24 @@ class TestSheetExecute:
         assert results == ["ok", "ok"]
         assert maximum == 1
 
+    def test_sheet_execute_retries_transport_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sleeps: list[float] = []
+        attempts = 0
+        monkeypatch.setattr(googlesheetapi.time, "sleep", sleeps.append)
+
+        def request() -> str:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ServiceUnavailable("transport down")
+            return "ok"
+
+        assert googlesheetapi._execute(request) == "ok"
+        assert attempts == 2
+        assert sleeps == [2]
+
 
 class TestSheetAPI:
     def test_get_service_优先读环境变量(
@@ -3985,6 +4004,18 @@ class TestNotify:
         # 带的是真 traceback：抛出点那一帧在里面（不认分隔行怎么写）
         assert "Traceback (most recent call last)" in msg
         assert "test_在_except_里调用时带上真实_traceback" in msg
+
+    async def test_except_外调用时也带上异常链(
+        self, notify_env: Any
+    ) -> None:
+        err = RuntimeError("GET https://example.test failed")
+        err.__cause__ = ValueError("HTTP 429")
+
+        await notify.report_error("t", err)
+
+        msg = notify_env.calls[0][1]["message"]
+        assert "NoneType: None" not in msg
+        assert "HTTP 429" in msg
 
     async def test_gd_403_私聊提醒换节点(self, notify_env: Any) -> None:
         ok = await notify._send_forbidden_alert(

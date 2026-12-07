@@ -51,6 +51,10 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
 
     # ---- traceback ----
     tb = traceback.format_exc()
+    if tb.strip() == "NoneType: None":
+        # Partial failures report a reconstructed error outside except; keep
+        # its cause chain so a 429 does not arrive as a bare "NoneType: None".
+        tb = "".join(traceback.format_exception(type(err), err, err.__traceback__))
 
     # ---- context ----
     context_str = ""

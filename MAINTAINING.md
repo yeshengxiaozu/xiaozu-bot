@@ -501,6 +501,7 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 | `render/draw.py` | enjoyment 0 分被当成缺值，卡片显示 `Enj: N/A`；双人 0 分连 `(2p)` 一起丢 | 判 `is not None`；单人 0、双人 0、缺值三种情况都有测试 |
 | `jobs/platbatch.py` | 表格解析把缺 ID 的格子写成空串，只有 `None` 算「没有 ID」，多个空 ID 变体挤在 `""` 键上互相覆盖 | 合并边界统一 `strip()` 后把空串当缺失，派生阶段仍能从主关继承 ID |
 | `api/gddlapi.py` / `jobs/googlesheetapi.py` | 两个第三方 key 是源码字面量（旧报告里也抄了一份） | 只读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`；GDDL 读接口实测免鉴权，没 key 就不发 Authorization 头（也不打 warning），Sheets 缺 key 直接报错。`tests/test_audit_scripts.py` 会扫整棵树，防止再抄回来 |
+| `jobs/googlesheetapi.py` / `utils/http_client.py` | 共享 HTTP 层先对 429 做 3 次短退避再抛 `ServiceUnavailable`，Sheets 层原本的 60s 配额退避接不到，03:00 一个 429 就把 nlw 判失败 | Sheets 请求关掉 HTTP 层 status retry，让 googleapiclient 抛 `HttpError`；连接类失败由 Sheets 层继续退避。日志和上报里的 `key=` 统一遮蔽 |
 | `scripts/check_gddl_difficulties.py` | 按详情接口的 `ID` / `Meta.Difficulty` 读搜索快照，正常记录全部变成 `<not found>` | 读 `id` / `difficulty`；快照读不出记录时报「格式不对」并退出 2，不和「难度不一致」混在一起 |
 | `scripts/find_metadata_duplicates.py` | 五个数据源缺一个就在引用分析里 KeyError；`--prune` 在同条件下也可能删掉仍在用的条目 | 只遍历真正加载到的来源，报告里写明「未覆盖」；`--prune` 要求五源齐全，否则中止且不写任何文件 |
 | `scripts/audit_creator_names.py` | 先用全库姓名集合放行，两个真实作者对调也查不出来 | 先和**这一关**的 `publisherName` 比；只有快照里没有这一关时才退回全局姓名集合 |

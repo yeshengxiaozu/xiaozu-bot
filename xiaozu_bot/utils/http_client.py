@@ -10,6 +10,7 @@ module exists to avoid.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -114,7 +115,7 @@ def _transport_plan(url: str, mode: str) -> tuple[bool, ...]:
         logger.warning(
             "[http] proxy-only request but no system proxy is configured; "
             "falling back to direct: %s",
-            url,
+            safe_url(url),
         )
         return (False,)
     if mode == TransportMode.DIRECT_ONLY:
@@ -139,6 +140,16 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/151.0.0.0 Safari/537.36"
 )
+_SECRET_QUERY = re.compile(
+    r"([?&](?:key|api[_-]?key|token|access_token)=)[^&#]+", re.IGNORECASE
+)
+
+
+def safe_url(url: str) -> str:
+    """Hide query-string credentials in logs and user-facing errors."""
+    return _SECRET_QUERY.sub(r"\1REDACTED", url)
+
+
 HTTP_RETRY_ATTEMPTS = 3
 HTTP_RETRY_BACKOFF = 0.5
 HTTP_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
@@ -193,7 +204,7 @@ def _notify_forbidden(method: str, url: str, response: httpx.Response) -> None:
     if listener is None:
         return
     try:
-        listener(f"{method} {url}")
+        listener(f"{method} {safe_url(url)}")
     except Exception:
         logger.exception("[http] forbidden listener failed")
 
@@ -308,7 +319,7 @@ def request(
         except httpx.HTTPError as exc:
             last_error = exc
             logger.warning(
-                f"[http] {method} {url} transport failure "
+                f"[http] {method} {safe_url(url)} transport failure "
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
@@ -318,7 +329,7 @@ def request(
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
             logger.warning(
-                f"[http] {method} {url} retryable status "
+                f"[http] {method} {safe_url(url)} retryable status "
                 f"{response.status_code} ({attempt}/{attempts})"
             )
 
@@ -326,7 +337,7 @@ def request(
             time.sleep(policy.backoff * attempt)
 
     raise ServiceUnavailable(
-        f"{method} {url} failed after {attempts} attempts"
+        f"{method} {safe_url(url)} failed after {attempts} attempts"
     ) from last_error
 
 
@@ -362,7 +373,7 @@ async def async_request(
         except httpx.HTTPError as exc:
             last_error = exc
             logger.warning(
-                f"[http] {method} {url} transport failure "
+                f"[http] {method} {safe_url(url)} transport failure "
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
@@ -375,7 +386,7 @@ async def async_request(
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
             logger.warning(
-                f"[http] {method} {url} retryable status "
+                f"[http] {method} {safe_url(url)} retryable status "
                 f"{response.status_code} ({attempt}/{attempts})"
             )
 
@@ -386,7 +397,7 @@ async def async_request(
             await asyncio.sleep(policy.backoff * attempt)
 
     raise ServiceUnavailable(
-        f"{method} {url} failed after {attempts} attempts"
+        f"{method} {safe_url(url)} failed after {attempts} attempts"
     ) from last_error
 
 
