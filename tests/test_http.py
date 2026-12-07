@@ -226,6 +226,130 @@ class TestRetryPolicy:
         assert 503 in policy.retry_statuses
         assert 504 in policy.retry_statuses
 
+class TestTransportFailover:
+    """直连和代理互为备份：任何一条路断了，下一次尝试换另一条。"""
+
+    @pytest.fixture(autouse=True)
+    def _clean_memory(self) -> Any:
+        import xiaozu_bot.utils.http_client as hc
+
+        hc.reset_transport_state()
+        try:
+            yield
+        finally:
+            hc.reset_transport_state()
+
+    def test_second_attempt_switches_transport(
+        self, monkeypatch: Any, make_response: Any
+    ) -> None:
+        import xiaozu_bot.utils.http_client as hc
+
+        used: list[bool] = []
+
+        class FakeClient:
+            def __init__(self, use_proxy: bool) -> None:
+                self.use_proxy = use_proxy
+
+            def request(self, method: str, url: str, **kwargs: Any) -> Any:
+                used.append(self.use_proxy)
+                if not self.use_proxy:
+                    raise httpx.ConnectError("direct path is dead")
+                return make_response(200, text="ok")
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+        monkeypatch.setattr(
+            hc, "_get_sync_client", lambda *, use_proxy=False: FakeClient(use_proxy)
+        )
+
+        response = request(
+            "GET",
+            "https://example.test/a",
+            timeout=5,
+            policy=RetryPolicy(attempts=2, backoff=0),
+        )
+
+        assert response.status_code == 200
+        assert used == [False, True]
+
+    async def test_async_second_attempt_switches_transport(
+        self, monkeypatch: Any
+    ) -> None:
+        import xiaozu_bot.utils.http_client as hc
+
+        used: list[bool] = []
+
+        class FakeClient:
+            def __init__(self, use_proxy: bool) -> None:
+                self.use_proxy = use_proxy
+
+            async def request(self, method: str, url: str, **kwargs: Any) -> Any:
+                used.append(self.use_proxy)
+                if not self.use_proxy:
+                    raise httpx.ConnectTimeout("direct path is dead")
+                return httpx.Response(200, content=b"ok")
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+
+        async def fake_client(*, use_proxy: bool = False) -> Any:
+            return FakeClient(use_proxy)
+
+        monkeypatch.setattr(hc, "_get_async_client", fake_client)
+
+        response = await async_request(
+            "GET",
+            "https://example.test/a",
+            timeout=5,
+            policy=RetryPolicy(attempts=2, backoff=0),
+        )
+
+        assert response.content == b"ok"
+        assert used == [False, True]
+
+    def test_proxy_hosts_try_proxy_first(self, monkeypatch: Any) -> None:
+        import xiaozu_bot.utils.http_client as hc
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+
+        assert hc._transport_plan(
+            "https://levelthumbs.prevter.me/thumbnail/1", hc.TransportMode.AUTO
+        ) == (True, False)
+        assert hc._transport_plan(
+            "http://www.boomlings.com/database/x", hc.TransportMode.AUTO
+        ) == (False, True)
+
+    def test_proxy_only_never_falls_back(self, monkeypatch: Any) -> None:
+        """Sheets 请求必须永远走代理，断掉也不能改走直连。"""
+        import xiaozu_bot.utils.http_client as hc
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+
+        plan = hc._transport_plan(
+            "https://sheets.googleapis.com/v4/spreadsheets",
+            hc.TransportMode.PROXY_ONLY,
+        )
+
+        assert plan == (True,)
+
+    def test_remembered_transport_goes_first(self, monkeypatch: Any) -> None:
+        import xiaozu_bot.utils.http_client as hc
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+        hc._remember_transport("www.boomlings.com", True)
+
+        assert hc._transport_plan(
+            "http://www.boomlings.com/database/x", hc.TransportMode.AUTO
+        ) == (True, False)
+
+    def test_no_system_proxy_means_single_transport(self, monkeypatch: Any) -> None:
+        import xiaozu_bot.utils.http_client as hc
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", None)
+
+        assert hc._transport_plan(
+            "https://levelthumbs.prevter.me/x", hc.TransportMode.AUTO
+        ) == (False,)
+
+
 class TestForbiddenListener:
     @pytest.fixture
     def forbidden_calls(self) -> Any:

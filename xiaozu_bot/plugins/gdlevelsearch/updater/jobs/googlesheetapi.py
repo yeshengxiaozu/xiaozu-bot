@@ -9,8 +9,63 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 from nonebot import logger
 
+from xiaozu_bot.utils.http_client import TransportMode
+from xiaozu_bot.utils.http_client import request as http_request
+
 _SHEETS_EXECUTE_SEMAPHORE = Semaphore(1)
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_SHEETS_TIMEOUT = 30
+
+
+class _SheetsResponse(dict):
+    """The handful of httplib2.Response attributes googleapiclient reads."""
+
+    def __init__(self, status: int, reason: str, headers: dict[str, str]) -> None:
+        super().__init__(headers)
+        self.status = status
+        self.reason = reason
+        self.previous: None = None
+
+
+class _SheetsHttp:
+    """httplib2-compatible shim that always sends traffic through the proxy.
+
+    httplib2 refuses to honour *any* ProxyInfo unless PySocks is installed, so
+    a plain proxy setup fails with ProxiesUnavailableError and the whole
+    updater job silently loses its Sheets data. Routing through http_client
+    keeps one HTTP stack (and its retries) and makes the proxy requirement
+    explicit instead of implicit in a third-party library.
+    """
+
+    def request(
+        self,
+        uri: str,
+        method: str = "GET",
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+        redirections: int = 5,  # noqa: ARG002 - httplib2-compatible signature
+        connection_type: Any = None,  # noqa: ARG002
+    ) -> tuple[_SheetsResponse, bytes]:
+        content = body.encode("utf-8") if isinstance(body, str) else body
+        response = http_request(
+            method,
+            uri,
+            timeout=_SHEETS_TIMEOUT,
+            headers=dict(headers or {}),
+            content=content,
+            mode=TransportMode.PROXY_ONLY,
+        )
+        return (
+            _SheetsResponse(
+                response.status_code,
+                response.reason_phrase,
+                dict(response.headers),
+            ),
+            response.content,
+        )
+
+    def close(self) -> None:
+        return None
 
 
 def _status_code(error: HttpError) -> int | None:
@@ -76,7 +131,7 @@ class SheetAPI:
                 "GOOGLE_SHEETS_API_KEY 未配置：榜单表格抓取不可用。"
                 "检查 .env 或环境变量，改完要重启 bot（启动时读一次）"
             )
-        return build("sheets", "v4", developerKey=api_key)
+        return build("sheets", "v4", developerKey=api_key, http=_SheetsHttp())
 
     @staticmethod
     def get_column_values(service, sheet_ID: str, sheet_name: str, column: str) -> list[str]:

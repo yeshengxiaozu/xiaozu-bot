@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 from urllib.request import getproxies
 
 import httpx
@@ -36,6 +37,102 @@ def _detect_system_proxy() -> str | None:
 
 
 _SYSTEM_PROXY = _detect_system_proxy()
+# Hosts that are known to fail on the direct/TUN path, so the proxy is tried
+# first. Everything else starts direct: plain HTTP hosts such as boomlings are
+# measurably slower through Clash, and the updater's bulk traffic has no reason
+# to share the proxy's connection pool.
+_PROXY_HOSTS = frozenset({
+    "history.geometrydash.eu",
+    "levelthumbs.prevter.me",
+})
+
+# How long a host keeps the transport that last worked for it. Prevents a dead
+# path from costing a full connect timeout on every request for minutes after
+# the failure, while still re-probing often enough to notice a TUN toggle.
+TRANSPORT_MEMORY_TTL = 300.0
+_transport_memory: dict[str, tuple[bool, float]] = {}
+_transport_memory_lock = threading.Lock()
+
+
+class TransportMode:
+    """How a request chooses between direct and proxied egress.
+
+    ``AUTO`` alternates between the preferred and the other transport, so one
+    attempt never dies on a path the previous attempt already proved dead.
+    ``PROXY_ONLY`` is for hosts that are unreachable without the proxy (the
+    Google Sheets API); it never falls back to direct.
+    """
+
+    AUTO = "auto"
+    PROXY_ONLY = "proxy"
+    DIRECT_ONLY = "direct"
+
+
+def system_proxy() -> str | None:
+    """The HTTP proxy captured at import time, if any."""
+    return _SYSTEM_PROXY
+
+
+def _host_of(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _remember_transport(host: str, use_proxy: bool) -> None:
+    if not host:
+        return
+    with _transport_memory_lock:
+        _transport_memory[host] = (use_proxy, time.monotonic())
+
+
+def _recall_transport(host: str) -> bool | None:
+    if not host:
+        return None
+    with _transport_memory_lock:
+        entry = _transport_memory.get(host)
+    if entry is None:
+        return None
+    use_proxy, stamp = entry
+    if time.monotonic() - stamp > TRANSPORT_MEMORY_TTL:
+        return None
+    return use_proxy
+
+
+def reset_transport_state() -> None:
+    """Forget every remembered transport. Tests and config reloads use this."""
+    with _transport_memory_lock:
+        _transport_memory.clear()
+
+
+def _transport_plan(url: str, mode: str) -> tuple[bool, ...]:
+    """Ordered transports to try; the first entry is the preferred one."""
+    if mode == TransportMode.PROXY_ONLY:
+        if _SYSTEM_PROXY:
+            return (True,)
+        logger.warning(
+            "[http] proxy-only request but no system proxy is configured; "
+            "falling back to direct: %s",
+            url,
+        )
+        return (False,)
+    if mode == TransportMode.DIRECT_ONLY:
+        return (False,)
+
+    host = _host_of(url)
+    preferred = host in _PROXY_HOSTS
+    remembered = _recall_transport(host)
+    if remembered is not None:
+        preferred = remembered
+    if not _SYSTEM_PROXY:
+        return (False,)
+    return (preferred, not preferred)
+
+
+def _needs_proxy(url: str) -> bool:
+    """Preferred transport for a host (kept for callers that only ask this)."""
+    return _transport_plan(url, TransportMode.AUTO)[0]
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -73,9 +170,9 @@ DEFAULT_POLICY = RetryPolicy()
 GDDL_RETRY_POLICY = RetryPolicy(attempts=2)
 
 _sync_client_lock = threading.Lock()
-_sync_client: httpx.Client | None = None
+_sync_clients: dict[bool, httpx.Client] = {}
 _sync_custom_clients: set[httpx.Client] = set()
-_async_clients: dict[int, httpx.AsyncClient] = {}
+_async_clients: dict[tuple[int, bool], httpx.AsyncClient] = {}
 _async_client_lock = asyncio.Lock()
 
 # Set by the GD plugin; called from worker threads, so it must only enqueue.
@@ -102,45 +199,49 @@ def _notify_forbidden(method: str, url: str, response: httpx.Response) -> None:
 
 
 def _new_sync_client(
-    *, verify: str | bool = True, trust_env: bool = True
+    *,
+    verify: str | bool = True,
+    trust_env: bool = False,
+    use_proxy: bool = False,
 ) -> httpx.Client:
-    proxy = _SYSTEM_PROXY if trust_env else None
+    proxy = _SYSTEM_PROXY if use_proxy else None
     return httpx.Client(
         proxy=proxy,
         verify=verify,
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
         limits=_CLIENT_LIMITS,
-        trust_env=False if proxy else trust_env,
+        trust_env=trust_env and proxy is None,
     )
 
 
-def _get_sync_client() -> httpx.Client:
-    global _sync_client
-    if _sync_client is None:
-        with _sync_client_lock:
-            if _sync_client is None:
-                _sync_client = _new_sync_client()
-    return _sync_client
+def _get_sync_client(*, use_proxy: bool = False) -> httpx.Client:
+    with _sync_client_lock:
+        client = _sync_clients.get(use_proxy)
+        if client is None:
+            client = _new_sync_client(use_proxy=use_proxy)
+            _sync_clients[use_proxy] = client
+        return client
 
 
-async def _get_async_client() -> httpx.AsyncClient:
+async def _get_async_client(*, use_proxy: bool = False) -> httpx.AsyncClient:
     loop_id = id(asyncio.get_running_loop())
-    client = _async_clients.get(loop_id)
+    key = (loop_id, use_proxy)
+    client = _async_clients.get(key)
     if client is None:
         async with _async_client_lock:
-            client = _async_clients.get(loop_id)
+            client = _async_clients.get(key)
             if client is None:
                 kwargs: dict[str, Any] = {
                     "headers": {"User-Agent": USER_AGENT},
                     "follow_redirects": True,
                     "limits": _CLIENT_LIMITS,
+                    "trust_env": False,
                 }
-                if _SYSTEM_PROXY:
+                if use_proxy and _SYSTEM_PROXY:
                     kwargs["proxy"] = _SYSTEM_PROXY
-                    kwargs["trust_env"] = False
                 client = httpx.AsyncClient(**kwargs)
-                _async_clients[loop_id] = client
+                _async_clients[key] = client
     return client
 
 
@@ -148,7 +249,7 @@ class RequestSession:
     """Requests-like facade backed by one reusable httpx client."""
 
     def __init__(
-        self, *, verify: str | bool = True, trust_env: bool = True
+        self, *, verify: str | bool = True, trust_env: bool = False
     ) -> None:
         self._client = _new_sync_client(verify=verify, trust_env=trust_env)
         with _sync_client_lock:
@@ -184,15 +285,24 @@ def request(
     policy: RetryPolicy = DEFAULT_POLICY,
     allow_retry: bool = False,
     client: httpx.Client | None = None,
+    mode: str = TransportMode.AUTO,
     **kwargs: Any,
 ) -> httpx.Response:
-    """Perform a bounded synchronous request using a reusable httpx client."""
+    """Perform a bounded synchronous request using a reusable httpx client.
+
+    Each attempt uses the next transport from :func:`_transport_plan`, so a
+    request can survive the direct path being broken (TUN on, node down) or the
+    proxy being the broken one, without the caller knowing which it needed.
+    """
     method = method.upper()
     attempts = max(1, policy.attempts if _should_retry(method, allow_retry) else 1)
-    transport = client or _get_sync_client()
+    plan = (False,) if client is not None else _transport_plan(url, mode)
+    host = _host_of(url)
     last_error: BaseException | None = None
 
     for attempt in range(1, attempts + 1):
+        use_proxy = plan[(attempt - 1) % len(plan)]
+        transport = client or _get_sync_client(use_proxy=use_proxy)
         try:
             response = transport.request(method, url, timeout=timeout, **kwargs)
         except httpx.HTTPError as exc:
@@ -202,6 +312,7 @@ def request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
+            _remember_transport(host, use_proxy)
             _notify_forbidden(method, url, response)
             if response.status_code not in policy.retry_statuses:
                 return response
@@ -227,16 +338,20 @@ async def async_request(
     policy: RetryPolicy = DEFAULT_POLICY,
     retry_if: Callable[[httpx.Response], bool] | None = None,
     allow_retry: bool = False,
+    mode: str = TransportMode.AUTO,
     **kwargs: Any,
 ) -> httpx.Response:
     """Perform a bounded async request using a reusable httpx client."""
     method = method.upper()
     should_retry = _should_retry(method, allow_retry) or retry_if is not None
     attempts = max(1, policy.attempts if should_retry else 1)
-    client = await _get_async_client()
+    plan = _transport_plan(url, mode)
+    host = _host_of(url)
     last_error: BaseException | None = None
 
     for attempt in range(1, attempts + 1):
+        use_proxy = plan[(attempt - 1) % len(plan)]
+        client = await _get_async_client(use_proxy=use_proxy)
         try:
             response = await client.request(
                 method,
@@ -251,6 +366,7 @@ async def async_request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
+            _remember_transport(host, use_proxy)
             _notify_forbidden(method, url, response)
             retry_response = response.status_code in policy.retry_statuses or (
                 retry_if is not None and retry_if(response)
@@ -276,13 +392,11 @@ async def async_request(
 
 def close_sync_client() -> None:
     """Close shared and custom synchronous clients."""
-    global _sync_client
     with _sync_client_lock:
         clients = list(_sync_custom_clients)
         _sync_custom_clients.clear()
-        if _sync_client is not None:
-            clients.append(_sync_client)
-            _sync_client = None
+        clients.extend(_sync_clients.values())
+        _sync_clients.clear()
     for client in clients:
         client.close()
 

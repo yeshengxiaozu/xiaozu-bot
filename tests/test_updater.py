@@ -2799,11 +2799,11 @@ class TestSheetAPI:
         monkeypatch.setenv("GOOGLE_SHEETS_API_KEY", "MY-KEY")
 
         assert googlesheetapi.SheetAPI.get_service() == "SERVICE"
-        assert captured == {
-            "name": "sheets",
-            "version": "v4",
-            "developerKey": "MY-KEY",
-        }
+        assert captured["name"] == "sheets"
+        assert captured["version"] == "v4"
+        assert captured["developerKey"] == "MY-KEY"
+        # 代理化传输：build 必须拿到自定义的 http，否则 Sheets 会回到 httplib2
+        assert isinstance(captured["http"], googlesheetapi._SheetsHttp)
 
     def test_get_service_没设环境变量就明确报错(
         self, monkeypatch: pytest.MonkeyPatch

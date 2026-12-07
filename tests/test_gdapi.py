@@ -610,6 +610,71 @@ class TestDifficultyLabel:
 # ==========================================================================
 # GDUser
 # ==========================================================================
+# GDBrowser /api/profile 的最小形状，字段名按站点真实返回的 camelCase 写。
+GDB_USER_PROFILE: dict[str, Any] = {
+    "username": "Riot",
+    "playerID": "503085",
+    "accountID": "777",
+    "rank": 112,
+    "stars": 25554,
+    "diamonds": 8763,
+    "coins": 149,
+    "userCoins": 9432,
+    "demons": 1502,
+    "moons": 1024,
+    "cp": 1085,
+    "followers": 9,
+    "icon": 48,
+    "cube": 48,
+    "ship": 40,
+    "ball": 12,
+    "ufo": 11,
+    "wave": 17,
+    "robot": 3,
+    "spider": 5,
+    "swing": 2,
+    "jetpack": 1,
+    "col1": 12,
+    "col2": 9,
+    "colG": 3,
+    "glow": True,
+    "youtube": "https://youtube.com/riot",
+    "classicDemonsCompleted": {
+        "easy": 100,
+        "medium": 200,
+        "hard": 300,
+        "insane": 400,
+        "extreme": 500,
+        "weekly": 6,
+        "gauntlet": 7,
+    },
+    "platformerDemonsCompleted": {
+        "easy": 10,
+        "medium": 20,
+        "hard": 30,
+        "insane": 40,
+        "extreme": 50,
+    },
+    "classicLevelsCompleted": {
+        "auto": 1,
+        "easy": 2,
+        "normal": 3,
+        "hard": 4,
+        "harder": 5,
+        "insane": 6,
+        "daily": 7,
+        "gauntlet": 8,
+    },
+    "platformerLevelsCompleted": {
+        "auto": 9,
+        "easy": 10,
+        "normal": 11,
+        "hard": 12,
+        "harder": 13,
+        "insane": 14,
+    },
+}
+
 USER_RESPONSE = kv(
     {
         1: "Riot",
@@ -1380,15 +1445,22 @@ class TestGetLevelById:
         stub_requests.post(GD_LEVELS_URL, text="-1")
         assert gdapi.get_level_by_id(999999999) is None
 
-    def test_network_failure_raises_after_retries(
+    def test_network_failure_falls_back_to_gdbrowser(
         self, stub_requests: Any, monkeypatch
     ) -> None:
+        """boomlings 连不上时不再向上抛，而是尝试 GDBrowser。"""
         monkeypatch.setattr(http_transport.time, "sleep", lambda _seconds: None)
         stub_requests.post(GD_LEVELS_URL, requests.ConnectionError("no route"))
+        seen: list[int] = []
+        monkeypatch.setattr(
+            gdapi.gdbrowserapi,
+            "fetch_level_payload",
+            seen.append,
+        )
 
-        with pytest.raises(gdapi.GDAPIUnavailable):
-            gdapi.get_level_by_id(999999999)
+        assert gdapi.get_level_by_id(999999999) is None
         assert len(stub_requests.calls) == gdapi.GD_RETRIES
+        assert seen == [999999999]
 
     def test_network_failure_can_recover_on_retry(
         self, stub_requests: Any, make_response: Any, monkeypatch
@@ -1494,6 +1566,102 @@ class TestSearchUser:
         assert gdapi.search_user("Riot") is None
 
 
+GDB_LEVEL = {
+    "name": "cabbit",
+    "id": "114502561",
+    "description": "celeste be like",
+    "author": "dpoopoop",
+    "playerID": "82530172",
+    "difficulty": "Extreme Demon",
+    "downloads": 45616,
+    "likes": 1249,
+    "length": "Plat",
+    "platformer": True,
+    "stars": 10,
+    "featured": True,
+    "epic": False,
+    "epicValue": 0,
+    "gameVersion": "2.2",
+    "version": 3,
+    "copiedID": "0",
+    "twoPlayer": False,
+    "officialSong": 0,
+    "customSong": "10010308",
+    "coins": 1,
+    "verifiedCoins": True,
+    "starsRequested": 10,
+    "ldm": False,
+    "objects": 65535,
+    "partialDiff": "demon-extreme",
+    "songName": "War Machine",
+    "songAuthor": "Dryskill",
+}
+
+
+class TestGDLevelFromGDBrowser:
+    def test_maps_platformer_demon(self) -> None:
+        level = GDLevel.from_gdbrowser(GDB_LEVEL)
+
+        assert level.level_id == 114502561
+        assert level.level_name == "cabbit"
+        assert level.creator_name == "dpoopoop"
+        assert level.player_id == 82530172
+        assert level.is_demon is True
+        assert level.is_plat() is True
+        assert level.demon_difficulty == 6  # extreme
+        assert level.stars == 10
+        assert level.game_version == 22  # "2.2" on the wire
+        assert level.downloads == 45616
+        assert level.likes == 1249
+        assert level.objects == 65535
+        assert level.custom_song_id == 10010308
+        assert level.song_info is not None
+        assert level.song_info["name"] == "War Machine"
+        assert level.rarity >= 1  # featured
+
+    def test_maps_nondemon(self) -> None:
+        level = GDLevel.from_gdbrowser(
+            {
+                "id": "1",
+                "name": "Stereo Madness",
+                "difficulty": "Easy",
+                "stars": 2,
+                "length": "Tiny",
+                "gameVersion": "1.9",
+            }
+        )
+
+        assert level.is_demon is False
+        assert level.is_plat() is False
+        assert level.demon_difficulty is None
+        assert level.length == 0
+        assert level.game_version == 19
+        assert level.creator_name is None
+
+    def test_demon_difficulty_names(self) -> None:
+        table = {
+            "demon-easy": 3,
+            "demon-medium": 4,
+            "demon-hard": 1,
+            "demon-insane": 5,
+            "demon-extreme": 6,
+        }
+        for partial, expected in table.items():
+            level = GDLevel.from_gdbrowser(
+                {"id": "1", "name": "x", "difficulty": "Demon",
+                 "partialDiff": partial, "stars": 10}
+            )
+            assert level.demon_difficulty == expected, partial
+
+    def test_missing_fields_do_not_raise(self) -> None:
+        level = GDLevel.from_gdbrowser({"id": 42})
+
+        assert level.level_id == 42
+        assert level.stars == 0
+        assert level.game_version == 0
+        assert level.downloads == 0
+
+
 class TestGetUserByName:
     def test_chains_search_then_info(self, stub_requests: Any) -> None:
         """先按名字搜到 account_id，再用 account_id 拉完整资料。"""
@@ -1506,37 +1674,103 @@ class TestGetUserByName:
         # 第二次请求用的是搜索结果里的 account_id（字段 16），不是 user_id（字段 2）
         assert stub_requests.calls[1]["data"]["targetAccountID"] == "777"
 
-    def test_search_miss_short_circuits(self, stub_requests: Any) -> None:
-        """搜不到就不发第二个请求。"""
+    def test_search_miss_short_circuits(self, stub_requests: Any, monkeypatch) -> None:
+        """搜不到就不发第二个请求，但仍会问一次 GDBrowser。"""
         stub_requests.post(GD_USERS_URL, text="-1")
+        seen: list[str] = []
+        monkeypatch.setattr(
+            gdapi.gdbrowserapi,
+            "fetch_profile_payload",
+            seen.append,
+        )
         assert gdapi.get_user_by_name("nobody") is None
         assert stub_requests.urls == [GD_USERS_URL]
+        assert seen == ["nobody"]
 
-    def test_info_failure_returns_none(self, stub_requests: Any) -> None:
+    def test_info_failure_returns_none(self, stub_requests: Any, monkeypatch) -> None:
         stub_requests.post(GD_USERS_URL, text="1:Riot:2:1:16:777#9:0:10")
         stub_requests.post(GD_USERINFO_URL, text="-1")
+        monkeypatch.setattr(
+            gdapi.gdbrowserapi, "fetch_profile_payload", lambda _name: None
+        )
         assert gdapi.get_user_by_name("Riot") is None
 
-    def test_bare_1005_raises_blocked(self, stub_requests: Any) -> None:
+    def test_bare_1005_falls_back_to_gdbrowser(
+        self, stub_requests: Any, monkeypatch
+    ) -> None:
         """Boomlings answers 1005 when the caller IP is blocked."""
         stub_requests.post(GD_USERS_URL, text="1005")
-        with pytest.raises(gdapi.GDAPIBlocked):
-            gdapi.get_user_by_name("Riot")
+        monkeypatch.setattr(
+            gdapi.gdbrowserapi,
+            "fetch_profile_payload",
+            lambda _name: GDB_USER_PROFILE,
+        )
+        user = gdapi.get_user_by_name("Riot")
+        assert user is not None
+        assert user.account_id == 777
+        assert user.user_name == "Riot"
 
-    def test_cloudflare_1005_page_raises_blocked(self, stub_requests: Any) -> None:
+    def test_cloudflare_1005_page_falls_back(
+        self, stub_requests: Any, monkeypatch
+    ) -> None:
         """Cloudflare block pages must not be parsed as user records."""
         stub_requests.post(
             GD_USERS_URL,
             text="<title>Error 1005 | www.boomlings.com | Cloudflare</title>",
         )
-        with pytest.raises(gdapi.GDAPIBlocked):
-            gdapi.get_user_by_name("Riot")
+        monkeypatch.setattr(
+            gdapi.gdbrowserapi, "fetch_profile_payload", lambda _name: None
+        )
+        assert gdapi.get_user_by_name("Riot") is None
 
     def test_1005_in_username_is_not_a_block(self, stub_requests: Any) -> None:
         """A valid name containing 1005 must still go through normal parsing."""
         stub_requests.post(GD_USERS_URL, text="1:player1005:2:1:16:777#9:0:10")
         stub_requests.post(GD_USERINFO_URL, text=USER_RESPONSE + "#hash")
         assert gdapi.get_user_by_name("player1005") is not None
+
+
+class TestGDUserFromGDBrowser:
+    def test_maps_profile_fields(self) -> None:
+        user = GDUser.from_gdbrowser(GDB_USER_PROFILE)
+
+        assert user.user_name == "Riot"
+        assert user.account_id == 777
+        assert user.user_id == 503085
+        assert user.stars == 25554
+        assert user.moons == 1024
+        assert user.demons_count == 1502
+        assert user.diamonds == 8763
+        assert user.creator_points == 1085
+        assert user.follower_count == 9
+        assert user.user_coins == 9432
+        assert user.secret_coins == 149
+        assert user.global_rank == 112
+        assert user.is_registered is True
+        assert user.acc_glow == 1
+        assert user.acc_bird == 11  # GDBrowser calls the ufo "ufo"
+        assert user.acc_swing == 2
+
+    def test_breakdown_order_matches_boomlings(self) -> None:
+        """gduser 的输出按 boomlings 的顺序下标取值，顺序错了就是张冠李戴。"""
+        user = GDUser.from_gdbrowser(GDB_USER_PROFILE)
+
+        assert user.demons_breakdown == [
+            100, 200, 300, 400, 500,   # classic easy..extreme
+            10, 20, 30, 40, 50,        # platformer easy..extreme
+            6,                         # weekly
+            7,                         # gauntlet
+        ]
+        assert user.classic_levels == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert user.platformer_levels == [9, 10, 11, 12, 13, 14]
+
+    def test_missing_breakdown_blocks_become_zeros(self) -> None:
+        user = GDUser.from_gdbrowser({"username": "x", "accountID": "1"})
+
+        assert user.demons_breakdown == [0] * 12
+        assert user.classic_levels == [0] * 8
+        assert user.platformer_levels == [0] * 6
+        assert user.follower_count == 0
 
 
 # ==========================================================================

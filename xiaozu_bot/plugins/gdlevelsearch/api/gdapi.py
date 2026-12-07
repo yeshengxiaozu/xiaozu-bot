@@ -6,6 +6,8 @@ from urllib.parse import unquote
 import httpx
 from nonebot import logger
 
+from ..constants import HTTP_RETRY_STATUS_CODES
+from . import cache, gdbrowserapi
 from .http import RetryPolicy
 from .http import request as http_request
 
@@ -22,7 +24,13 @@ GD_TIMEOUT = 8
 # 第 3 次重试换来的成功率远小于它带来的等待时间。
 GD_RETRIES = 2
 GD_RETRY_BACKOFF = 0.4
-GD_RETRY_POLICY = RetryPolicy(attempts=GD_RETRIES, backoff=GD_RETRY_BACKOFF)
+# 403 也重试一次：Cloudflare 的拒绝经常只在某一条出口上出现（直连被拒、
+# 代理能过，或者反过来），http_client 的第二次尝试会自动换出口。
+GD_RETRY_POLICY = RetryPolicy(
+    attempts=GD_RETRIES,
+    backoff=GD_RETRY_BACKOFF,
+    retry_statuses=HTTP_RETRY_STATUS_CODES | frozenset({403}),
+)
 USER_AGENT = "" #似乎对于这个网站空ua更不容易被拦截
 
 # GD 服务器一页固定给 10 条
@@ -185,11 +193,95 @@ class GDLevel:
     creator_name: str | None = None
     song_info: dict[str, Any] | None = None
 
+    # GDBrowser speaks human-readable names where boomlings uses the numeric
+    # field codes, and it simply omits the fields nobody reads. These maps
+    # translate back to the values the renderer already understands.
+    _GDB_LENGTH: Final = {
+        "tiny": 0,
+        "short": 1,
+        "medium": 2,
+        "long": 3,
+        "xl": 4,
+        "plat": 5,
+    }
+    _GDB_DEMON: Final = {"hard": 1, "easy": 3, "medium": 4, "insane": 5, "extreme": 6}
+
     def __init__(self) -> None:
         for attr, _ in self.FIELD_MAP.values():
             setattr(self, attr, None)
         self.creator_name = None
         self.song_info = None
+
+    @classmethod
+    def from_gdbrowser(cls, payload: dict[str, Any]) -> "GDLevel":
+        """Build a record from GDBrowser's JSON shape.
+
+        Only the fields the renderer and search actually read are filled in;
+        anything GDBrowser does not expose keeps GDLevel's None default so a
+        wrong number is never invented.
+        """
+        instance = cls()
+
+        def _int(key: str, default: int = 0) -> int:
+            value = payload.get(key)
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+
+        difficulty = str(payload.get("difficulty") or "")
+        partial = str(payload.get("partialDiff") or "").lower()
+        length_name = str(payload.get("length") or "").lower()
+        demon_key = partial.removeprefix("demon-") if partial else ""
+
+        instance.level_id = _int("id")
+        instance.level_name = str(payload.get("name") or "")
+        instance.description = str(payload.get("description") or "")
+        instance.version = _int("version")
+        instance.player_id = _int("playerID")
+        instance.downloads = _int("downloads")
+        instance.likes = _int("likes")
+        instance.official_song = _int("officialSong")
+        # GDBrowser reports "2.2"; GD's wire format uses 22 for the same thing.
+        try:
+            instance.game_version = round(
+                float(payload.get("gameVersion") or 0) * 10
+            )
+        except (TypeError, ValueError):
+            instance.game_version = 0
+        instance.length = cls._GDB_LENGTH.get(length_name, 0)
+        instance.is_demon = "demon" in difficulty.lower() or bool(demon_key)
+        instance.stars = _int("stars")
+        instance.feature_score = 1 if payload.get("featured") else 0
+        instance.is_auto = difficulty.strip().lower() == "auto"
+        instance.copied_id = _int("copiedID")
+        instance.is_two_player = bool(payload.get("twoPlayer"))
+        instance.custom_song_id = _int("customSong")
+        instance.coins = _int("coins")
+        instance.verified_coins = bool(payload.get("verifiedCoins"))
+        instance.stars_requested = _int("starsRequested")
+        instance.epic = _int("epicValue") or (1 if payload.get("epic") else 0)
+        instance.demon_difficulty = (
+            cls._GDB_DEMON.get(demon_key) if instance.is_demon else None
+        )
+        instance.is_gauntlet = False
+        instance.objects = _int("objects")
+        instance.editor_time = _int("editorTime")
+        instance.editor_time_copies = 0
+        instance.difficulty_denominator = 0
+        instance.difficulty_numerator = 0
+        instance.extra_string = ""
+        instance.creator_name = str(payload.get("author") or "") or None
+
+        if payload.get("platformer"):
+            instance.length = LENGTH_PLAT
+        if instance.custom_song_id:
+            instance.song_info = {
+                "id": instance.custom_song_id,
+                "name": payload.get("songName") or "Unknown",
+                "artist_name": payload.get("songAuthor") or "Unknown",
+            }
+        return instance
 
     @classmethod
     def from_server_response(cls, response: str) -> "GDLevel":
@@ -442,6 +534,96 @@ class GDUser:
     def __init__(self) -> None:
         for attr, _ in self.FIELD_MAP.values():
             setattr(self, attr, None)
+
+    @classmethod
+    def from_gdbrowser(cls, payload: dict[str, Any]) -> "GDUser":
+        """Build a user record from GDBrowser's /api/profile JSON.
+
+        That endpoint answers for both a username and an account id, so it
+        replaces the two boomlings calls (getGJUsers20 -> getGJUserInfo20)
+        with a single request when the official server is unreachable.
+        """
+
+        def _int(key: str, default: int = 0) -> int:
+            value = payload.get(key)
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+
+        def _int_from(block: Any, key: str) -> int:
+            if not isinstance(block, dict):
+                return 0
+            try:
+                return int(block.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _bucket(key: str, names: tuple[str, ...]) -> list[int]:
+            block = payload.get(key)
+            if not isinstance(block, dict):
+                return [0] * len(names)
+            return [_int_from(block, name) for name in names]
+
+        classic_demons_block = payload.get("classicDemonsCompleted")
+        classic_demons = _bucket(
+            "classicDemonsCompleted", ("easy", "medium", "hard", "insane", "extreme")
+        )
+        platformer_demons = _bucket(
+            "platformerDemonsCompleted",
+            ("easy", "medium", "hard", "insane", "extreme"),
+        )
+        weekly = _int_from(classic_demons_block, "weekly")
+        gauntlet = _int_from(classic_demons_block, "gauntlet")
+
+        instance = cls()
+        instance.user_name = str(payload.get("username") or "")
+        instance.user_id = _int("playerID")
+        instance.account_id = _int("accountID")
+        instance.stars = _int("stars")
+        instance.demons_count = _int("demons")
+        instance.moons = _int("moons")
+        instance.ranking = _int("rank") or None
+        instance.global_rank = _int("rank")
+        instance.creator_points = _int("cp")
+        instance.diamonds = _int("diamonds")
+        instance.user_coins = _int("userCoins")
+        instance.secret_coins = _int("coins")
+        instance.follower_count = _int("followers")
+        instance.youtube = payload.get("youtube") or None
+        instance.twitter = payload.get("twitter") or None
+        instance.twitch = payload.get("twitch") or None
+        instance.icon_id = _int("icon")
+        instance.acc_icon = _int("cube")
+        instance.acc_ship = _int("ship")
+        instance.acc_ball = _int("ball")
+        instance.acc_bird = _int("ufo")
+        instance.acc_dart = _int("wave")
+        instance.acc_robot = _int("robot")
+        instance.acc_spider = _int("spider")
+        instance.acc_swing = _int("swing")
+        instance.acc_jetpack = _int("jetpack")
+        instance.color = _int("col1")
+        instance.color2 = _int("col2")
+        instance.color3 = _int("colG")
+        instance.acc_glow = 1 if payload.get("glow") else 0
+        instance.icon_type = 0
+        instance.is_registered = True
+        instance.classic_levels = _bucket(
+            "classicLevelsCompleted",
+            ("auto", "easy", "normal", "hard", "harder", "insane", "daily", "gauntlet"),
+        )
+        instance.platformer_levels = _bucket(
+            "platformerLevelsCompleted",
+            ("auto", "easy", "normal", "hard", "harder", "insane"),
+        )
+        instance.demons_breakdown = [
+            *classic_demons,
+            *platformer_demons,
+            weekly,
+            gauntlet,
+        ]
+        return instance
 
     @classmethod
     def from_server_response(cls, response: str) -> "GDUser":
@@ -954,21 +1136,92 @@ OFFICIAL_LEVELS[-4] = GDLevel.from_server_response(
 )
 OFFICIAL_LEVELS[-4].creator_name = "RobTop"
 
+def _store_level_cache(level: GDLevel) -> None:
+    """Persist a complete record so a later outage has something to render."""
+    if not level.level_id or level.level_id <= 0:
+        return
+    cache.write_json("levels", str(level.level_id), dict(level.to_dict()))
+
+
+def _load_level_cache(level_id: int) -> GDLevel | None:
+    payload = cache.read_json("levels", str(level_id))
+    if not payload:
+        return None
+    level = GDLevel()
+    for key, value in payload.items():
+        if hasattr(level, key):
+            setattr(level, key, value)
+    if level.level_id != level_id:
+        return None
+    logger.warning(f"[gdapi] level {level_id} 使用本地缓存记录")
+    return level
+
+
+def _level_from_gdbrowser(level_id: int) -> GDLevel | None:
+    """Last-resort level record from the GDBrowser mirror."""
+    payload = gdbrowserapi.fetch_level_payload(level_id)
+    if payload is None:
+        return None
+    level = GDLevel.from_gdbrowser(payload)
+    if level.level_id != level_id:
+        # GDBrowser answered with a different level; treating it as a match
+        # would render someone else's card under the requested id.
+        logger.warning(
+            f"[gdapi] GDBrowser 返回的 id 不匹配: 期望 {level_id}, 实际 {level.level_id}"
+        )
+        return None
+    logger.info(f"[gdapi] level {level_id} 使用 GDBrowser 兜底")
+    return level
+
+
 def get_level_by_id(level_id: int) -> GDLevel | None:
     """通过关卡 ID 获取单个关卡对象。"""
     if level_id in OFFICIAL_LEVELS:
         return OFFICIAL_LEVELS[level_id]
-    page = _search_levels(
-        query=str(level_id),
-        raise_on_request_error=True,
-    )
+    try:
+        page = _search_levels(
+            query=str(level_id),
+            raise_on_request_error=True,
+        )
+    except (GDAPIUnavailable, ValueError) as exc:
+        # A Cloudflare block page also lands here: it has no "#" separators,
+        # so the parser raises ValueError before any level is built.
+        logger.warning(f"[gdapi] level {level_id} 官方接口失败，尝试 GDBrowser: {exc}")
+        level = _level_from_gdbrowser(level_id)
+        if level is None:
+            level = _load_level_cache(level_id)
+        else:
+            _store_level_cache(level)
+        return level
     if page.levels:
-        return page.levels[0]
+        level = page.levels[0]
+        _store_level_cache(level)
+        return level
     return None
 
+def _user_from_gdbrowser(user_name: str) -> GDUser | None:
+    payload = gdbrowserapi.fetch_profile_payload(user_name)
+    if payload is None:
+        return None
+    logger.info(f"[gdapi] user {user_name} 使用 GDBrowser 兜底")
+    return GDUser.from_gdbrowser(payload)
+
+
 def get_user_by_name(user_name: str) -> GDUser | None:
-    """通过用户名获取单个用户对象。"""
-    search_result = search_user(user_name)
+    """通过用户名获取单个用户对象。
+
+    GDBrowser's profile endpoint returns everything the card needs in one
+    request, so it covers both boomlings calls when the official server is
+    unreachable. A 1005 block used to surface as an error to the caller; with
+    the fallback in place it just becomes a slower answer.
+    """
+    try:
+        search_result = search_user(user_name)
+    except GDAPIBlocked as exc:
+        logger.warning(f"[gdapi] search_user({user_name}) 被拦截，尝试 GDBrowser: {exc}")
+        return _user_from_gdbrowser(user_name)
     if search_result is not None and search_result.account_id is not None:
-        return get_user_info(search_result.account_id)
-    return None
+        info = get_user_info(search_result.account_id)
+        if info is not None:
+            return info
+    return _user_from_gdbrowser(user_name)
