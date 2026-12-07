@@ -3,8 +3,9 @@
 Two kinds of entries live here:
 
 ``thumbnails``
-    Raw image bytes keyed by levelthumbs id. A dead egress node should degrade
-    to a stale picture, not to the "No Image" placeholder on every card.
+    Raw image bytes keyed by levelthumbs id. Thumbnails never change for a
+    level, so a hit is served without any network round trip; a cold cache
+    still degrades to the stale picture instead of "No Image".
 
 ``levels``
     Serialized :class:`~.gdapi.GDLevel` records keyed by level id, used when

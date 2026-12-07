@@ -92,23 +92,26 @@ async def fetch_thumbnail(level_id: int|str) -> bytes | None:
         return None
 
     thumbnail_id = _thumbnail_id_for(numeric)
-    content = await _fetch_thumbnail(thumbnail_id)
-    if content is not None:
-        await asyncio.to_thread(
-            cache.write_bytes,
-            THUMB_CACHE_KIND,
-            thumbnail_id,
-            THUMB_CACHE_SUFFIX,
-            content,
-        )
-        return content
-
-    # A dead egress should show the last picture that did load rather than
-    # dropping every card to "No Image".
+    # Thumbnails are effectively immutable: once a level has one it does not
+    # change, so a cached copy is served without touching the network. This
+    # also makes repeat searches independent of the egress node.
     cached = await asyncio.to_thread(
         cache.read_bytes, THUMB_CACHE_KIND, thumbnail_id, THUMB_CACHE_SUFFIX
     )
     if cached:
-        logger.info(f"[thumbnail] {thumbnail_id} 使用本地缓存")
+        await asyncio.to_thread(
+            cache.touch, THUMB_CACHE_KIND, thumbnail_id, THUMB_CACHE_SUFFIX
+        )
         return cached
-    return None
+
+    content = await _fetch_thumbnail(thumbnail_id)
+    if content is None:
+        return None
+    await asyncio.to_thread(
+        cache.write_bytes,
+        THUMB_CACHE_KIND,
+        thumbnail_id,
+        THUMB_CACHE_SUFFIX,
+        content,
+    )
+    return content

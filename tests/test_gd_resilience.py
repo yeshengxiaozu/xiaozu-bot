@@ -73,6 +73,19 @@ class TestThumbnailCache:
         assert await thumb.fetch_thumbnail(114502561) == b"webp-bytes"
         assert cache.read_bytes("thumbnails", "114502561", ".webp") == b"webp-bytes"
 
+    async def test_cache_hit_skips_network(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """缩略图不会变，命中缓存就不该再发请求。"""
+        cache.write_bytes("thumbnails", "114502561", ".webp", b"cached")
+
+        async def fail(_tid: str) -> bytes | None:
+            raise AssertionError("命中缓存不该发请求")
+
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fail)
+
+        assert await thumb.fetch_thumbnail(114502561) == b"cached"
+
     async def test_failed_fetch_uses_cached_image(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
