@@ -147,7 +147,11 @@ def _drop_session(session_id: str) -> None:
 def _format_entry(index: int, entry: dict) -> str:
     reason = REASON_LABELS.get(entry.get("reason", ""), entry.get("reason", ""))
     label = f" [{reason}]" if reason else ""
-    return f"{index}. {entry['name']} by {entry['creator']}{label}"
+    # Source sheet, so the admin knows which table to open for the right name.
+    # Entries written before the field existed show nothing.
+    source = str(entry.get("source") or "").strip()
+    origin = f"（{source}）" if source else ""
+    return f"{index}. {entry['name']} by {entry['creator']}{label}{origin}"
 
 
 def _render_page(entries: list[dict], page: int, session_id: str) -> str:

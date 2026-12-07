@@ -905,6 +905,9 @@ class TestConstants:
         # "Sound of Infinity" is deliberately absent: two different levels share
         # that sheet name and one key cannot map both.
         assert "Sound of Infinity" not in constants.FRUITY_LEVELS_HDS
+        # "Hdl level mix" too: renaming it would invalidate the cached id of a
+        # stars-0 level that the demon-only matcher can never find again.
+        assert "Hdl level mix" not in constants.FRUITY_LEVELS_HDS
 
     def test_moonthly_前缀是两个带尾空格的月亮(self) -> None:
         assert constants.MOONTHLIES_PREFIX == ["\U0001f31a ", "\U0001f31d "]
@@ -2557,6 +2560,41 @@ class TestNlwBuild:
         prefix = constants.MOONTHLIES_PREFIX[0]
         cols = _nlw_cols([_bar_header("A"), prefix + "Some Level"])
         assert nlw.build_level_list(cols)[0]["name"] == "Some Level"
+
+    def test_周更日期行不是关卡(self) -> None:
+        """pending 表里 "1 week = 12-14-2026" 是随日期滚动的标签行。
+
+        日期每周都变，FRUITY 键留不住，只能在这里按形状过滤；不过滤的话它
+        每轮都会变成一个「查无此关」丢进待匹配清单。
+        """
+        cols = _nlw_cols(
+            [
+                _bar_header("A"),
+                "Alpha",
+                "1 week = 12-14-2026",
+                "2 weeks = 12-21-2026",
+                "Beta",
+            ]
+        )
+        assert [e["name"] for e in nlw.build_level_list(cols)] == ["Alpha", "Beta"]
+
+    def test_像日期的正常关名不被误伤(self) -> None:
+        """过滤条件要卡住 "N week(s) = MM-DD-YYYY"，别的写法照常当关卡。"""
+        cols = _nlw_cols(
+            [
+                _bar_header("A"),
+                "1 week = 12-14",
+                "12-14-2026",
+                "week = 12-14-2026",
+                "Beta",
+            ]
+        )
+        assert [e["name"] for e in nlw.build_level_list(cols)] == [
+            "1 week = 12-14",
+            "12-14-2026",
+            "week = 12-14-2026",
+            "Beta",
+        ]
 
 
 class TestIdsBuild:
@@ -4232,6 +4270,24 @@ class TestMetadataUnmatched:
         assert entry["creator"] == "alice"
         assert entry["reason"] == "not-found"
         assert "added_at" in entry
+
+    def test_unmatched_records_source_sheet(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """未匹配条目要记下来源表，管理员才知道去翻哪张 sheet。"""
+        monkeypatch.setattr(metadata, "fetch_level_id", lambda n, c: None)
+        metadata.enrich_levels_with_ids(
+            [{"name": "X", "creator": "Alice"}], tmp_path,
+            max_workers=1, interval=0, source="NLW",
+        )
+        assert self._unmatched(tmp_path)[0]["source"] == "NLW"
+
+    def test_source_label_maps_snapshot_files(self) -> None:
+        assert metadata.source_label("nlw_levels.json") == "NLW"
+        assert metadata.source_label("hds_levels.json") == "HDS"
+        assert metadata.source_label("idl.json") == "IDL"
+        # 没有映射的文件名退回 stem，不抛异常
+        assert metadata.source_label("something_else.json") == "something_else"
 
     def test_ambiguous_records_unmatched(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

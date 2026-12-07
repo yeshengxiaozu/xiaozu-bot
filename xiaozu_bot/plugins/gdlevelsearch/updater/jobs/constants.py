@@ -102,7 +102,10 @@ FRUITY_LEVELS_HDS = {
     "The valhalla ii": "The valhalla II",
     "Theory of AnnoPower": "Theory Of AnnoPower",
     "TheoryofNightmares2": "TheoryOfNightmares2",
-    "Hdl level mix": "hdl level mix",
+    # "Hdl level mix" is deliberately NOT renamed to its lowercase real name
+    # (id 109172971, stars 0): metadata matching only accepts demon results,
+    # and renaming changes the cache key, so the level would lose its id and
+    # never match again. Cosmetic case fixes are only safe for demons.
 }
 
 FRUITY_CREATORS_HDS = {

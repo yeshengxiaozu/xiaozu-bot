@@ -11,7 +11,7 @@ try:
 except ImportError:
     from updater.paths import DATA_DIR, staged, staged_or_published
 
-from .metadata import enrich_levels_with_ids
+from .metadata import enrich_levels_with_ids, source_label
 
 DEFAULT_SOURCES = (
     "nlw_levels.json",
@@ -65,7 +65,9 @@ def main(
                 failed[source] = "no usable data"
                 continue
             logger.info(f"[GETMETADATA] 开始补全 {source} 的 metadata")
-            enrich_levels_with_ids(data["levels"], cache_dir=DATA_DIR)
+            enrich_levels_with_ids(
+                data["levels"], cache_dir=DATA_DIR, source=source_label(source)
+            )
             save_json_file(staged(source), data)
         except Exception as exc:
             logger.exception(f"[GETMETADATA] {source} 处理失败，本轮不发布这个文件")

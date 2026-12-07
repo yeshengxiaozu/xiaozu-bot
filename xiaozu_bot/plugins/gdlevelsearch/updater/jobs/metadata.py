@@ -16,7 +16,7 @@ import json
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
+from pathlib import Path, PurePath
 from threading import Lock
 
 from nonebot import logger
@@ -27,6 +27,15 @@ from ...api.gdapi import DEMON_STARS, GDLevel, search_levels_page
 
 CACHE_FILENAME = "metadata.json"
 UNMATCHED_FILENAME = "metadata_unmatched.json"
+# Which sheet an unmatched row came from. getmetadata passes the label so
+# *gdsearch_manage can tell the admin where to look for the right name.
+SOURCE_LABELS = {
+    "nlw_levels.json": "NLW",
+    "ids_levels.json": "IDS",
+    "lw_levels.json": "LW",
+    "hds_levels.json": "HDS",
+    "idl.json": "IDL",
+}
 # Boomlings is happier with a few concurrent requests than with a burst.
 MAX_CONCURRENT = 3
 REQUEST_INTERVAL = 0.5
@@ -221,12 +230,19 @@ class RateLimiter:
             self._last = time.time()
 
 
+def source_label(filename: str) -> str:
+    """Human-readable sheet label for an unmatched entry, e.g. ``NLW``."""
+    name = PurePath(filename).name
+    return SOURCE_LABELS.get(name, PurePath(name).stem)
+
+
 # ---------- 主功能：为关卡列表填充 ID ----------
 def enrich_levels_with_ids(
     levels: list[dict],
     cache_dir: Path,
     max_workers: int = MAX_CONCURRENT,
     interval: float = REQUEST_INTERVAL,
+    source: str = "",
 ) -> None:
     """为 levels 列表中的每个关卡添加 'id' 字段（官方服 level_id）。
 
@@ -234,6 +250,7 @@ def enrich_levels_with_ids(
 
     levels: 列表，每个元素应包含 'name' 和 'creator' 键。
     cache_dir: 缓存目录，会在此目录下读写 metadata.json。
+    source: 这批关卡来自哪个榜单，只用于给未匹配清单标注来源。
     """
     effective_workers = min(max(1, max_workers), MAX_CONCURRENT)
     logger.info(
@@ -286,10 +303,13 @@ def enrich_levels_with_ids(
                     "name": name,
                     "creator": creator_norm,
                     "reason": reason,
+                    "source": source,
                     "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
             else:
                 entry["reason"] = reason
+                if source:
+                    entry["source"] = source
 
     def fetch_one(level_obj, name, creator_raw, creator_norm):
         # 查询前再次检查缓存（防止并发重复插入）

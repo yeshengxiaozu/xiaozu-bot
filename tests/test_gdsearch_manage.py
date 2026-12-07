@@ -89,6 +89,15 @@ def _sample_entries() -> list[dict]:
     ]
 
 
+def _entries_with_source() -> list[dict]:
+    return [
+        {"name": "Alpha", "creator": "alice", "reason": "not-found",
+         "source": "NLW", "added_at": "t"},
+        # 老条目没有 source 字段：不显示来源，也不能炸
+        {"name": "Beta", "creator": "bob", "reason": "ambiguous", "added_at": "t"},
+    ]
+
+
 async def _drain_rebuilds() -> None:
     """等 handler 排下的后台重建任务跑完。
 
@@ -117,6 +126,19 @@ class TestGdsearchManage:
         ):
             assert token in texts[0], token
         assert manage.manage_sessions != {}
+
+    async def test_entry_shows_source_sheet(
+        self, fake_bot: FakeBot, make_group_event: Any, manage_paths: Path
+    ) -> None:
+        """清单里要标出条目来自哪张表；老条目没有 source 就不标。"""
+        _write_unmatched(manage_paths, _entries_with_source())
+        await run_handler(
+            gdsearchmanage, fake_bot, make_group_event("*gdsearch_manage"), arg=""
+        )
+        text = sent_texts(fake_bot)[0]
+        assert "1. Alpha by alice [查无此关]（NLW）" in text
+        assert "2. Beta by bob [多条候选]" in text
+        assert "Beta by bob [多条候选]（" not in text
 
     async def test_assign_writes_cache_and_removes_entry(
         self, fake_bot: FakeBot, make_group_event: Any, manage_paths: Path

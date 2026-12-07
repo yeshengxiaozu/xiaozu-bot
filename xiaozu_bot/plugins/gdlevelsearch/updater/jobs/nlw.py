@@ -1,3 +1,5 @@
+import contextlib
+import re
 import time
 from typing import Any
 
@@ -12,8 +14,6 @@ try:
 except ImportError:
     from updater.paths import staged
 
-import contextlib
-
 from .constants import FRUITY_CREATORS_NLW as FRUITY_CREATORS
 from .constants import FRUITY_LEVELS_NLW as FRUITY_LEVELS
 from .constants import (
@@ -24,6 +24,11 @@ from .constants import (
     NLW_REGULAR_LEVELS_NAME,
     NLW_REGULAR_PLATFORMER_LEVELS_NAME,
 )
+
+# "1 week = 12-14-2026" sits in the pending sheet as a dated label, not a level.
+# The date is always today + 7 days, so a FRUITY_LEVELS_NLW key would go stale
+# within a week and the row would come back as a "not-found" level every update.
+_WEEK_MARKER = re.compile(r"^\d+\s*weeks?\s*=\s*\d{1,2}-\d{1,2}-\d{4}$", re.IGNORECASE)
 
 
 # ------------------------------
@@ -88,6 +93,9 @@ def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
         # them would emit an entry with an empty name. Only the sentinel rows
         # below really end the list.
         if not lvl.strip():
+            continue
+
+        if _WEEK_MARKER.match(lvl.strip()):
             continue
 
         if lvl.startswith('| '):
