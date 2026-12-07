@@ -23,11 +23,18 @@ FRUITY_LEVELS_NLW = {
     'Flying Maze': 'Floating Outskirts',
     'dickglark 3': 'nevermore',
     'SHATTER': 'SHATTER ',
-    'Gloos \U0001f440': 'Gloss',
+    'Gloos \U0001f440': 'gloss',
     'super probably levle': 'super probably level',
     '\U0001f31a FURY TECH': 'FURY TECH',
     '\U0001f31d Technopunk': 'Technopunk',
     'Instinct (Krazyman50)': 'Instinct',
+    # "Boogie!" dropped its "!"; the other two differ only by letter case.
+    # None of them ever broke a lookup (boomlings and the local indexes compare
+    # casefolded), but the snapshot now mirrors the Game, so the audit report
+    # (scripts/audit_level_names.py) stays clean and can flag real regressions.
+    'Sleepover II': 'Sleepover ii',
+    'Welcome to GD News': 'Welcome To GD News',
+    'Boogie!': 'Boogie',
 }
 
 MOONTHLIES_PREFIX = [
@@ -78,7 +85,24 @@ FRUITY_LEVELS_HDS = {
     "Limen                                         its really big so you can see it better": "Limen",
     "ABLAZE (New Info)": "ABLAZE",
     "Shackles by Cheeseman": "Shackles",
-    "Ti dichario fumato": "Ti dichiaro fumato"
+    "Ti dichario fumato": "Ti dichiaro fumato",
+    # The sheet strikes through "NightRise" and the API returns it as plain
+    # text, so the prefix has to go. The real level is "Night of Demon" (11692294).
+    "NightRise Night of Demon": "Night of Demon",
+    # Letter case only; see the note in FRUITY_LEVELS_NLW.
+    "Luciana": "luciana",
+    "Melancoland": "melancoland",
+    "Only the Fallen": "Only The Fallen",
+    "Out of this World": "Out of This World",
+    "Piece of CAKE": "Piece Of CAKE",
+    "Portal Trials": "portal trials",
+    "Shapes and Beats": "shapes and beats",
+    "Stereo Madness V8": "Stereo Madness v8",
+    "The Swing of Things": "The Swing Of Things",
+    "The valhalla ii": "The valhalla II",
+    "Theory of AnnoPower": "Theory Of AnnoPower",
+    "TheoryofNightmares2": "TheoryOfNightmares2",
+    "Hdl level mix": "hdl level mix",
 }
 
 FRUITY_CREATORS_HDS = {
@@ -104,6 +128,22 @@ FRUITY_LEVELS_IDS = {
     'El Dorado': 'El Dorado ',
     'Photovoltaic ': 'Photovoltaic',
     'Disconnect ': 'Disconnect',
+    # "Big BooM!!" and "Sonic BooM!!" dropped their "!!"; the rest differ only
+    # by letter case. See the note in FRUITY_LEVELS_NLW.
+    'Back on Track': 'Back On Track',
+    'Big BooM!!': 'Big Boom',
+    'Dark Nebula': 'Dark nebula',
+    'Ditched Factory': 'ditched factory',
+    'Girls and Boys': 'Girls and boys',
+    'Hyper Drivers': 'Hyper drivers',
+    'Make It Better': 'Make it Better',
+    'Mojito Funk': 'Mojito funk',
+    'Nuclear': 'nuclear',
+    'Puzzle Trials': 'Puzzle trials',
+    'Shape of the Sun': 'Shape Of The Sun',
+    'Shoebill Premium': 'shoebill premium',
+    'Sonic BooM!!': 'Sonic Boom',
+    'TV Time': 'TV time',
 }
 
 FRUITY_CREATORS_IDS = {

@@ -899,6 +899,12 @@ class TestConstants:
         assert constants.FRUITY_LEVELS_IDS["'10"] == "10"
         assert constants.FRUITY_CREATORS_IDS["Shocksidan"] == "Shocksidian"
         assert constants.FRUITY_LEVELS_HDS["ABLAZE (New Info)"] == "ABLAZE"
+        # The sheet strikes "NightRise" through; formatting is invisible to the
+        # API, so the prefix only disappears through this mapping.
+        assert constants.FRUITY_LEVELS_HDS["NightRise Night of Demon"] == "Night of Demon"
+        # "Sound of Infinity" is deliberately absent: two different levels share
+        # that sheet name and one key cannot map both.
+        assert "Sound of Infinity" not in constants.FRUITY_LEVELS_HDS
 
     def test_moonthly_前缀是两个带尾空格的月亮(self) -> None:
         assert constants.MOONTHLIES_PREFIX == ["\U0001f31a ", "\U0001f31d "]
