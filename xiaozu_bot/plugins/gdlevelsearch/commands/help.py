@@ -25,7 +25,7 @@ async def handle_gdsearchhelp() -> None:
   *gdfullsearch 关卡名 -a      连没评级的一起搜
   *gdfullsearch 关卡名 -d      只搜demon，后面可以跟1-5或easy/medium/hard/insane/extreme
   *gdfullsearch 关卡名 -u 难度  只搜非demon，0-5或auto/easy/normal/hard/harder/insane（0是auto）
-结果多的时候会分页，输入序号选中，n下一页，p上一页，结束取消
+结果多的时候会分页：回复序号选中，翻页发 n/下一页 或 p/上一页，退出发 结束/取消
 
 *gdratings 关卡名或id 看这关在GDDL上每个人给的tier和enjoyment
   -s 排序   tier / enj / date / progress / attempts / rr
@@ -70,7 +70,7 @@ def _format_partial(result: dict, failed: list, skipped: list) -> str:
 async def _handle(event: Event):
     from .. import reload_all  # 延迟导入，避免和插件包装配互相依赖
 
-    await update_cmd.send("🚀 开始执行手动更新...")
+    await update_cmd.send("开始手动更新...")
     try:
         result = await run_all_async()
     except Exception as e:
@@ -79,7 +79,7 @@ async def _handle(event: Event):
             await asyncio.to_thread(reload_all)
         except Exception:
             logger.exception("[gdsearch_update] 更新失败后重载也失败")
-        await update_cmd.finish(f"❌ 更新失败\n{e}")
+        await update_cmd.finish(f"更新失败\n{e}")
         return
 
     # Even a partial failure must reload: successful branches are live now,
@@ -89,14 +89,14 @@ async def _handle(event: Event):
     skipped = result.get("skipped") or []
     if failed or skipped:
         await update_cmd.finish(_format_partial(result, failed, skipped))
-    await update_cmd.finish(f"✅ 更新完成，缓存已重载\n{result}")
+    await update_cmd.finish(f"更新完成，缓存已重载\n{result}")
 
 
 @gdsearch_store_update.handle()
 async def _handle_store_update() -> None:
     from ..updater import gddl_store_update_job
 
-    await gdsearch_store_update.send("🚀 开始更新 GDDL store...")
+    await gdsearch_store_update.send("开始更新 GDDL store...")
     if await gddl_store_update_job():
-        await gdsearch_store_update.finish("✅ GDDL store 更新完成，缓存已重载")
-    await gdsearch_store_update.finish("❌ GDDL store 更新失败，或已有更新正在进行")
+        await gdsearch_store_update.finish("GDDL store 更新完成，缓存已重载")
+    await gdsearch_store_update.finish("GDDL store 更新失败，或已有更新正在进行")

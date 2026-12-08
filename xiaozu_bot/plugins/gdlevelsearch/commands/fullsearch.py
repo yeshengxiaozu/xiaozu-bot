@@ -244,14 +244,14 @@ class FullSearchSession:
         lines = [format_level_line(i, lv) for i, lv in enumerate(levels, start=1)]
 
         last = self.known_last_page
-        hints = ["输入序号选中"]
+        hints = ["回复序号选中"]
         if last is None or self.page < last:
-            hints.append("n 下一页")
+            hints.append("n/下一页")
         if self.page > 0:
-            hints.append("p 上一页")
-        hints.append("结束 取消")
+            hints.append("p/上一页")
+        hints.append("结束/取消")
 
-        return "\n".join([head, *lines, " / ".join(hints)])
+        return "\n".join([head, *lines, "，".join(hints)])
 
 
 def start_session(text: str) -> tuple[FullSearchSession | None, str]:

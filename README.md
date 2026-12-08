@@ -18,7 +18,7 @@
 - **猜图（`guess`）**、**抓图（`zhua`）**、**每日人品（`jrrp`）**、**杂项（`joy`）**、
   **帮助（`xiaozubot_help`）**。
 - `roulette` 只剩 `*map`（随机来张地图）和 `*random`（从给的选项里挑一个）；
-  轮盘和蓝莓经济已经删了。
+  轮盘功能已下线。
 
 ## 安装
 
@@ -73,7 +73,7 @@ python bot.py
 | `zhua` | 随机抓图 |
 | `jrrp` | 今日人品 |
 
-`gdfullsearch` / `gdratings` 结果分页：输序号选中、`n` 下一页、`p` 上一页、`结束` 取消。
+`gdfullsearch` / `gdratings` 结果分页：回复序号选中（仅 `gdfullsearch`），翻页发 `n`/`下一页` 或 `p`/`上一页`，退出发 `结束`/`取消`。
 
 ## 配置与外部依赖
 

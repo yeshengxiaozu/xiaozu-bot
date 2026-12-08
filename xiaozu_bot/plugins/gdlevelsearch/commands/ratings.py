@@ -34,7 +34,7 @@ USAGE = """用法：*gdratings <关卡名或id> [-s <排序>] [-asc|-desc] [-v]
   -asc / -desc 正序/倒序（覆盖默认），两个只能选一个
   -v         只看通关的人
   每个开关只能写一次
-翻页：n 下一页 / p 上一页 / 结束 取消"""
+翻页：回复 n/下一页 或 p/上一页，退出发 结束/取消"""
 
 RATINGS_FLAGS = (
     Flag(("-s",), True, parse_sort),
@@ -283,12 +283,12 @@ class RatingsSession:
 
         hints = []
         if self.page + 1 < self.total_pages:
-            hints.append("n 下一页")
+            hints.append("n/下一页")
         if self.page > 0:
-            hints.append("p 上一页")
-        hints.append("结束 取消")
+            hints.append("p/上一页")
+        hints.append("结束/取消")
 
-        return "\n".join([head, *lines, " / ".join(hints)])
+        return "\n".join([head, *lines, "回复 " + "，".join(hints)])
 
 
 def start_session(text: str) -> tuple[RatingsSession | None, str]:

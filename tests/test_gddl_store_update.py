@@ -193,7 +193,8 @@ async def test_gdsearch_store_update_command_reports_success(
 
     messages = sent_texts(fake_bot)
     assert messages[0].endswith("GDDL store...")
-    assert messages[1].startswith("✅ GDDL store")
+    assert "GDDL store" in messages[1]
+    assert "完成" in messages[1]
 
 
 async def _successful_update() -> bool:

@@ -62,7 +62,7 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
         context_str = "\n".join([f"{k}: {v}" for k, v in context.items()])
 
     msg = f"""
-🚨 数据更新异常
+[数据更新异常]
 
 标题: {title}
 
@@ -143,7 +143,7 @@ def flag_gd_forbidden(request: str) -> None:
 async def _send_forbidden_alert(request: str) -> bool:
     """Send the 403 alert to SUPERUSERS. Returns False when nobody was told."""
     msg = (
-        "🚨 GD API 403\n\n"
+        "[GD API 403]\n\n"
         f"请求: {request}\n\n"
         "这通常是被 Cloudflare / 节点风控了。换节点后重试；"
         "在恢复之前，依赖 GD 官方接口的搜索和 metadata 匹配都会失败。"

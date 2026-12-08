@@ -45,10 +45,9 @@ COMMANDS: dict[str, Cmd] = {
         summary="基于GDDL的demon搜索",
         category="gd",
         detail=(
-            "基于 GDDL 进行仅限demon的关卡查询，结合AREDL/NLW等其他来源的信息；\n"
-            "结果以图片化形式输出，包含所有能查询到且方便排版的内容\n"
-            "如果想要查询nondemon关卡，可以使用*gdfullsearch\n"
-            "5 位以上纯数字会自动识别为关卡 id 并进行直接id搜索"
+            "查本地收录的 demon 关卡（整合 GDDL、AREDL、NLW、Plat chart 等来源），渲染成图发出来。\n"
+            "想搜非 demon 或没收录的关卡用 *gdfullsearch。\n"
+            "输入纯数字会同时按 ID 和名称查，两边都命中就都显示。"
         ),
         examples=("*gdsearch Acu", "*gdsearch 61079355"),
     ),
@@ -57,7 +56,7 @@ COMMANDS: dict[str, Cmd] = {
         summary="基于GD服务器的关卡搜索",
         category="gd",
         detail=(
-            "从gd服务器直接获取数据进行关卡搜索\n"
+            "直接从 GD 服务器搜关卡\n"
             "默认只搜索 rated 关卡\n"
             "-a　　　搜索全部关卡，包括unrate\n"
             "-d 难度　只搜 demon。写 1-5 或\n"
@@ -66,7 +65,7 @@ COMMANDS: dict[str, Cmd] = {
             "-u 难度　只搜非 demon。写 0-5 或\n"
             "　　　　　auto / easy / normal / hard / harder / insane\n"
             "-d 和 -u 不能同时使用（废话），每个开关只能写一次。\n"
-            "一页列出 10 条内容：回复序号选中、回复下一页/上一页翻页，回复结束取消。"
+            "一页列出 10 条：回复序号选中，翻页发 n/下一页 或 p/上一页，退出发 结束/取消。"
         ),
         examples=("*gdfullsearch bloodbath", "*gdfullsearch stereo -a -u 0"),
         constraints="2 分钟不操作自动结束搜索",
@@ -78,10 +77,10 @@ COMMANDS: dict[str, Cmd] = {
         detail=(
             "列出这关在 GDDL 上每个人提交的 tier 和 enjoyment，\n"
             "完全的vibe coding产物！\n"
-            "-s 排序　tier / enj / date / progress / attempts\n"
+            "-s 排序　tier / enj / date / progress / attempts / rr\n"
             "-asc / -desc　正序 / 倒序，不写就用接口自己的默认顺序，两个只能选一个\n"
             "-v　　　只看通关的人\n"
-            "一页列出 10 条内容：回复序号选中、回复下一页/上一页翻页，回复结束取消。\n"
+            "一页列出 10 条：翻页发 n/下一页 或 p/上一页，退出发 结束/取消。\n"
             "如果有多个关卡重名，会列出所有相关关卡的id，请使用id重新搜索"
         ),
         examples=("*gdratings Sky Mirage", "*gdratings 137369971 -s enj -asc"),
@@ -149,8 +148,8 @@ COMMANDS: dict[str, Cmd] = {
         summary="按 Plat tier 随机推一关",
         category="gd",
         detail=(
-            "从 Plat difficulty chart 中随机挑一关并渲染。"
-            "不写 tier 时从所有可用关卡中随机；tier 可写 1-13。"
+            "从 Plat difficulty chart 里随机挑一关发图。\n"
+            "不写 tier 就从全部关卡里随机，tier 可写 1-13。"
         ),
         examples=("*plat随机推关", "*plat随机推关 9"),
     ),
@@ -231,7 +230,7 @@ COMMANDS: dict[str, Cmd] = {
         detail=(
             "放弃当前这道题，公布答案并用红框标出截图位置。\n"
             "题目是全群共享的，所以不是出题的人也能放弃。\n"
-            "放弃不计入统计，但放完才能出下一题。"
+            "放弃不计入统计，当前这题结束了才能出下一题。"
         ),
         examples=("*guess_giveup",),
         constraints="出题后 45 秒内不能放弃",

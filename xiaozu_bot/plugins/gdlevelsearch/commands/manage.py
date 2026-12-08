@@ -59,7 +59,7 @@ USAGE = """*gdsearch_manage —— 手动给自动匹配失败的关卡补 id（
   不写参数：显示待匹配清单（每页 10 条，带序号）
   输入「序号 关卡id」：把 id 写进 metadata 缓存并从未匹配清单移除
   （榜单在后台重建，完成后会再发一条结果）
-  n / p：翻页；结束：退出会话
+  n/下一页、p/上一页：翻页；结束/取消：退出会话
   reload / 重载：只重读磁盘上的本地缓存，不抓网络（读坏了就保留旧数据）
 *gdsearch_status —— 查看待匹配数量、metadata 缓存、数据源状态
                     与上一次更新的失败 job 列表（管理员）"""
@@ -164,7 +164,7 @@ def _render_page(entries: list[dict], page: int, session_id: str) -> str:
         _format_entry(i, e)
         for i, e in enumerate(entries[start : start + PAGE_SIZE], start=start + 1)
     ]
-    lines.append("输入「序号 关卡id」匹配；n 下一页 / p 上一页；结束 退出")
+    lines.append("发「序号 关卡id」匹配；翻页发 n/下一页、p/上一页；退出发 结束/取消")
     return "\n".join(lines)
 
 
