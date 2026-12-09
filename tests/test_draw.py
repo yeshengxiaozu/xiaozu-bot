@@ -535,6 +535,7 @@ def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
 THUMB_URL = "https://levelthumbs.prevter.me/thumbnail/128/medium"
 THUMB_BASE_URL = "https://levelthumbs.prevter.me/thumbnail/128"
+THUMB_SMALL_URL = "https://levelthumbs.prevter.me/thumbnail/128/small"
 
 
 class TestFetchThumbnail:
@@ -615,7 +616,11 @@ class TestFetchThumbnail:
     async def test_5xx_is_retried_on_both_urls(
         self, stub_httpx: Any, no_sleep: list[float]
     ) -> None:
-        """每个 URL 各重试满 3 次，退避 0.6 / 1.2（最后一次不再睡）"""
+        """每个 URL 各重试满 3 次，退避 0.6 / 1.2（最后一次不再睡）
+
+        503 属于重试状态码，三轮打完全部抛 ServiceUnavailable —— 重试预算已经
+        烧光，不该再去试 /small（那条只给「立刻返回 5xx」的尺寸级故障兜底）。
+        """
         stub_httpx.get(THUMB_URL, httpx.Response(503))
         stub_httpx.get(THUMB_BASE_URL, httpx.Response(503))
 
@@ -627,6 +632,41 @@ class TestFetchThumbnail:
             pytest.approx(0.6),
             pytest.approx(1.2),
         ]
+
+    async def test_530_on_both_sizes_falls_back_to_the_small_variant(
+        self, stub_httpx: Any, no_sleep: list[float]
+    ) -> None:
+        """Cloudflare 530 是按尺寸返回的：medium 和原图都挂时 /small 还能出图"""
+        payload = png_bytes()
+        stub_httpx.get(THUMB_URL, httpx.Response(530))
+        stub_httpx.get(THUMB_BASE_URL, httpx.Response(530))
+        stub_httpx.get(THUMB_SMALL_URL, httpx.Response(200, content=payload))
+
+        assert await _fetch_thumbnail("128") == payload
+        # 530 不在重试状态码里，三个 URL 各只打一次
+        assert stub_httpx.urls == [THUMB_URL, THUMB_BASE_URL, THUMB_SMALL_URL]
+        assert no_sleep == []
+
+    async def test_530_everywhere_still_gives_up(
+        self, stub_httpx: Any, no_sleep: list[float]
+    ) -> None:
+        """三个尺寸都 5xx 时返回 None，别无限试下去"""
+        stub_httpx.get(THUMB_URL, httpx.Response(530))
+        stub_httpx.get(THUMB_BASE_URL, httpx.Response(530))
+        stub_httpx.get(THUMB_SMALL_URL, httpx.Response(530))
+
+        assert await _fetch_thumbnail("128") is None
+        assert stub_httpx.urls == [THUMB_URL, THUMB_BASE_URL, THUMB_SMALL_URL]
+
+    async def test_404_never_tries_the_small_variant(
+        self, stub_httpx: Any, no_sleep: list[float]
+    ) -> None:
+        """404 是「这关没有缩略图」，换尺寸也没用，不该多打一次"""
+        stub_httpx.get(THUMB_URL, httpx.Response(404))
+        stub_httpx.get(THUMB_BASE_URL, httpx.Response(404))
+
+        assert await _fetch_thumbnail("128") is None
+        assert stub_httpx.urls == [THUMB_URL, THUMB_BASE_URL]
 
     async def test_recovers_on_a_later_attempt(
         self, stub_httpx: Any, no_sleep: list[float]

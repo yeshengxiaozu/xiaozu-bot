@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 
 from nonebot import logger
 
@@ -11,6 +12,7 @@ from ..constants import (
     HTTP_NOT_FOUND,
     HTTP_OK,
     HTTP_RETRY_ATTEMPTS,
+    HTTP_SERVER_ERROR,
     HTTP_TIMEOUT,
     USER_AGENT,
 )
@@ -20,6 +22,20 @@ THUMB_RETRIES = HTTP_RETRY_ATTEMPTS
 THUMB_BACKOFF = 0.6
 THUMB_CACHE_KIND = "thumbnails"
 THUMB_CACHE_SUFFIX = ".webp"
+# levelthumbs serves one object at several sizes, and its failures are per size:
+# Cloudflare answers 530 with "error code: 1033" (origin tunnel down) for
+# /medium and the full-size URL while /small still returns the same screenshot.
+# /small is 640x360, above the 480x270 slot the card draws into, so it is a
+# usable last resort instead of the grey placeholder.
+THUMB_SMALL_VARIANT = "small"
+
+
+@dataclass(slots=True, frozen=True)
+class _Fetched:
+    """One variant's outcome. ``status`` is None when no response arrived."""
+
+    content: bytes | None
+    status: int | None
 
 
 async def _none() -> None:
@@ -46,7 +62,7 @@ def _thumbnail_id_for(level_id: int | None) -> str:
     return str(level_id)
 
 
-async def _fetch_url(url: str, headers: dict[str, str]) -> bytes | None:
+async def _fetch_url(url: str, headers: dict[str, str]) -> _Fetched:
     """Fetch one thumbnail URL with bounded retries and a 404 fast path."""
     try:
         response = await async_request(
@@ -59,28 +75,49 @@ async def _fetch_url(url: str, headers: dict[str, str]) -> bytes | None:
         )
     except Exception as exc:
         logger.warning(f"[thumbnail] exhausted retries: {url}: {exc}")
-        return None
+        return _Fetched(None, None)
 
     if response.status_code == HTTP_NOT_FOUND:
         logger.info(f"[thumbnail] no thumbnail (404): {url}")
-        return None
+        return _Fetched(None, response.status_code)
     if response.status_code == HTTP_OK and response.content:
-        return response.content
+        return _Fetched(response.content, response.status_code)
     logger.warning(f"[thumbnail] non-retryable HTTP {response.status_code}: {url}")
-    return None
+    return _Fetched(None, response.status_code)
+
+
+def _is_server_error(status: int | None) -> bool:
+    return status is not None and status >= HTTP_SERVER_ERROR
 
 
 async def _fetch_thumbnail(thumbnail_id: str) -> bytes | None:
-    """Fetch a thumbnail, retrying without the /medium suffix on failure."""
+    """Fetch a thumbnail, degrading to smaller variants when the size is broken.
+
+    Both the /medium and the full-size URL can answer 5xx while the object
+    itself is fine (see ``THUMB_SMALL_VARIANT``). That fallback is deliberately
+    not applied to transport failures: those already burned the retry budget on
+    two URLs, and a third one would only add latency.
+    """
     headers = {"User-Agent": USER_AGENT, "Accept": "image/webp,image/*;q=0.8"}
     base_url = f"https://levelthumbs.prevter.me/thumbnail/{thumbnail_id}"
 
-    content = await _fetch_url(f"{base_url}/medium", headers)
-    if content is not None:
-        return content
+    medium = await _fetch_url(f"{base_url}/medium", headers)
+    if medium.content is not None:
+        return medium.content
 
     logger.info(f"[thumbnail] retrying without /medium: {thumbnail_id}")
-    return await _fetch_url(base_url, headers)
+    full = await _fetch_url(base_url, headers)
+    if full.content is not None:
+        return full.content
+
+    if _is_server_error(medium.status) and _is_server_error(full.status):
+        logger.info(
+            f"[thumbnail] 5xx on both sizes, trying /{THUMB_SMALL_VARIANT}: "
+            f"{thumbnail_id}"
+        )
+        small = await _fetch_url(f"{base_url}/{THUMB_SMALL_VARIANT}", headers)
+        return small.content
+    return None
 
 async def fetch_thumbnail(level_id: int|str) -> bytes | None:
     numeric = int(level_id)
