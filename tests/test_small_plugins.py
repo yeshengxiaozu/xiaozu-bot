@@ -3065,17 +3065,14 @@ class TestGuessMisc:
     # 生产代码里 Image.open() 从来不 close，gc 的时候会冒 ResourceWarning，
     # 这里只是把噪音压住，别的用例照常暴露
     @pytest.mark.filterwarnings("ignore::ResourceWarning")
-    async def test_guess_test_crashes_on_images_smaller_than_the_crop(
+    async def test_guess_test_handles_images_smaller_than_the_crop(
         self, guess_env, fake_bot, make_group_event, monkeypatch
     ):
-        """*guess_test 里是 `randint(0, width - 256)`，没有 max(0, ...) 兜底
-
-        图比裁剪框小就直接 ValueError；正经出题走的 _crop_and_save 是有兜底的。
-        """
+        """*guess_test clamps crop origin with max(0, ...) for small images."""
         _, data_dir, _ = guess_env
         small = data_dir / "Fake" / "Level" / "shot.png"
         Image.new("RGB", (100, 100), (10, 20, 30)).save(small)
         monkeypatch.setattr(random, "choice", lambda seq: seq[0])
 
-        with pytest.raises(ValueError, match="empty range|empty|randrange"):
-            await run_handler(guess.guess_test, fake_bot, make_group_event())
+        assert await run_handler(guess.guess_test, fake_bot, make_group_event()) is True
+        assert len(sent_messages(fake_bot)) == 5

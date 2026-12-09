@@ -114,7 +114,7 @@ def _transport_plan(url: str, mode: str) -> tuple[bool, ...]:
             return (True,)
         logger.warning(
             "[http] proxy-only request but no system proxy is configured; "
-            "falling back to direct: %s",
+            "falling back to direct: {}",
             safe_url(url),
         )
         return (False,)
@@ -323,9 +323,12 @@ def request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
-            _remember_transport(host, use_proxy)
             _notify_forbidden(method, url, response)
             if response.status_code not in policy.retry_statuses:
+                # Never overwrite global transport memory from custom clients
+                # or retryable error responses.
+                if client is None:
+                    _remember_transport(host, use_proxy)
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
             logger.warning(
@@ -377,12 +380,12 @@ async def async_request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
-            _remember_transport(host, use_proxy)
             _notify_forbidden(method, url, response)
             retry_response = response.status_code in policy.retry_statuses or (
                 retry_if is not None and retry_if(response)
             )
             if not retry_response:
+                _remember_transport(host, use_proxy)
                 return response
             last_error = RuntimeError(f"HTTP {response.status_code}")
             logger.warning(

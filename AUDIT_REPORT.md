@@ -430,52 +430,9 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 
 ## 三、改进优先级
 
-### 第一梯队：立即处理（本周内）
-
-安全事件，需要**吊销凭据**而非仅改代码：
-
-1. **C-1** 吊销并轮换 GDDL API key → 改为环境变量 → 清理 Git 历史
-2. **C-2** 吊销并轮换 Google Sheets key → 删除静默回退分支
-3. **H-1** 删除 `DEFAULT_VERIFY = CA_BUNDLE or False` 的 `or False`
-4. **L-15** 清理 `.env.dev.bak`
-
-> 前两项涉及凭据轮换，**不能只改代码**——旧密钥在 Git 历史里仍然有效。
-
-### 第二梯队：本迭代（影响用户可见行为）
-
-5. **H-12** `zhua` 缺失文件 → 最易复现的崩溃（1/65 概率）
-6. **H-13** `ai` 的 `finish()` 被 `except Exception` 吞掉 → 错误信息丢失
-7. **H-7** `search.py` 异常分支仍渲染废图 → 改为直接报错
-8. **H-6** `draw.py` 污染共享缓存 `plat_info.tags`
-9. **H-3** 出图 + PNG 编码移出事件循环（**收益最大的单项性能修复**）
-
-### 第三梯队：下个迭代（并发与数据一致性）
-
-10. **H-5** 五个内存索引的重建竞态 → 统一为"构建新容器 + 原子替换"
-11. **H-4** `_collect_result` 补 `CancelledError`
-12. **H-11 / M-16** `guess` 出题竞态 + `zhua` 冷却竞态 → 占位前置
-13. **H-8 / H-9** `say` 模型双检锁 + TTS 信号量与超时
-14. **H-15** 搜索会话键改为 `get_context_id` + 任务生命周期管理
-15. **M-2 / M-3 / M-11** 统一走 `write_json_atomic`（顺带消除死代码）
-
-### 第四梯队：持续改进
-
-16. **H-14** `ai` 上下文 TTL + 限流
-17. **M-1** `JsonRedis` 落盘 debounce
-18. **M-4 / M-5 / M-6 / M-7** 其余性能项（to_thread、并发化、字体缓存、惰性解压）
-19. **M-20** 管理员/白名单配置化
-20. **L-1** `updater/jobs` 抽取公共抓取模板（~700 行重复）
-21. **L-16** 评估引入 `S` 规则集
-
-### 建议的工程动作（横切）
-
-- **补跑一次测试**：本次环境无可用 3.12 解释器（`.venv/Scripts/python.exe`
-  指向已删除的 Codex 运行时），建议修复 venv 后跑 `pytest` 交叉验证。
-- **为本次每个修复补测试**：项目已有 1387 个用例且覆盖到每一个生产模块，
-  这个基础很好，修复时同步补测试的成本很低。
-- **加 pre-commit 密钥扫描**：C-1/C-2 这类问题靠人工 review 拦不住。
-- **异步规范写入 `AGENTS.md`**：明确"`async def` 处理器内禁止同步 I/O，
-  一律 `await asyncio.to_thread(...)`"，避免 H-3/H-10/M-4 这类模式反复出现。
+当年的四梯队排期已全部执行完毕（逐条见第五节修复记录），不再保留过期的工作表。
+仍未处理的三项在 `MAINTAINING.md` 第 10 节常维护：**L-15**（`.env.dev.bak`）、
+**L-1**（`updater/jobs` 重复抓取）、**M-20**（管理员 / 禁用群 ID 硬编码）。
 
 ---
 
@@ -553,11 +510,8 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 
 ### 5.3 未处理（按约定 / 有意保留）
 
-- **C-1 / C-2 两个硬编码密钥**：按"两个 key 加起来没有半分钱"的指示未动。
-  注意它们仍在 Git 历史里，将来若打算公开仓库仍需吊销。
-- **L-15 `.env.dev.bak`**、**L-16 ruff 未启用 `S` 规则**：按"机器人 token 没太大办法"未动。
-- **H-5 五个内存索引的重建竞态**、**H-4 已随本次改掉**、**M-9 GDDL staging 不发布**、
-  **L-1 `updater/jobs` ~700 行重复**、**M-20 管理员 ID 硬编码**：
+- **L-15 `.env.dev.bak`**：仍留在本机工作目录，未入库、不含凭据，暂不删。
+- **L-1 `updater/jobs` ~700 行重复**、**M-20 管理员 ID 硬编码**：
   均属需要改动结构或配置的较大重构，本次未做，建议单独排期。
 
 ### 5.4 关于测试环境
@@ -576,112 +530,9 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 
 ## 六、未处理项详解
 
-对 5.3 里剩下的五项逐个展开。**含一处对第二节 H-5 原始建议的更正**（见 6.1）。
+对 5.3 里剩下的两项逐个展开。
 
-### 6.1 H-5 —— 五个内存索引的重建竞态
-
-**是什么。** 五个模块把榜单数据常驻内存，updater 跑完后调 `reload()` 重建。重建方式
-一律是**原地清空再逐条填充**，而读侧**完全不加锁**。
-
-| 模块 | 索引声明 | 重建方式 |
-|---|---|---|
-| `api/gddl_store.py:33-35` | `levels` / `by_id` / `_by_name` | `_rebuild_indexes()`（172-190）三个 `clear()` 后 append |
-| `api/nlwapi.py:81-90` | 4 个 list + 4 个 dict | `reload()`（154-165）先 clear 四个 list，`get_nlw_levels()` 再 append，`_rebuild_dicts()` 再逐个 `dct.clear()` 重填 |
-| `api/ratedplusapi.py:56-58` | `levels` / `by_name` / `by_id` | `levels[:] = parsed`，然后两个 `clear()` + 重填 |
-| `api/unratedlevels.py:36-38` | 同上 | 同上 |
-| `api/aredlapi.py:209-211` | `aredllevels` / `arepllevels` / `aredl_dict` | `reload()`（214-238）`clear()` + `extend()` |
-
-**为什么错。** 写侧是 updater 线程（`updater/__init__.py` 里的 `to_thread(reload_all)`），
-读侧是搜索线程池（`services/search.py:_lookup_sources`，分池后是 `_INDEX_EXECUTOR`）
-和出图线程（`draw.py` 的 `to_thread(create_level_image)`）。并发时：
-
-1. 读者看到**空表**（clear 之后、append 之前）→ 搜索返回空 → 用户看到"没找到"；
-2. 读者看到**半张表**；
-3. 最坏：`nlwapi.py:198` 的 `for level in (*nlwlevels, *idslevels, ...)` 迭代期间
-   另一侧 clear/append。list 按索引迭代不会抛异常但会静默截断；**dict 边迭代边改会抛
-   `RuntimeError: dictionary changed size during iteration`**。
-
-症状是"明明有关卡却搜不到，过一会儿又好了"——静默错误，最难排查。只在每天 03:00
-更新那几分钟内出现。
-
-**⚠️ 更正：我第二节给的方案是错的。** 当时建议"先建新容器 → 一次性原子替换模块全局名"。
-**不能这么做**：`nlwapi.py:159` 和 `aredlapi.py:218` 的注释都写明了——别的模块是用
-`from .nlwapi import nlwlevels` 把**引用**拿走的，重新赋值它们看不到，会一直读旧数据。
-所以必须在**原地修改**的前提下加锁，而不是换成重新绑定。
-
-**正确修法**（原地改 + 锁，照 `api/listsapi.py` 的路子）：
-
-- 每个模块加 `_lock = threading.RLock()`；
-- `reload()` 先在**局部变量**里把新数据完整解析构造好（全程不碰共享状态），
-  然后在锁内一次性写回：`levels[:] = new`、`by_id.clear(); by_id.update(new_by_id)`、
-  `_by_name.clear(); _by_name.update(new_by_name)`；
-- 所有读函数也在锁内取快照；
-- `nlwapi.get_nlw_levels()` 现在直接 append 到模块级 list，要改成**返回**新 list，
-  由 `reload()` 在锁内做 `levels[:] = new`。
-
-参考 `api/listsapi.py`：全仓库唯一做对了的，`_cache_lock` 包住 `reload()` 和
-`_get_lists()`，而且它可以整体替换 `_cache`（因为没人 `from ... import _cache`）。
-
-代价：读侧加锁略微降低并发度，但这些都是纯内存微秒级操作，锁竞争可忽略。
-
-### 6.2 H-4 —— 已随本次修复
-
-`services/search.py:_collect_result` 已显式捕获 `CancelledError` 并返回 None。
-补充了回归测试 `test_cancelled_future_is_reported_as_no_result`（直接用
-`Future()` + `cancel()` 构造 cancelled future，不依赖时序）。
-
-### 6.3 M-9 —— GDDL staging 不发布
-
-**调度**（都在 `updater/__init__.py`）：
-
-- 03:00 `daily_update_job`（`register_daily_update_job`，hour=3）
-- 07:00 `gddl_snapshot_refresh_job`（`register_gddl_snapshot_refresh_job`）
-
-**03:00 的流程**（`daily_update_job`，180-218 行）：
-
-```
-_create_background_task(gddl_update_job())   # 第 204-206 行，不 await
-result = await run_all_async()               # 主流水线，约 5 分钟
-... reload_all()                             # 第 216-218 行
-```
-
-**数据流**：
-
-- `gddl.fetch()`（`jobs/gddl.py:19-21`）→ `gddl_store.refresh(staged("gddl_levels.json"), reload_after=False)`
-- `staged()`（`updater/paths.py`）返回 `STAGING_DIR / name` —— **写进 `data/.staging/`**
-  （注意不是 `staged_or_published()`，后者才带 data/ 回退）
-- `reload_after=False` → 不重建内存索引
-- 主流水线 `run_all_async()`（`runner.py:71-114`）：开头 `clear_staging()`（82 行），
-  两层 STAGES 跑完后调 `publish()`（112 行）把 staging 搬进 data/
-
-**为什么丢**：
-
-1. 主流水线约 5 分钟，GDDL 约 20 分钟（docstring 第 190 行）。主流水线 `publish()`
-   时 GDDL 的 staging 文件还没生成，自然没被搬。
-2. GDDL 跑完后**没有任何地方再调 `publish()`** —— 全仓库 `publish()` 调用点只有
-   `runner.py:112` 和 `commands/manage.py` 的手动补 id 分支。
-3. 第二天 03:00 主流水线开头 `clear_staging()` 把那个孤立文件删掉。
-4. 即使侥幸被 publish，`reload_after=False` 加上主流水线的 `reload_all()` 已经在
-   ~03:05 跑完，内存索引也不会更新——要等 07:00 那个 job。
-
-**这是竞态，不是必然失败**：实测 `data/gddl_levels.json` 的 mtime 是 `10-28 03:08`。
-那天主流水线比平时慢（或 GDDL 比平时快），`publish()` 落在 GDDL 完成之后，文件**恰好**
-被发布了。所以症状是"GDDL 数据偶尔新、偶尔是几天前的"，比"永远不更新"更像玄学。
-
-**修法**（推荐 A）：
-
-- **A（最小改动）**：让 GDDL 直写 `data/`，和 07:00 的 job 保持一致——
-  `gddl_store.refresh(reload_after=True)`（默认 `path` 就是 `DATA_FILE`）。
-  理由：staging 那套协议是为"整批原子发布、防止五个文件里三个新两个旧"设计的；
-  GDDL 是**单个、独立、失败不影响别人**的快照，本来就不该走它。写坏的风险由
-  `refresh()` 内部的 `MIN_KEEP_RATIO` 和 failed_pages 合并逻辑兜着。
-- **B**：保留 staging，但 `gddl_update_job()` 成功后自己 `publish()` + `reload()`。
-  注意此时主流水线可能已经 `clear_staging()` 过了，所以 B 必须让 GDDL 也持有
-  `runner._lock`，或者干脆错开启动时间。
-
-无论 A 还是 B，**成功后都要重建内存索引**，否则文件更新了但搜索还在用昨天的内存表。
-
-### 6.4 L-1 —— `updater/jobs/` 约 700 行重复
+### 6.1 L-1 —— `updater/jobs/` 约 700 行重复
 
 目录共 3157 行。重复集中在两组：
 
@@ -725,7 +576,7 @@ URL、字段名（`levelID` / `level_id`、`position` / `placement`）。
 很容易把某个榜单的特例错误处理掉。**建议先给四个榜单各补一条"列映射 → 期望输出"的
 测试再动手**，否则抽完没法证明行为没变。
 
-### 6.5 M-20 —— 管理员 ID 硬编码
+### 6.2 M-20 —— 管理员 ID 硬编码
 
 **全部位置**（当前行号，我改过 `say`/`joy`/`ai`，以现状为准）：
 

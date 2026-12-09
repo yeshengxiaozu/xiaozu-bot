@@ -232,10 +232,13 @@ def _plat_id(value: object) -> int | None:
     ids are real levels, and 0 means "this level does not exist".
     """
     text = str(value).strip() if value is not None else ""
-    if not text or text == "0":
+    if not text:
         return None
     body = text.removeprefix("-")
-    return int(text) if body.isdigit() else None
+    if not (body.isascii() and body.isdigit() and len(body) <= 12):
+        return None
+    number = int(text)
+    return number if number != 0 else None
 
 
 class Platapi:
@@ -257,7 +260,9 @@ class Platapi:
     def getrandomlevelbytier(tier: int | str | None = None) -> PlatInfo | None:
         """Return a random usable main entry, optionally filtered by tier."""
         tier_text = None if tier is None else str(tier).strip()
-        if tier_text is not None and not tier_text.isdigit():
+        if tier_text is not None and not (
+            tier_text.isascii() and tier_text.isdigit() and len(tier_text) <= 6
+        ):
             return None
 
         candidates = []

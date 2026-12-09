@@ -105,7 +105,7 @@ def _load_static_rgba(path: Path) -> Image.Image | None:
     try:
         return Image.open(path).convert("RGBA")
     except (OSError, ValueError) as exc:
-        logger.error("[gdlevelsearch.draw] 静态资源读不了 %s: %s", path, exc)
+        logger.error("[gdlevelsearch.draw] 静态资源读不了 {}: {}", path, exc)
         return None
 
 
@@ -439,7 +439,7 @@ def _draw_background(data: LevelRenderData) -> Image.Image:
                 left_bg = left_bg.resize((W, H), Image.Resampling.LANCZOS)
             left_bg_layer.paste(left_bg, (0, 0), left_bg)
         except Exception as e:
-            logger.error("[gdlevelsearch.draw] ERROR: %s", e)
+            logger.error("[gdlevelsearch.draw] ERROR: {}", e)
     left_bg_masked = Image.composite(left_bg_layer, Image.new("RGBA", (W, H), (0, 0, 0, 0)), panel_mask)
 
     right_bg_layer = Image.new("RGBA", (W, H), (255, 255, 255, 255))
@@ -659,7 +659,7 @@ def _draw_sidebar(img: Image.Image, data: LevelRenderData) -> Image.Image:
             else:
                 img.paste(cropped, (sb_rect[0], bg_y_top), cropped)
         except Exception as e:
-            logger.error("[gdlevelsearch.draw] ERROR: %s", e)
+            logger.error("[gdlevelsearch.draw] ERROR: {}", e)
 
     draw = ImageDraw.Draw(img)
     y_text = y_start
@@ -802,8 +802,13 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     # 手写白名单是纯内存查表，顺手带上；只有人工录入过的关卡才有值
     unrated_note = UnratedLevels.get_note(level_id)
 
+    # A Legacy AREDL row carries no rank: the level fell off the extreme chart
+    # and belongs to one of the (insane/hard/medium/easy) demon lists instead.
+    # Look that up even when AREDL has an entry, so the legacy row cannot shadow
+    # it. Same fallback order as Nlw.getlevelbyid: a Legacy entry only wins
+    # when nothing better is available.
     list_rank = None
-    if aredl_info is None and plat_info is None:
+    if plat_info is None and not _aredl_entry_is_ranked(aredl_info):
         list_rank = Lists.search_level(level_id)
     nong_song = nong_index.get(str(level_id))
 
@@ -822,6 +827,18 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
         nong_song=nong_song,
         unrated_note=unrated_note,
     )
+
+
+def _aredl_entry_is_ranked(aredl_info: AREDLLevel | None) -> bool:
+    """Whether an AREDL entry is a live placement instead of a legacy row.
+
+    Legacy rows stay in the snapshot so lookups keep working, but they sit at
+    the tail of the chart with no meaningful rank. AREDL covers extreme demons
+    and the IDL/HDL/MDL/EDL lists cover the non-extreme ones, so a legacy row
+    must yield to a demon-list placement instead of printing "AREDL #Legacy"
+    over it.
+    """
+    return aredl_info is not None and getattr(aredl_info, "status", None) != "Legacy"
 
 
 def _aredl_rank_text(
@@ -934,7 +951,7 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
             rank_parts.append(f"{plat_info.pemonlist}(Pemonlist)")
         elif aredl_info:
             rank_parts.append(f"{aredl_info.position}(AREDL)")
-    elif aredl_info:
+    elif aredl_info is not None and _aredl_entry_is_ranked(aredl_info):
         aredl_rank = _aredl_rank_text(
             aredl_info, data.aredl_solo_info, data.aredl_two_player_info
         )
@@ -944,7 +961,11 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
         if edel is not None and not getattr(aredl_info, "is_edel_pending", False):
             rank_parts.append(f"EDEL {edel:.1f}")
     elif data.list_rank:
+        # Non-extreme level: the demon list is the authoritative rank.
         rank_parts.append(data.list_rank)
+    elif aredl_info is not None:
+        # Legacy row and no demon-list placement either: keep the only signal.
+        rank_parts.append("AREDL #Legacy")
     elif data.ratedplus_rank and data.ratedplus_rank <= 150:
         rank_parts.append(f"Rated+ #{data.ratedplus_rank}")
     rank_line = " | ".join(rank_parts) if rank_parts else ""

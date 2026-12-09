@@ -191,6 +191,7 @@ select = [
     "FURB",  # refurb
     "TRY",   # tryceratops
     "RUF",   # Ruff-specific rules
+    "S",     # flake8-bandit —— 安全类检查，2026-12-09 起进门禁
 ]
 ignore = [
     "E402",    # module-import-not-at-top-of-file  # nonebot2 require() violates this
@@ -298,6 +299,16 @@ ignore = [
     "DTZ005", # call-datetime-now-without-tzinfo —— 这个 bot 全程用本地时间，
               # 每日人品、对局超时都是按本地时区算的，加 tz 反而要改语义
     "SIM105", # suppressible-exception
+
+    # --- 第四批：引入 S（bandit）之后逐条读过存量，只剩这两类 ---
+    # 全仓库 21 条命中有 19 条落在这里，其余两条（`try/except/pass` 的取消路径、
+    # 独立脚本里 exec 读 constants.py）用 `# noqa` 就地说明，不进全局名单。
+    "S311",   # suspicious-non-cryptographic-random-usage —— random 只用来掷骰、
+              # 抽图、挑台词（guess/jrrp/joy/roulette/zhua/dailydemon），没有任何
+              # 一处拿它生成凭据、token 或签名，换成 secrets 只会让语义更难读。
+    "S324",   # insecure-hash-function —— adapter_compat 里 md5/sha1 是 QQ
+              # 上传接口**要求**填的文件校验和字段（post_*_upload_prepare 的
+              # md5 / sha1 / md5_10m），算的是我们自己发出去的字节，不是安全摘要。
 ]
 
 # 追加了三个字符：
@@ -332,6 +343,11 @@ max-statements = 80
     "ANN",     # 用例不写类型标注
     "PLR2004", # magic-value-comparison —— 断言里当然全是字面量
     "S101",    # assert —— 用例的全部意义就是 assert
+    "S105", "S106",  # hardcoded-password-string / -assign —— 假的 token、
+                     # `secret="test-secret"` 就是测协议字段用的，没有真凭据
+    "S108",    # hardcoded-temp-file —— "/tmp/x.wav" 只是被 monkeypatch 掉的桩值
+    "S603",    # subprocess-without-shell —— 两条都跑 [sys.executable, ...]，
+                     # 实参是仓库里的脚本名，不是拼出来的 shell 串
     "PLR0915", # too-many-statements —— 长一点的场景用例可以接受
 
     # ARG 这一族**必须**在 tests/ 里关掉，不是图省事：

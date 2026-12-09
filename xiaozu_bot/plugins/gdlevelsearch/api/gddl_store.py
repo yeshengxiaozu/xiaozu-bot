@@ -68,7 +68,7 @@ def _number(value: Any) -> float | None:
 
 
 def _matches(level: dict[str, Any], filters: dict[str, Any]) -> bool:
-    name = filters.get("Name")
+    name = filters.get("name")
     if name is not None and str(level.get("name") or "").strip().lower() != str(name).strip().lower():
         return False
 
@@ -334,11 +334,13 @@ def fetch_all_levels() -> FetchResult | None:
         failed_pages: list[int] = []
         for level in first.get("data") or []:
             if isinstance(level, dict) and "id" in level:
-                if "isInPack" in level:
-                    del level['isInPack']
-                if "isComplete" in level:
-                    del level['isComplete']
-                seen[int(level["id"])] = level
+                try:
+                    level_id = int(level["id"])
+                except (TypeError, ValueError):
+                    continue
+                level.pop("isInPack", None)
+                level.pop("isComplete", None)
+                seen[level_id] = level
 
         for batch_start in range(1, pages, FETCH_WORKERS):
             # Keep a short pause between batches to avoid overwhelming the API.
@@ -358,7 +360,13 @@ def fetch_all_levels() -> FetchResult | None:
                     continue
                 for level in payload.get("data") or []:
                     if isinstance(level, dict) and "id" in level:
-                        seen[int(level["id"])] = level
+                        try:
+                            level_id = int(level["id"])
+                        except (TypeError, ValueError):
+                            continue
+                        level.pop("isInPack", None)
+                        level.pop("isComplete", None)
+                        seen[level_id] = level
                 if number % 50 == 0:
                     logger.info(f"[gddl_store] page {number} fetched")
 

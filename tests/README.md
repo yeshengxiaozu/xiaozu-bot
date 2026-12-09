@@ -1,21 +1,26 @@
 # 测试说明
 
-## 怎么跑
-
 ## 文件一览
 
 | 文件 | 测什么 |
 | --- | --- |
 | `test_harness_smoke.py` | 脚手架本身：nonebot 初始化、fixture、断网守卫 |
-| `test_json_storage.py` | `utils/json_storage.py` + `scripts/migrate_redis_to_json.py` |
-| `test_gdapi.py` | `gdlevelsearch/gdapi.py`（GD 官方服务器协议解析） |
-| `test_gd_sources.py` | GDDL / NLW / plat / pointercrate（rated+）/ icons / dailydemon 几个数据源 |
-| `test_search_and_ratings.py` | `fullsearch.py` / `ratings.py` 两个分页会话 |
+| `test_adapter_compat.py` | OneBot V11 / QQ 适配器兼容层与富媒体上传 |
+| `test_env_loading.py` | `utils/env.py` 与 `bot.py` 环境变量加载 |
+| `test_http.py` | `utils/http_client.py` 传输策略、重试与密钥脱敏 |
+| `test_args_parser.py` / `test_gd_args.py` | 通用参数与 GD 命令参数解析 |
+| `test_json_storage.py` / `test_json_storage_sweep.py` | `utils/json_storage.py`、清扫节流与 Redis 迁移脚本 |
+| `test_gdapi.py` | `gdlevelsearch/api/gdapi.py`（GD 官方服务器协议解析） |
+| `test_gd_sources.py` / `test_listsapi.py` / `test_nlw_name_index.py` | GDDL / NLW / plat / pointercrate（rated+）/ lists / icons / dailydemon 数据源与索引 |
+| `test_gd_resilience.py` | 离线回退、代理与外部故障韧性 |
+| `test_search_and_ratings.py` | `commands/fullsearch.py` / `commands/ratings.py` 两个分页会话 |
 | `test_gdlevelsearch_entry.py` | `gdlevelsearch/__init__.py`：`search_by_name`、`reload_all`、各命令 handler |
-| `test_draw.py` | `gdlevelsearch/draw.py` 里的纯函数与 `_fetch_thumbnail` |
-| `test_updater.py` | `gdlevelsearch/updater/` 整条抓取流水线 |
+| `test_gdsearch_manage.py` | `*gdsearch_manage` / `*gdsearch_status` 管理与后台重建 |
+| `test_draw.py` | `gdlevelsearch/render/draw.py` 里的纯函数与 `_fetch_thumbnail` |
+| `test_updater.py` / `test_updater_isolation.py` / `test_gddl_store_update.py` | `gdlevelsearch/updater/` 抓取流水线、依赖隔离与 GDDL 快照刷新 |
 | `test_small_plugins.py` | jrrp / joy / roulette / zhua / say / ai / guess |
 | `test_help.py` | xiaozubot_help 的命令表、隐藏分类与 handler |
+| `test_audit_scripts.py` | 离线审计脚本与源码密钥扫描守卫 |
 
 ## 怎么跑
 
@@ -51,7 +56,6 @@ test 模块被收集之前，`tests/conftest.py` 在**模块级**（不是 fixtu
 | `DEFAULT_USER_ID` | `12345` |
 | `DEFAULT_GROUP_ID` | `67890` |
 | `DEFAULT_TIME` | `1700000000` |
-| `GAME_WHITELIST_GROUP_IDS` | `(1035708051, 870217476)` |
 
 要用就 `from tests.conftest import SUPERUSER_ID`。
 
@@ -169,9 +173,7 @@ URL 匹配：先全等，再看登记的串是不是请求 URL 的子串（方�
 - `pythonpath = ["."]`
 - `asyncio_mode = "auto"` —— **`async def test_xxx` 不用加 `@pytest.mark.asyncio`**，直接写就行
 - `asyncio_default_fixture_loop_scope = "function"` —— 每个用例一个新事件循环
-- `addopts = "-ra --strict-config"`
-- `filterwarnings`：基线是 `default`（显示但不炸）；`xiaozu_bot` 自己发出的
-  `DeprecationWarning` 会当错误。**没设成全局 `error`** 是因为模块级 import 的 warning
-  每进程只触发一次，全局 error 会变成「谁先 import 谁挂」的顺序依赖。
+- `addopts = "-ra"`（不加 `--strict-config`，避免本地未装可选插件时整套测试无法收集）
+- `filterwarnings`：基线是 `default`（显示但不炸），并屏蔽三方库的已知废弃噪音。**没设成全局 `error`** 是因为模块级 import 的 warning 每进程只触发一次，全局 error 会变成「谁先 import 谁挂」的顺序依赖。
 - `markers`：已登记 `slow` / `integration` / `updater`。没登记的 marker 只警告不报错
   （没开 `--strict-markers`，就是为了不卡住并行加测试的人）。

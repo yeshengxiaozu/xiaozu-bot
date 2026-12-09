@@ -73,7 +73,7 @@ rebuild_tasks: set[asyncio.Task] = set()
 
 # 还有重建任务在排队/运行中的会话。它们不能按 SESSION_SECONDS 过期：定时
 # 更新持锁的时间可能比这还长，管理员会在等结果的过程中被静默踢出会话。
-_pending_sessions: set[str] = set()
+_pending_sessions: dict[str, int] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +199,7 @@ def _start_rebuild(
     # 提交时先续期并标记 pending：任务可能要在锁上排十几分钟，等待期间
     # 会话不能被过期掉，否则管理员下一条消息直接落进 matcher 的空档。
     _touch_session(session_id, page)
-    _pending_sessions.add(session_id)
+    _pending_sessions[session_id] = _pending_sessions.get(session_id, 0) + 1
     task = asyncio.create_task(
         _rebuild_after_manual_id(bot, event, session_id, entry, level_id, page)
     )
@@ -228,29 +228,36 @@ async def _rebuild_after_manual_id(
     recorded = False
     rebuilt = False
     remaining: list[dict] = []
-    async with runner._lock:
-        try:
-            _apply_manual_id(entry, level_id)
-            remaining = [
-                e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
-            ]
-            save_unmatched(remaining)
-            recorded = True
-            # from_published：只读正式快照。流水线之外的这次调用不该把
-            # staging 里上一次失败留下的中间产物当成输入绕道发布。
-            result = await asyncio.to_thread(getmetadata.main, from_published=True)
-            processed = _processed_files(result)
-            # publish() must be told which files this run rewrote: with no
-            # allowed set it pushes every file in the shared staging dir.
-            await asyncio.to_thread(publish, processed)
-            # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
-            # 还是 import 时读进来的旧榜单。
-            await asyncio.to_thread(reload_all, offline=True)
-            rebuilt = True
-        except Exception:
-            logger.exception("[gdsearch_manage] 后台重建榜单失败")
-
-    _pending_sessions.discard(session_id)
+    try:
+        async with runner._lock:
+            try:
+                _apply_manual_id(entry, level_id)
+                remaining = [
+                    e for e in load_unmatched() if _entry_key(e) != _entry_key(entry)
+                ]
+                save_unmatched(remaining)
+                recorded = True
+                # from_published：只读正式快照。流水线之外的这次调用不该把
+                # staging 里上一次失败留下的中间产物当成输入绕道发布。
+                result = await asyncio.to_thread(getmetadata.main, from_published=True)
+                processed = _processed_files(result)
+                # publish() must be told which files this run rewrote: with no
+                # allowed set it pushes every file in the shared staging dir.
+                await asyncio.to_thread(publish, processed)
+                # 手工补 id 的承诺是「立刻生效」：发布完必须重载，否则内存里
+                # 还是 import 时读进来的旧榜单。
+                await asyncio.to_thread(reload_all, offline=True)
+                rebuilt = True
+            except Exception:
+                logger.exception("[gdsearch_manage] 后台重建榜单失败")
+    finally:
+        # Decrement refcount even on CancelledError so concurrent rebuilds
+        # neither drop the session early nor leak it forever.
+        pending_left = _pending_sessions.get(session_id, 0) - 1
+        if pending_left > 0:
+            _pending_sessions[session_id] = pending_left
+        else:
+            _pending_sessions.pop(session_id, None)
     if recorded and not remaining:
         _drop_session(session_id)
     elif session_id in manage_sessions:
@@ -278,16 +285,17 @@ async def _process_input(event: Event, text: str, bot: Bot) -> str | None:
     """处理一次管理输入；返回要发的文本，None 表示看不懂（调用方决定怎么回）。"""
     session_id = event.get_session_id()
 
-    if text in STOP_WORDS:
+    lowered = text.lower()
+    if lowered in STOP_WORDS:
         _drop_session(session_id)
         return "已退出管理会话"
 
-    if text in HELP_WORDS:
+    if lowered in HELP_WORDS:
         return USAGE
 
     # 必须放在 load_unmatched() 之前：待匹配清单为空时那边会提前 return，
     # 于是「清单是空的」这种最常见的时刻反而重载不了。
-    if text in RELOAD_WORDS:
+    if lowered in RELOAD_WORDS:
         try:
             await asyncio.to_thread(reload_all, offline=True)
         except Exception:
@@ -333,9 +341,9 @@ async def _process_input(event: Event, text: str, bot: Bot) -> str | None:
         _start_rebuild(bot, event, entry, level_id, page)
         return "已记录，正在后台重建榜单……（完成后会再发一条结果）"
 
-    if text in NEXT_WORDS or text in PREV_WORDS:
+    if lowered in NEXT_WORDS or lowered in PREV_WORDS:
         page = manage_sessions.get(session_id, {}).get("page", 1)
-        page = page + 1 if text in NEXT_WORDS else page - 1
+        page = page + 1 if lowered in NEXT_WORDS else page - 1
         return _render_page(entries, page, session_id)
 
     if text == "":
@@ -350,7 +358,9 @@ async def _process_input(event: Event, text: str, bot: Bot) -> str | None:
 gdsearchmanage = on_command("gdsearch_manage", permission=SUPERUSER, priority=1, block=True)
 # priority 1 (not 100): lower numbers run first, and a session selector that
 # runs after every on_command can be swallowed by any block=True matcher.
-gdsearchmanage_select = on_message(Rule(has_manage_session), priority=1, block=False)
+gdsearchmanage_select = on_message(
+    Rule(has_manage_session), permission=SUPERUSER, priority=1, block=False
+)
 
 
 @gdsearchmanage.handle()

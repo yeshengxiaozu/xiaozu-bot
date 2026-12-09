@@ -76,7 +76,7 @@ def write_json_atomic(
             try:
                 Path(temporary_name).unlink()
             except OSError:
-                logger.warning("atomic JSON temporary cleanup failed: %s", temporary_name)
+                logger.warning("atomic JSON temporary cleanup failed: {}", temporary_name)
 
 
 class JsonRedis:
@@ -112,12 +112,11 @@ class JsonRedis:
         here fails plugin import, which is the outage this class exists to
         avoid.
         """
-        if not (self.file_path.exists() and self.file_path.stat().st_size > 0):
-            self.data = {}
-            self._save()
-            return
-
         try:
+            if not (self.file_path.exists() and self.file_path.stat().st_size > 0):
+                self.data = {}
+                self._save()
+                return
             with self.file_path.open("r", encoding="utf-8") as f:
                 payload = json.load(f)
         except UnicodeDecodeError:
@@ -230,15 +229,22 @@ class JsonRedis:
         value about to disappear, not a request to make it permanent.
         """
         with self.lock:
+            if self._write_disabled:
+                raise OSError(f"JsonRedis writes are disabled: {self.file_path}")
             now = time.time()
+            staged: dict[str, Any] = {}
             for key, value, ttl in items:
                 if ttl is not None and ttl <= 0:
                     raise ValueError(f"{key}: ttl must be positive or None, got {ttl}")
                 if ttl is not None:
-                    self.data[key] = {"_val": value, "_exp": now + ttl}
+                    staged[key] = {"_val": value, "_exp": now + ttl}
                 else:
-                    self.data[key] = value
-            write_json_atomic(self.file_path, self.data, indent=4)
+                    staged[key] = value
+            # Stage into a copy first so validation or disk errors never
+            # leave in-memory state partially mutated.
+            updated = {**self.data, **staged}
+            write_json_atomic(self.file_path, updated, indent=4)
+            self.data = updated
 
     def incr(self, key: str, amount: int = 1) -> int:
         """Atomically increase a counter and return the new value.

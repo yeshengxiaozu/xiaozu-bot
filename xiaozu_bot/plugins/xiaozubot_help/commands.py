@@ -257,7 +257,6 @@ COMMANDS: dict[str, Cmd] = {
             "每天零点重置。"
         ),
         examples=("*jrrp",),
-        constraints="只能在群里用",
     ),
     "zhua": Cmd(
         usage="*zhua",
@@ -307,7 +306,7 @@ COMMANDS: dict[str, Cmd] = {
             "第二个参数是文中「推出已经有…了」的时长，不给就随机一个。"
         ),
         examples=("*jwz 蔚蓝", "*jwz 几何冲刺 8年"),
-        constraints="只能在群里用；参数太长（超过 100 字）会被忽略",
+        constraints="参数太长（超过 100 字）会被忽略",
     ),
     "today": Cmd(
         usage="*today 词1 词2 词3",
@@ -319,7 +318,7 @@ COMMANDS: dict[str, Cmd] = {
             "多一个少一个都不行。"
         ),
         examples=("*today 蔚蓝 小卒 生日",),
-        constraints="只能在群里用；参数太长（超过 100 字）会被忽略",
+        constraints="参数太长（超过 100 字）会被忽略",
     ),
     "ultra": Cmd(
         usage="*ultra [事物 幕后黑手]",
@@ -332,7 +331,7 @@ COMMANDS: dict[str, Cmd] = {
             "只给一个参数不会有内容，等于提示你参数不够。"
         ),
         examples=("*ultra", "*ultra 原神 米哈游"),
-        constraints="只能在群里用；参数太长（超过 100 字）会被忽略",
+        constraints="参数太长（超过 100 字）会被忽略",
     ),
     "nsdd": Cmd(
         usage="*nsdd",
@@ -342,7 +341,6 @@ COMMANDS: dict[str, Cmd] = {
             "「你说的对，但是……」那套文学，在几段写死的文案里随机发一段。\n不吃参数。"
         ),
         examples=("*nsdd",),
-        constraints="只能在群里用",
     ),
     "news": Cmd(
         usage="*news",
@@ -351,7 +349,6 @@ COMMANDS: dict[str, Cmd] = {
         aliases=("公告", "新闻"),
         detail="看最近的更新公告。不吃参数。",
         examples=("*news", "*公告"),
-        constraints="只能在群里用",
     ),
     "戳一戳": Cmd(
         usage="戳一戳小小卒（不是命令）",

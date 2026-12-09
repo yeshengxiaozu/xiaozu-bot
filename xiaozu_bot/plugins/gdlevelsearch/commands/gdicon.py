@@ -11,7 +11,7 @@ from xiaozu_bot.utils.adapter_compat import send_image
 from xiaozu_bot.utils.args import Flag
 from xiaozu_bot.utils.gd_args import ArgError, parse_flags
 
-from ..api.gdapi import get_user_by_name
+from ..api.gdapi import GDAPIBlocked, get_user_by_name
 from ..render import icons
 
 # 单独一条命令，不塞进 *gduser —— 九个 gamemode 就是九次本地渲染，
@@ -55,7 +55,10 @@ async def handle_gdicon(bot: Bot, event: Event, arg: Message = CommandArg()) -> 
     if not name:
         await gdicon.finish("请给一个 GD 用户名")
 
-    user = await asyncio.to_thread(get_user_by_name, name)
+    try:
+        user = await asyncio.to_thread(get_user_by_name, name)
+    except GDAPIBlocked:
+        await gdicon.finish("GD 官方接口暂时不可用（节点被风控了），请稍后再试")
     if user is None:
         await gdicon.finish(f"没有找到用户「{name}」")
 

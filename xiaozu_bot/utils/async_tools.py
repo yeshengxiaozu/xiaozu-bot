@@ -22,6 +22,8 @@ async def await_thread_completion(func: Callable[[], T]) -> T:
     except asyncio.CancelledError:
         try:
             await task
-        except Exception:
+        # The worker's own error is not what the caller asked about: the caller
+        # was cancelled, so CancelledError is re-raised below.
+        except Exception:  # noqa: S110
             pass
         raise

@@ -119,8 +119,8 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
 # The HTTP layer calls flag_gd_forbidden() from worker threads. Keep that path
 # lock-free: the watcher task is the only consumer and does the sending.
 _forbidden_queue: queue.Queue[str] = queue.Queue(maxsize=1)
-_last_forbidden_alert = 0.0
 FORBIDDEN_ALERT_COOLDOWN = 10 * 60
+_last_forbidden_alert = -float(FORBIDDEN_ALERT_COOLDOWN)
 
 
 def flag_gd_forbidden(request: str) -> None:

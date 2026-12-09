@@ -46,12 +46,13 @@ def _id_number(value: object) -> int | None:
     0, empty text, None and pointers such as See "X" are all unusable.
     """
     text = str(value).strip() if value is not None else ""
-    if not text or text == "0":
+    if not text:
         return None
     body = text.removeprefix("-")
-    if not body.isdigit():
+    if not (body.isascii() and body.isdigit() and len(body) <= 12):
         return None
-    return int(text)
+    number = int(text)
+    return number if number != 0 else None
 
 @dataclass
 class PlatLevel:

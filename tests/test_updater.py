@@ -2942,9 +2942,6 @@ class TestSheetAPI:
         service = FakeSheetsService(
             values_result={"values": [["a"], ["b"], ["c"]]},
             get_results=[
-                # 第一次 get：拿 sheetId
-                {"sheets": [{"properties": {"title": "S", "sheetId": 7}}]},
-                # 第二次 get：带 gridData 的备注
                 {
                     "sheets": [
                         {
@@ -2967,28 +2964,53 @@ class TestSheetAPI:
         )
 
         assert out == ["a[n1]", "b", "c[n3]"]
-        assert service.get_calls[1]["includeGridData"] is True
-        assert service.get_calls[1]["ranges"] == ["'S'!E:E"]
+        assert service.get_calls == [
+            {
+                "spreadsheetId": "SID",
+                "ranges": ["'S'!E:E"],
+                "fields": "sheets/data/startRow,sheets/data/rowData/values/note",
+            }
+        ]
 
-    def test_get_column_values_with_note_找不到工作表时抛_ValueError(self) -> None:
+    def test_get_column_values_with_note_支持_startRow_偏移(self) -> None:
         service = FakeSheetsService(
-            values_result={"values": [["a"]]},
-            get_results=[{"sheets": [{"properties": {"title": "别的表", "sheetId": 1}}]}],
+            values_result={"values": [["a"], ["b"], ["c"], ["d"]]},
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "data": [
+                                {
+                                    "startRow": 2,
+                                    "rowData": [
+                                        {"values": [{"note": "n3"}]},
+                                        {"values": [{"note": "n4"}]},
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ],
         )
-        with pytest.raises(ValueError, match="未找到工作表"):
-            googlesheetapi.SheetAPI.get_column_values_with_note(service, "SID", "S", "E")
+        out = googlesheetapi.SheetAPI.get_column_values_with_note(
+            service, "SID", "S", "E"
+        )
+
+        assert out == ["a", "b", "c[n3]", "d[n4]"]
+        assert len(service.get_calls) == 1
 
     def test_get_column_values_with_note_没有备注时原样返回(self) -> None:
         service = FakeSheetsService(
             values_result={"values": [["a"], ["b"]]},
             get_results=[
-                {"sheets": [{"properties": {"title": "S", "sheetId": 1}}]},
                 {"sheets": [{"data": [{}]}]},
             ],
         )
         assert googlesheetapi.SheetAPI.get_column_values_with_note(
             service, "SID", "S", "A"
         ) == ["a", "b"]
+        assert len(service.get_calls) == 1
 
 
 # ==========================================================================
@@ -4195,17 +4217,13 @@ class TestDailyUpdateJob:
 
 
 class TestSetupUpdaterSslPatch:
-    """setup_updater() 往 ssl._create_default_https_context 上挂 certifi 的 CA。
+    """setup_updater() must not mutate stdlib ssl._create_default_https_context.
 
-    标准库把这个名字当**工厂函数**用：http.client.HTTPSConnection.__init__ 里是
-    `context = ssl._create_default_https_context()`。所以只能挂可调用对象。
-    以前这里挂的是 `ssl.create_default_context(cafile=...)` 的**返回值**（一个
-    SSLContext 实例），于是这个模块一被 import（bot 启动时 gdlevelsearch/__init__.py
-    就会 import 它），整个进程里任何不显式传 context 的 HTTPS 连接都炸 TypeError。
-
-    requests/urllib3 自己建 context，所以没受影响 —— 这也是它一直没被发现的原因。
-    真正会踩到的是 urllib.request.urlopen("https://...")、httplib2
-    （google-api-python-client 用的就是它）这类走标准库默认 context 的调用方。
+    Historically setup_updater() replaced ssl._create_default_https_context at
+    import time (first with an SSLContext instance, breaking all stdlib HTTPS
+    callers with TypeError, and later with a certifi partial). Every HTTP path
+    in this repo already uses httpx/requests with certifi, so leaving the
+    stdlib hook untouched avoids process-wide side effects on other adapters.
     """
 
     def test_挂上去的是工厂而不是_SSLContext_实例(self) -> None:
@@ -4228,14 +4246,13 @@ class TestSetupUpdaterSslPatch:
             is not ssl._create_default_https_context()
         )
 
-    def test_建出来的_context_用的是_certifi_的_CA_且开着校验(self) -> None:
+    def test_标准库默认_context_仍开着校验(self) -> None:
         import ssl
 
         ctx = ssl._create_default_https_context()
 
         assert ctx.verify_mode == ssl.CERT_REQUIRED
         assert ctx.check_hostname is True
-        # certifi 那份 CA bundle 确实装进去了
         assert ctx.cert_store_stats()["x509_ca"] > 0
 
     def test_标准库建_HTTPS_连接不再_TypeError(self) -> None:
@@ -4247,22 +4264,23 @@ class TestSetupUpdaterSslPatch:
 
         assert conn._context.verify_mode == ssl.CERT_REQUIRED
 
-    def test_setup_updater_可以重复调用(
+    def test_setup_updater_不改写全局_ssl_且可以重复调用(
         self, data_dirs: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """import 期已经调过一次；再调一次不该把工厂降级成实例。
-
-        带上 data_dirs：setup_updater 里会 ensure_dirs()，不重定向的话
-        会在仓库里真的建出 data/.staging。
-        """
+        """setup_updater() creates updater dirs without touching global SSL state."""
         import ssl
 
-        monkeypatch.setattr(ssl, "_create_default_https_context", ssl.create_default_context)
+        def sentinel_factory() -> ssl.SSLContext:
+            return ssl.create_default_context()
+
+        monkeypatch.setattr(ssl, "_create_default_https_context", sentinel_factory)
 
         updater_pkg.setup_updater()
+        updater_pkg.setup_updater()
 
-        assert callable(ssl._create_default_https_context)
-        assert isinstance(ssl._create_default_https_context(), ssl.SSLContext)
+        assert ssl._create_default_https_context is sentinel_factory
+        assert data_dirs.data.is_dir()
+        assert data_dirs.staging.is_dir()
 
 
 # ==========================================================================

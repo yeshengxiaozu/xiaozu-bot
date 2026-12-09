@@ -240,7 +240,7 @@ async def _synthesize(text: str, instruct: str | None) -> str:
     except asyncio.TimeoutError:
         job.abandon()
         logger.warning(
-            "say: 合成超过 %s 秒，放弃等待（后台推理结束时自己删音频）", TTS_TIMEOUT
+            "say: 合成超过 {} 秒，放弃等待（后台推理结束时自己删音频）", TTS_TIMEOUT
         )
         raise
     except asyncio.CancelledError:
@@ -323,7 +323,7 @@ async def handle_function(
         await react(bot, event, "424")
         return
     # 把指令参数转换成文本和指令参数分开
-    parts = str(arg).split(maxsplit=1)
+    parts = arg.extract_plain_text().strip().split(maxsplit=1)
     text = parts[1] if len(parts) > 1 else ""
     instruct = parts[0] if len(parts) > 0 else ""
     if len(text) == 0:
@@ -334,4 +334,4 @@ async def handle_function(
         await react(bot, event, "424")
         await say_instructed.finish("请善待小小卒！")
     await _speak(say_instructed, bot, event, text, instruct)
-    await say_instructed.finish("")
+    await say_instructed.finish()

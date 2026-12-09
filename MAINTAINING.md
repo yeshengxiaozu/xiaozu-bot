@@ -86,13 +86,13 @@ ruff check --fix .    # 大部分能自动修
 | 加了个新插件 | **0** | 新插件不写测试完全没问题 |
 
 **升级依赖那一行展开说**：要么 0 个，要么 700 个，中间没有。
-700 个的时候不要慌，**只有三个地方要改**：
+700 个的时候不要慌，**只有两个地方要改**：
 
 - `tests/test_small_plugins.py` 里的 `run_handler()`
 - `tests/conftest.py` 里 `FakeBot.call_api`
 
-所有 handler 测试都是从这三个口子进去的，nonebot 换了内部 API 就是它们仨先炸。
-改完这三个，几百个用例一起变绿。
+所有 handler 测试都是从这两个口子进去的，nonebot 换了内部 API 就是它们先炸。
+改完这两处，几百个用例一起变绿。
 
 ---
 
@@ -134,7 +134,7 @@ ruff check --fix .    # 大部分能自动修
 | `tests/conftest.py` | 整套测试的地基，还有那个「不许联网」的守卫。删了所有用例都跑不起来，而且会真的去连 GD 的服务器 |
 | `tests/test_harness_smoke.py` | 验证地基本身是好的。它挂了，别的用例全都不可信 |
 | `tests/test_updater.py::TestGetMetadata` | `getmetadata.py` 用了 `DATA_DIR` 却没 import，`main()` 第一句就 NameError。它是更新流程第二阶段且失败即中止 —— 也就是说**更新器从来没有真正发布过数据** |
-| `tests/test_updater.py::TestSetupUpdaterSslPatch` | `ssl._create_default_https_context` 被赋成了一个 SSLContext 实例，而标准库把这个名字当工厂函数调用。全进程的 HTTPS 从 bot 启动那刻起就是坏的 |
+| `tests/test_updater.py::TestSetupUpdaterSslPatch` | 曾经把 `ssl._create_default_https_context` 赋成 SSLContext 实例导致全进程 HTTPS 崩溃；现已移除全局 SSL patch，此组用例守住 `setup_updater()` 不改写全局 SSL 工厂 |
 | `tests/test_updater.py::TestPaths` | 「跑完才发布」那套 staging → 正式目录的搬运。它坏了会用半截数据覆盖好数据 |
 | `tests/test_json_storage.py::TestLoadAndSave` | storage.json 写坏时要改名留档、从空的重来，而不是抛异常。它抛异常的话插件在 import 期就挂了，整个 bot 起不来 |
 | `tests/test_small_plugins.py` 里的 `TestGuess*` 空题库守卫 | 题库为空（干净 clone 就是这个状态）时 `*guess_start` 会死循环，把整个事件循环拖死 |
@@ -431,14 +431,13 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 ## 10. 已知技术债（来自 2026-10-30 代码审计）
 
 一次性的静态审计见 `AUDIT_REPORT.md`，那份报告里发现的问题**大部分当时就修掉了**。
-下面这些是**当时有意保留、至今还没排期**的，出问题先怀疑它们。每一项在报告第六节有
-完整分析（含对第二节某些错误方案的更正），这里是速查。
+下面这些是**至今还没排期**的，出问题先怀疑它们。每一项在报告第六节有完整分析
+（含对第二节某些错误方案的更正），这里是速查。
 
 | 编号 | 问题 | 为什么还没修 | 详情 |
 |---|---|---|---|
-| C-1 / C-2 | GDDL、Google Sheets 两个 API key 曾硬编码进源码并进了 Git 历史 | 源码与旧报告里的副本已删（改读 `GDDL_API_KEY` / `GOOGLE_SHEETS_API_KEY`），但**历史提交里还是明文**：必须先在服务端吊销重签，再决定要不要清理历史 | `AUDIT_REPORT.md` §2.1 |
-| L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手 | §6.4 |
-| M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.5 |
+| L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手（这部分**已经补完**，见 `tests/test_updater.py::TestSheetBuildersCommon`） | §6.1 |
+| M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.2 |
 
 「主人」不再写死：`ai` 的清空指令、`say` 的 500 字豁免和 `*say_i` 白名单都改判
 `SUPERUSER`，也就是 `.env` 的 `SUPERUSERS`。现在只跑 QQ 适配器，填 openid 就行；
@@ -449,27 +448,9 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 前缀 —— 原来是裸 openid 交给 `send_private`，QQ 适配器第一步就抛
 `AdapterFeatureUnsupported`，所以「发过通知」只体现在日志里，人从来没收到过。
 
-2026-11-26 复核时关掉了两项：
+还有一条待处理：
 
-- **H-5**：`gddl_store` / `nlwapi` / `ratedplusapi` / `unratedlevels` / `aredlapi`
-  都改成「锁外建新表 → 锁内原地替换」，读侧取快照或整体走同一把 `RLock`。
-  原地替换这一点不能改成重新赋值：别的模块可能拿着 `nlwlevels` 这类引用。
-- **M-9**：`updater/jobs/gddl.py` 改为直写 `data/gddl_levels.json` 并
-  `reload_after=True`，不再依赖主流水线的 `publish()`。
-
-两条小项也还没动：
-
-- **L-15**：`.env.dev.bak` 明文含 bot 凭据的备份，躺在工作目录（已被 `.gitignore` 盖住、未入库）。确认无需保留后删掉，或移出仓库目录。
-- **L-16**：`pyproject` 没启用 ruff `S`（flake8-bandit）规则集，没有任何安全类静态门禁。评估只对新代码生效地引入。
-
-2026-12-01 复核又记下两条（都还没修）：
-
-- **`ai` 的上下文和发出去的文本不一致**：写进 `context_map` 的是原始 `reply`（含 emoji），
-  真正发到群里的却是去掉 emoji 的版本。下一轮把历史回放给模型时，模型看到的是群里
-  从没出现过的 emoji 文本。
-- **`guess` 的认输路径和出题路径没有互斥**：`*guess` / `*guess_giveup` 与 `*guess_start`
-  都会写同一个 `{session}.png`。出题路径已经有 `.prev` 备份可以回滚，认输画框没有 ——
-  两者同时跑会把对方的图覆盖掉。
+- **L-15**：`.env.dev.bak` 仍留在本机工作目录（未入库，已被 `.gitignore` 盖住；核实不含凭据，见第 11 节）。确认无需保留后删掉，或移出仓库目录。
 
 
 ---
@@ -517,6 +498,11 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 | `ai/__init__.py`（复核补） | 同一会话并发两轮 `*ai` 会互相覆盖上下文：轻则丢一轮历史，重则出现连续两条 `user` | 按会话一把 `asyncio.Lock` 串行（锁带引用计数，归零即从表里删掉）；上下文只在回复非空时才写 |
 | `guess/__init__.py`（复核补） | 出题发图失败时只回滚了答案和冷却，磁盘上的裁剪图已经是新题的，于是「旧答案 + 新图」被配在一起 | 先把旧图备份成 `{session}.png.prev`，发图失败连图一起回滚、成功后删备份；私聊覆盖旧题前显式清掉旧题 |
 | `say/__init__.py`（复核补） | `wait_for` 超时后推理线程恰好在 `abandon()` 之前完成，那份音频既没人发也没人删，永久留在工作目录 | `_TTSJob.abandon()` 看到已经产生的文件就一并删掉；`finish` 与 `abandon` 谁先到都不会留下文件 |
+| `updater/__init__.py`（复核补） | import 期 `setup_updater()` 全局改写 `ssl._create_default_https_context`，波及进程内其他适配器与插件 | 移除全局 SSL patch（现有 HTTP 调用均经 `httpx`/`requests` 自带 certifi），单测守住 `setup_updater()` 不触碰标准库 SSL 工厂 |
+| `jobs/googlesheetapi.py`（复核补） | `get_column_values_with_note` 多发一次无用的全表 `spreadsheets.get` 且未传 `fields` 掩码、未按 `startRow` 校正行号 | 移除冗余元数据请求，改用 `fields="sheets/data/startRow,sheets/data/rowData/values/note"` 精准取备注并按 `startRow` 偏移对齐 |
+| `pyproject.toml`（复核补） | ruff 没启用 `S`（bandit），没有任何安全类静态门禁 | 启用 `S`。全仓库 21 条命中里 18 条是 `random` 掷骰/抽图（S311）与 QQ 上传接口要求的 md5/sha1 校验和（S324），逐条核过后写进 ignore 并注明理由；余下 `async_tools` 的取消路径（S110）与独立脚本读 constants 的 `exec`（S102）就地 `noqa` |
+| `xiaozubot_help/commands.py`（复核补） | `jrrp` / `jwz` / `today` / `ultra` / `nsdd` / `news` 都标着「只能在群里用」，但注册的 matcher 只有 `rule_notban`，私聊照样触发 | 删掉这句不成立的限制，只保留真实存在的「超过 100 字会被忽略」 |
+| `tests/test_gddl_store_update.py` / `test_updater_isolation.py`（复核补） | 弱测试：`lambda: called.append(...) or True` 恒为真；`hasattr(module, "reload_all")` 在 import 时就为真 | 换成普通函数并补 `refresh -> False` 分支（断言上报且返回 False）；启动钩子用例改成真的调一次 `reload_all(offline=True)` 并比对内存表长度 |
 
 ### 凭据轮换（2026-11-30 已完成）
 
@@ -574,8 +560,8 @@ force push 要传 1.13 GiB，GitHub 每次都在 89% 处回 HTTP 408 掐断**；
 
 还没做的：
 
-- **L-15 / L-16** 同上一节，没动。其中 L-15 的 `.env.dev.bak` 只在本机工作目录里
-  （未入库），内容只有 `LOG_LEVEL` / 旧 `SUPERUSERS` / 空 `QQ_BOTS`，没有凭据。
+- **L-15** 同上一节，没动。`.env.dev.bak` 只在本机工作目录里（未入库），内容只有
+  `LOG_LEVEL` / 旧 `SUPERUSERS` / 空 `QQ_BOTS`，没有凭据。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
 手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照

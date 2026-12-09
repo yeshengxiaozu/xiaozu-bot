@@ -123,8 +123,9 @@ async def handle_zhua(bot: Bot, event: Event) -> None:
     user_id = get_user_id(event)
     cooldown_key = f"zhua_cd_{user_id}"
     if r.get(cooldown_key) == "waiting":
-        t = r.ttl(cooldown_key)
-        await zhua.finish(f"别抓啦，{t}秒后再来吧", at_sender=True)
+        remaining = r.ttl(cooldown_key)
+        if remaining != -2:
+            await zhua.finish(f"别抓啦，{remaining}秒后再来吧", at_sender=True)
 
     candidates = _available_files()
     if not candidates:

@@ -29,7 +29,7 @@ async def _clean_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
     """每个用例独立的会话状态、后台任务表与上一次更新状态。"""
     monkeypatch.setattr(manage, "manage_sessions", {})
     monkeypatch.setattr(manage, "rebuild_tasks", set())
-    monkeypatch.setattr(manage, "_pending_sessions", set())
+    monkeypatch.setattr(manage, "_pending_sessions", {})
     # 模块级的 asyncio.Lock 在第一次真正等待时绑定事件循环，而 pytest-asyncio
     # 每个用例一个新 loop；换一把新的，免得「在别的用例的 loop 上等锁」抛
     # RuntimeError（那样测出来的是测试环境，不是被测行为）。

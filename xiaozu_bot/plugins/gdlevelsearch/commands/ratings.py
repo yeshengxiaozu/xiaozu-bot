@@ -6,6 +6,7 @@
 
 import asyncio
 import itertools
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -370,7 +371,8 @@ async def clear_ratings(bot: Bot, event: Event, session_id: str) -> None:
     ratings_sessions.pop(session_id, None)
     ratings_timeouts.pop(session_id, None)
     _session_generations.pop(session_id, None)
-    await bot.send(event, "评分列表超时，已结束")
+    with suppress(Exception):
+        await bot.send(event, "评分列表超时，已结束")
 
 
 def _arm_ratings_timeout(bot: Bot, event: Event, session_id: str) -> None:

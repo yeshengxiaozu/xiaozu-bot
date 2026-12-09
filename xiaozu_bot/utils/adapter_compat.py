@@ -657,7 +657,7 @@ async def react(
         return True
 
     logger.debug(
-        "Adapter %s does not support reactions for %s",
+        "Adapter {} does not support reactions for {}",
         type(bot).__name__,
         type(event).__name__,
     )

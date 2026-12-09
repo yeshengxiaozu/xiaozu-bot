@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -46,13 +47,21 @@ def _paths_for(kind: str, key: str, suffix: str) -> tuple[Path, Path]:
 def _prune(directory: Path, keep: int | None = None) -> None:
     """Drop the least recently modified entries once the cap is exceeded."""
     limit = CACHE_MAX_ENTRIES if keep is None else keep
+    stamped: list[tuple[float, Path]] = []
     try:
-        entries = sorted(
-            (entry for entry in directory.iterdir() if entry.is_file()),
-            key=lambda entry: entry.stat().st_mtime,
-        )
+        for entry in directory.iterdir():
+            # Skip in-flight atomic write temp files.
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_file():
+                    stamped.append((entry.stat().st_mtime, entry))
+            except OSError:
+                continue
     except OSError:
         return
+    stamped.sort(key=lambda item: item[0])
+    entries = [entry for _, entry in stamped]
     overflow = len(entries) - limit
     if overflow <= 0:
         return
@@ -66,7 +75,7 @@ def _prune(directory: Path, keep: int | None = None) -> None:
 
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)

@@ -26,7 +26,7 @@ async def handle_platrandom(
 
     tier: int | None = None
     if args:
-        if not args[0].isdigit():
+        if not (args[0].isascii() and args[0].isdigit() and len(args[0]) <= 6):
             await platrandom.finish("tier 要是 1-13 之间的整数")
         tier = int(args[0])
         if not PLAT_TIER_MIN <= tier <= PLAT_TIER_MAX:

@@ -1175,6 +1175,20 @@ class TestAredlRankLine:
 
         assert draw._build_render_data(data).rank_line == "AREDL #Legacy"
 
+    def test_legacy_row_yields_to_a_demon_list_rank(self) -> None:
+        """Demoted off the extreme chart: IDL/HDL/MDL/EDL is the real placement."""
+        legacy = _aredl_level(position=1640, status="Legacy")
+        data = _fetched(aredl_info=legacy, aredl_solo_info=legacy, list_rank="IDL #20")
+
+        assert draw._build_render_data(data).rank_line == "IDL #20"
+
+    def test_live_aredl_rank_beats_the_demon_list(self) -> None:
+        """AREDL covers extreme demons, so a live placement keeps the line."""
+        live = _aredl_level(position=83)
+        data = _fetched(aredl_info=live, aredl_solo_info=live, list_rank="IDL #20")
+
+        assert draw._build_render_data(data).rank_line == "AREDL #83"
+
     def test_missing_pair_index_falls_back_to_the_exposed_entry(self) -> None:
         """AREPL / 旧缓存没有 pair 索引，不能因此把名次整个丢掉。"""
         primary = _aredl_level(position=42)
@@ -1228,6 +1242,50 @@ class TestAredlRankLine:
 
         assert fetched.aredl_solo_info is None
         assert fetched.aredl_two_player_info is None
+
+    async def test_pipeline_queries_the_demon_list_for_a_legacy_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Legacy AREDL 没有名次，必须再去查一次 IDL/HDL/MDL/EDL。"""
+        legacy = _aredl_level(position=1640, status="Legacy")
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(draw.Gddl, "getlevelbyid", lambda *_args: None)
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: legacy)
+        monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (legacy, None))
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: "IDL #20")
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert fetched.list_rank == "IDL #20"
+        assert draw._build_render_data(fetched).rank_line == "IDL #20"
+
+    async def test_pipeline_skips_the_demon_list_for_a_live_aredl_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Extreme demon：在 AREDL 上还有名次时不必再查四个榜单。"""
+        live = _aredl_level(position=83)
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(draw.Gddl, "getlevelbyid", lambda *_args: None)
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: live)
+        monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (live, None))
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+
+        def _boom(_id: int) -> Any:
+            raise AssertionError("a live AREDL placement needs no demon-list lookup")
+
+        monkeypatch.setattr(draw.Lists, "search_level", _boom)
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert fetched.list_rank is None
+        assert draw._build_render_data(fetched).rank_line == "AREDL #83"
 
 
 # ==========================================================================

@@ -271,7 +271,7 @@ async def handle_ai(
         # 只记规模，不记原文：DEBUG 一旦落盘或转发出去，日志接收方就能看到本轮
         # 和之前的全部聊天内容。
         logger.debug(
-            "AI request: model=%s messages=%d chars=%d",
+            "AI request: model={} messages={} chars={}",
             model,
             len(messages),
             sum(len(m.get("content") or "") for m in messages),
@@ -302,7 +302,7 @@ async def handle_ai(
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
             status = e.response.status_code if e.response is not None else "?"
-            logger.exception("AI API returned HTTP %s", status)
+            logger.exception("AI API returned HTTP {}", status)
             await ai_cmd.finish(f"API请求失败: HTTP {status}")
         except Exception:
             logger.exception("Request to AI API failed")
@@ -313,7 +313,7 @@ async def handle_ai(
         except ValueError:
             # Never dump the body: it can carry the echoed conversation.
             logger.error(
-                "AI response is not JSON (status=%s, %d chars)",
+                "AI response is not JSON (status={}, {} chars)",
                 getattr(resp, "status_code", "?"),
                 len(getattr(resp, "text", "")),
             )
@@ -322,7 +322,7 @@ async def handle_ai(
         reply = _extract_reply(data)
         if not reply:
             shape = list(data) if isinstance(data, dict) else type(data).__name__
-            logger.error("无法解析 API 返回，顶层字段: %s", shape)
+            logger.error("无法解析 API 返回，顶层字段: {}", shape)
             await ai_cmd.finish("无法解析 API 返回")
 
         # ===== 发送回复 =====

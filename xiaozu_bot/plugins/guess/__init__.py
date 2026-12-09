@@ -376,10 +376,10 @@ def _parse_position(position: str | None) -> list[tuple[int, int]] | None:
     try:
         values = [int(value) for value in position.split()]
     except ValueError:
-        logger.warning("guess: 裁剪坐标不是整数，跳过画框: %r", position)
+        logger.warning("guess: 裁剪坐标不是整数，跳过画框: {!r}", position)
         return None
     if len(values) != 4:
-        logger.warning("guess: 裁剪坐标不是 4 个数，跳过画框: %r", position)
+        logger.warning("guess: 裁剪坐标不是 4 个数，跳过画框: {!r}", position)
         return None
     left, top, right, bottom = values
     return [(left, top), (right, bottom)]
@@ -623,12 +623,14 @@ async def handle_guess_giveup(
         position = _safe_hget(ANSWER_POSITION_KEY, session_id)
         _clear_session(session_id)
         if original_path is None:
-            logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
-            await guess_giveup.finish(
+            logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
+            await send_with_keyboard(
+                bot,
+                event,
                 f"你放弃了！答案是：{answer}。",
-                at_sender=True,
                 keyboard=PLAY_AGAIN_KEYBOARD,
             )
+            await guess_giveup.finish()
         cropped_path = PICTURES_DIR / f"{session_id}.png"
         await asyncio.to_thread(
             _draw_answer_box,
@@ -707,7 +709,7 @@ async def handle_guess(
         _clear_session(session_id)
         cropped_path = PICTURES_DIR / f"{session_id}.png"
         if original_path is None:
-            logger.warning("guess: 会话 %s 缺原图路径，跳过画框", session_id)
+            logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
         else:
             await asyncio.to_thread(
                 _draw_answer_box,
@@ -746,8 +748,8 @@ async def handle_guess_test(bot: Bot, event: Event) -> None:
         # 和 _crop_and_save 一样用 with 兜住句柄，否则 Windows 上源图会被锁住。
         with Image.open(image_path) as image:
             width, height = image.size
-            left = random.randint(0, width - crop_width)
-            top = random.randint(0, height - crop_height)
+            left = random.randint(0, max(0, width - crop_width))
+            top = random.randint(0, max(0, height - crop_height))
             right = left + crop_width
             bottom = top + crop_height
             cropped_image = image.crop((left, top, right, bottom))

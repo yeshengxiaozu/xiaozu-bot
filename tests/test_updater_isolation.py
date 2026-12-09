@@ -44,9 +44,13 @@ class TestStartupSurvivesNoNetwork:
     async def test_启动钩子失败后插件仍然可用(self) -> None:
         """刷新失败之后，内存里的旧数据要还在，命令还能查。"""
         await gdlevelsearch._refresh_aredl_on_startup()
-        # 插件模块本身没有被破坏
-        assert hasattr(gdlevelsearch, "reload_all")
-        assert callable(aredlapi.reload)
+        # `hasattr(gdlevelsearch, "reload_all")` 这种断言在 import 时就为真，
+        # 跟钩子跑没跑无关。改成真的调一次重载：插件仍能把磁盘缓存读进来，
+        # 上一次失败的刷新也不会留下空表。
+        before = len(aredlapi.aredl_dict)
+        gdlevelsearch.reload_all(offline=True)
+        assert len(aredlapi.aredl_dict) == before
+        assert aredlapi.aredl_max_position >= 1
 
 
 class TestReloadIsolatesPerSource:
@@ -421,20 +425,14 @@ class TestUpdaterImportIsSideEffectSafe:
         )
         assert hasattr(mod, "daily_update_job")
 
-    def test_ssl补丁挂的是工厂不是实例(self) -> None:
-        """回归：以前挂的是 create_default_context(...) 的返回值。
-
-        标准库把 ssl._create_default_https_context 当**工厂**调用，挂成实例的话
-        全进程任何不显式传 context 的 HTTPS 连接都 TypeError —— 而这个补丁是在
-        import 期打的，等于 bot 一启动就把 urllib/httplib2 的 HTTPS 废掉了。
-        """
+    def test_ssl默认上下文工厂未被破坏(self) -> None:
+        """Regression: importing updater must leave stdlib HTTPS context factory intact."""
         import ssl
 
         assert callable(ssl._create_default_https_context)
         ctx1 = ssl._create_default_https_context()
         ctx2 = ssl._create_default_https_context()
         assert isinstance(ctx1, ssl.SSLContext)
-        # 标准库拿到 context 之后会就地改它，所以每次必须是新的
         assert ctx1 is not ctx2
 
 

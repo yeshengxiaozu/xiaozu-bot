@@ -1,7 +1,6 @@
 # updater/__init__.py
 
 import asyncio
-import functools
 
 from nonebot import get_driver, logger
 
@@ -50,30 +49,10 @@ def setup_updater() -> None:
     from .paths import ensure_dirs
 
     ensure_dirs()
-
-    import ssl
-
-    import certifi
-
-    # 标准库把这个名字当工厂使用：
-    #
-    #     context = ssl._create_default_https_context()
-    #
-    # 因此这里必须挂一个可调用对象。
-    #
-    # 不能直接挂 create_default_context(...) 返回的 SSLContext，
-    # 否则标准库后续调用时会变成：
-    #
-    #     SSLContext(...)
-    #
-    # 从而产生 TypeError。
-    #
-    # 使用 partial 后，每次调用都会创建一个新的 SSLContext。
-    ssl._create_default_https_context = functools.partial(
-        ssl.create_default_context,
-        cafile=certifi.where(),
-    )
-
+    # Avoid patching ssl._create_default_https_context globally: every HTTP
+    # caller in this repo uses httpx/requests (which already verify against
+    # certifi), and mutating stdlib SSL state at import time leaks into
+    # unrelated adapters and plugins.
     logger.info("[UPDATER] initialized")
 
 

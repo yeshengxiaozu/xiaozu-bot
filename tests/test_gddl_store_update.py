@@ -13,6 +13,7 @@ import xiaozu_bot.plugins.gdlevelsearch.updater as updater_pkg
 from tests.conftest import FakeBot, run_handler, sent_texts
 from xiaozu_bot.plugins import gdlevelsearch
 from xiaozu_bot.plugins.gdlevelsearch import gddl_store, gddlapi
+from xiaozu_bot.plugins.gdlevelsearch.updater import notify as notify_module
 
 
 def test_fetch_all_levels_uses_five_request_batches(
@@ -163,15 +164,39 @@ async def test_gddl_store_update_job_refreshes_under_shared_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     called: list[str] = []
+
+    # A plain function, not `lambda: called.append(...) or True`: the lambda
+    # always returned True no matter what, so a production change that read the
+    # return value the wrong way would still pass.
+    def _refresh() -> bool:
+        called.append("refresh")
+        return True
+
     monkeypatch.setattr(updater_pkg, "_gddl_lock", asyncio.Lock())
-    monkeypatch.setattr(
-        gddl_store,
-        "refresh",
-        lambda: called.append("refresh") or True,
-    )
+    monkeypatch.setattr(gddl_store, "refresh", _refresh)
 
     assert await updater_pkg.gddl_store_update_job() is True
     assert called == ["refresh"]
+
+
+async def test_gddl_store_update_job_reports_a_failed_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`refresh` returning False must fail the job, not be reported as success."""
+    reported: list[str] = []
+
+    def _refresh() -> bool:
+        return False
+
+    async def _report(**kwargs: Any) -> None:
+        reported.append(str(kwargs.get("title", "")))
+
+    monkeypatch.setattr(updater_pkg, "_gddl_lock", asyncio.Lock())
+    monkeypatch.setattr(gddl_store, "refresh", _refresh)
+    monkeypatch.setattr(notify_module, "report_error", _report)
+
+    assert await updater_pkg.gddl_store_update_job() is False
+    assert reported and "GDDL" in reported[0]
 
 
 async def test_gdsearch_store_update_command_reports_success(

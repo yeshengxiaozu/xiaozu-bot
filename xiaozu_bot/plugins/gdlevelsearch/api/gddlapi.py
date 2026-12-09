@@ -349,7 +349,11 @@ class Gddl:
                 f"[gddl] 提交评分接口返回 {response.status_code} level={level_id}"
             )
             return None
-        return SubmissionPage(response.json())
+        try:
+            return SubmissionPage(response.json())
+        except (ValueError, KeyError, TypeError) as e:
+            logger.warning(f"[gddl] 提交评分响应解析失败 level={level_id}: {e}")
+            return None
 
     @staticmethod
     def getleveltags(level_id: str | int) -> list[dict[str, Any]]:

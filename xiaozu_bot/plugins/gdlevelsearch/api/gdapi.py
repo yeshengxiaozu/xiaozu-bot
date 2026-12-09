@@ -415,7 +415,7 @@ def _parse_server_value(value: str, typ: Any) -> Any:
         try:
             return base64.b64decode(value).decode("utf-8")
         except Exception as e:
-            logger.error("base64解码错误：%s for %s", e, value)
+            logger.error("base64解码错误：{} for {}", e, value)
             return value
     if typ == "comma_int_list":
         if not value:
@@ -730,7 +730,7 @@ def parse_song_object(song_str: str) -> dict[str, Any] | None:
                     song_data[attr] = value_str
             i += 2
     except Exception as e:
-        logger.warning("Song parse failed: %s", e)
+        logger.warning("Song parse failed: {}", e)
         return None
     return song_data if "id" in song_data else None
 
@@ -743,7 +743,7 @@ def _parse_user_response(
 ) -> GDUser | None:
     """Parse a user response and reject incomplete or malformed payloads."""
     if not isinstance(response, str):
-        logger.error("[gdapi] %s 返回了非文本响应", endpoint)
+        logger.error("[gdapi] {} 返回了非文本响应", endpoint)
         return None
 
     payload = response.split("#", 1)[0].strip()
@@ -753,7 +753,7 @@ def _parse_user_response(
     try:
         user = GDUser.from_server_response(payload)
     except (TypeError, ValueError, IndexError) as e:
-        logger.error("[gdapi] %s 响应解析失败: %s", endpoint, e)
+        logger.error("[gdapi] {} 响应解析失败: {}", endpoint, e)
         return None
 
     # A response without these fields is usually an HTML/error body or a
@@ -764,7 +764,7 @@ def _parse_user_response(
         or not isinstance(user.user_id, int)
         or (require_account_id and not isinstance(user.account_id, int))
     ):
-        logger.error("[gdapi] %s 返回了不完整的用户信息", endpoint)
+        logger.error("[gdapi] {} 返回了不完整的用户信息", endpoint)
         return None
     return user
 
@@ -931,7 +931,7 @@ def _search_levels(
     # 关联歌曲信息，优先 custom song，否则使用官方歌曲显示
     for level in levels:
         logger.debug(
-            "Level %s (ID:%s) official_song=%s custom_song_id=%s",
+            "Level {} (ID:{}) official_song={} custom_song_id={}",
             level.level_name,
             level.level_id,
             level.official_song,
@@ -944,7 +944,7 @@ def _search_levels(
             level.song_info = None
             if level.custom_song_id:
                 logger.debug(
-                    "关卡 %s (ID:%s) 的 custom_song_id=%s 未在歌曲列表中找到",
+                    "关卡 {} (ID:{}) 的 custom_song_id={} 未在歌曲列表中找到",
                     level.level_name,
                     level.level_id,
                     level.custom_song_id,
@@ -1060,7 +1060,7 @@ def get_song_usage(
         rated_count = int(rated_count_str)
         downloads = int(downloads_str)
     except ValueError:
-        logger.warning("[gdapi] get_song_usage(%s) 汇总段解析失败: %r", song_id, main)
+        logger.warning("[gdapi] get_song_usage({}) 汇总段解析失败: {!r}", song_id, main)
         return None
 
     # 动态创建二维数组，初始值为 0
@@ -1076,7 +1076,7 @@ def get_song_usage(
                 i, j, value = map(int, part.split(':'))
                 usage[i][j] = value
             except (ValueError, IndexError):
-                logger.warning("[gdapi] get_song_usage(%s) 格子解析失败: %r", song_id, part)
+                logger.warning("[gdapi] get_song_usage({}) 格子解析失败: {!r}", song_id, part)
                 return None
 
     return level_count, rated_count, downloads, usage

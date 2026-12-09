@@ -73,13 +73,14 @@ async def _handle(event: Event):
     await update_cmd.send("开始手动更新...")
     try:
         result = await run_all_async()
-    except Exception as e:
+    except Exception:
+        logger.exception("[gdsearch_update] 手动更新失败")
         # A crash after publishing still leaves fresh files on disk.
         try:
             await asyncio.to_thread(reload_all)
         except Exception:
             logger.exception("[gdsearch_update] 更新失败后重载也失败")
-        await update_cmd.finish(f"更新失败\n{e}")
+        await update_cmd.finish("更新失败，详情见日志")
         return
 
     # Even a partial failure must reload: successful branches are live now,

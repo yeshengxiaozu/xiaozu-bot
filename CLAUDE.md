@@ -28,7 +28,7 @@ python scripts/try_search.py Tartarus  # 走完整搜索+出图，结果写到 t
 ## 两种运行路径
 
 - **bot.py**：`nonebot.init` → 注册 OneBot V11 / QQ 适配器 → `load_from_toml("pyproject.toml")` 加载 `xiaozu_bot/plugins/` 下所有插件。插件 import 期就有副作用（注册 matcher、建 `data/storage.json`、把缓存读进模块级变量），所以「import 成功」就是「插件加载成功」。
-- **独立脚本**：`scripts/run_updater.py` 把 `gdlevelsearch/` 塞进 `sys.path`，让 `updater` 变成顶层包直接 import（绕开会拉适配器、注册 matcher 的 `gdlevelsearch/__init__.py`）；`scripts/try_search.py` 用 `scripts/_bootstrap.py` 往 `sys.modules` 装同名空壳包。两个脚本都校验工作目录，**只能从仓库根目录跑**。
+- **独立脚本**：`scripts/run_updater.py` 与 `scripts/try_search.py` 均通过 `scripts/_bootstrap.py` 往 `sys.modules` 装空壳包，按真实包名 `xiaozu_bot.plugins.gdlevelsearch.*` 导入子模块（绕开会拉适配器、注册 matcher 的 `gdlevelsearch/__init__.py`）。两个脚本都校验工作目录，**只能从仓库根目录跑**。
 
 `updater/jobs/*.py` 顶部的 `try: from ..paths import X / except ImportError: from updater.paths import X` 双路径 import 就是为这两种场景准备的（`TID252` 因此在 pyproject 里被 ignore）。改 jobs 时别破坏它。
 
@@ -44,9 +44,9 @@ python scripts/try_search.py Tartarus  # 走完整搜索+出图，结果写到 t
 ## gdlevelsearch 分层
 
 ```
-api/       数据源客户端：gdapi（GD 官方服务器协议）、gddlapi、aredlapi、nlwapi、platapi、ratedplusapi
+api/       数据源客户端与缓存：gdapi（GD 官方服务器协议）、gddlapi、gddl_store、aredlapi、nlwapi、platapi、ratedplusapi、listsapi、unratedlevels、cache、thumbnail
 render/    出图：draw（合图，create_image_from_gdlevel）、icons + iconrender（本地图标渲染）
-services/  跨命令共享业务：search_by_name（gddl/nlw/plat/ratedplus/GD 服务器五路并发聚合）、send_result 等
+services/  跨命令共享业务：search_by_name（多源并发聚合）、send_result 等
 commands/  每个命令一个文件：matcher + handler，import 即注册
 updater/   定时数据更新：runner + jobs + notify
 ```
@@ -57,7 +57,7 @@ updater/   定时数据更新：runner + jobs + notify
 
 ## updater 流水线
 
-`updater/runner.py` 的 `JOBS` / `STAGES` 定义两层并发任务图：第 1 层纯抓取（nlw/ids/lw/hds/plat*/sfh/ratedplus），第 2 层 platbatch + getmetadata 依赖第 1 层产出。产物先写 `data/.staging/`，**整条流水线全绿才原子发布**（`updater/paths.py::publish`，逐文件有 50% 下限检查，防止上游表格改格式导致空文件盖掉好数据），中途失败 `data/` 保持原样。触发路径：每天凌晨 3 点 apscheduler 定时任务 + `*gdsearch_update` 命令，跑完都调 `gdlevelsearch.reload_all()`（api 模块 import 期只读一次，少了这步新数据要等重启才生效）。
+`updater/runner.py` 用 `JOBS` / `DEPS` / `OUTPUTS` 描述直接依赖闭包：无上游任务并发执行，`getmetadata <- nlw/ids/lw/hds/idl`（软依赖，有几个成功上游就处理几个），`platbatch <- tpl/pemonlist/platdiff`（硬依赖，三者全绿才执行）。产物先写 `data/.staging/`，由 `updater/paths.py::publish(allowed=...)` **按依赖闭包发布成功分支**（逐文件有 50% 下限检查，失败分支保留 `data/` 旧快照）。触发路径：每天凌晨 3 点 APScheduler 定时任务 + `*gdsearch_update` 命令，无论全成功还是部分失败都会调 `gdlevelsearch.reload_all()`（api 模块 import 期只读一次，少了这步新数据要等重启才生效）。GDDL 快照由独立后台任务直写 `data/gddl_levels.json`。
 
 ## 适配器兼容层（xiaozu_bot/utils/adapter_compat.py）
 

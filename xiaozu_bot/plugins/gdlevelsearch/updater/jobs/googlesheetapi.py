@@ -173,31 +173,18 @@ class SheetAPI:
         values = result.get("values", [])
         plain_values = [row[0] if row else "" for row in values]
 
-        sheet_metadata = _execute(
-            service.spreadsheets().get(spreadsheetId=sheet_ID).execute,
-            label=f"spreadsheets.get metadata sheet={sheet_ID!r}",
-        )
-        sheet_id = next(
-            (
-                sheet.get("properties", {}).get("sheetId")
-                for sheet in sheet_metadata.get("sheets", [])
-                if sheet.get("properties", {}).get("title") == sheet_name
-            ),
-            None,
-        )
-        if sheet_id is None:
-            raise ValueError(f"未找到工作表: {sheet_name}")
-
+        # Fetch only startRow and cell notes for the target column instead of
+        # querying full spreadsheet metadata and unmasked grid data.
         get_result = _execute(
             service.spreadsheets()
             .get(
                 spreadsheetId=sheet_ID,
                 ranges=[range_name],
-                includeGridData=True,
+                fields="sheets/data/startRow,sheets/data/rowData/values/note",
             )
             .execute,
             label=(
-                f"spreadsheets.get grid data sheet={sheet_ID!r} "
+                f"spreadsheets.get notes sheet={sheet_ID!r} "
                 f"range={range_name!r}"
             ),
         )
@@ -206,10 +193,11 @@ class SheetAPI:
         if sheets:
             grid_data = sheets[0].get("data", [])
             if grid_data:
+                start_row = grid_data[0].get("startRow", 0)
                 for row_idx, row in enumerate(grid_data[0].get("rowData", [])):
                     values_in_row = row.get("values", [])
                     if values_in_row and values_in_row[0].get("note"):
-                        notes[row_idx + 1] = values_in_row[0]["note"]
+                        notes[start_row + row_idx + 1] = values_in_row[0]["note"]
 
         return [
             f"{value}[{notes[row_num]}]" if row_num in notes else value

@@ -123,7 +123,9 @@ def load_fruity(path: Path) -> dict[str, dict[str, str]]:
     if not path.is_file():
         return {}
     module: dict[str, object] = {}
-    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module)
+    # exec on a repo-local constants module: importing it normally would pull in
+    # the nonebot-dependent package __init__, and this script runs standalone.
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module)  # noqa: S102
     return {name: module.get(name, {})  # type: ignore[arg-type]
             for _, _, name in SHEETS if name}
 

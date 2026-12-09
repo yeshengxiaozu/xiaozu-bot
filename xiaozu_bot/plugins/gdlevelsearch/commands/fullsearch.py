@@ -6,6 +6,7 @@ scripts/try_search.py 要单独跑会话逻辑时，会先 init `~none` 驱动�
 
 import asyncio
 import itertools
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -345,7 +346,8 @@ async def clear_fullsearch(bot: Bot, event: Event, session_id: str) -> None:
     fullsearch_sessions.pop(session_id, None)
     fullsearch_timeouts.pop(session_id, None)
     _session_generations.pop(session_id, None)
-    await bot.send(event, "搜索超时，已结束")
+    with suppress(Exception):
+        await bot.send(event, "搜索超时，已结束")
 
 
 def _arm_timeout(bot: Bot, event: Event, session_id: str) -> None:
