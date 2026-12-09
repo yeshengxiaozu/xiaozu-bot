@@ -70,6 +70,51 @@ def test_fetch_all_levels_uses_five_request_batches(
     assert sleeps == [gddl_store.FETCH_INTERVAL, gddl_store.FETCH_INTERVAL]
 
 
+def test_first_page_is_retried_before_the_scan_is_abandoned(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Page zero defines the page count; one failed attempt used to end the scan."""
+    calls: list[int] = []
+    sleeps: list[float] = []
+
+    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+        calls.append(page)
+        if page == 0 and calls.count(0) == 1:
+            return None
+        return {"total": 25, "data": [{"id": 1}]}
+
+    monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
+    monkeypatch.setattr(gddl_store.time, "sleep", sleeps.append)
+
+    result = gddl_store.fetch_all_levels()
+
+    assert result is not None
+    assert result.levels == [{"id": 1}]
+    assert calls.count(0) == 2
+    assert sleeps == [gddl_store.RETRY_DELAYS[0]]
+
+
+def test_failed_page_walks_the_whole_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page that never recovers costs seconds of waiting, not a full minute."""
+    sleeps: list[float] = []
+
+    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+        if page == 1:
+            return None
+        return {"total": 26, "data": [{"id": 1}]}
+
+    monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
+    monkeypatch.setattr(gddl_store.time, "sleep", sleeps.append)
+
+    result = gddl_store.fetch_all_levels()
+
+    assert result is not None
+    assert result.failed_pages == [1]
+    assert sleeps[-len(gddl_store.RETRY_DELAYS) :] == list(gddl_store.RETRY_DELAYS)
+
+
 def test_fetch_all_levels_collects_failed_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

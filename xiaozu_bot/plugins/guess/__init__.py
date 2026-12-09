@@ -397,9 +397,10 @@ def _clear_session(session_id: str) -> None:
     之前只是把答案改成 NOTHING，字段永远留着，于是每个玩过的群都会永久
     占一条记录，storage.json 只增不减。
     """
-    r.hdel(ANSWER_KEY, session_id)
-    r.hdel(ANSWER_ORI_KEY, session_id)
-    r.hdel(ANSWER_POSITION_KEY, session_id)
+    with r.batch():
+        r.hdel(ANSWER_KEY, session_id)
+        r.hdel(ANSWER_ORI_KEY, session_id)
+        r.hdel(ANSWER_POSITION_KEY, session_id)
 
 
 def _snapshot_picture(picture_path: Path) -> Path | None:
@@ -510,14 +511,16 @@ async def guessstart(
         # above restores it when the picture does not go out.
         if previous[ANSWER_KEY] is not None:
             _clear_session(session_id)
-        r.set(cooldown_key, answer, ex=45)
-        r.hset(ANSWER_KEY, session_id, answer)
-        r.hset(
-            ANSWER_POSITION_KEY,
-            session_id,
-            f"{left} {top} {right} {bottom}",
-        )
-        r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
+        # One snapshot write for the cooldown and the three hash fields.
+        with r.batch():
+            r.set(cooldown_key, answer, ex=45)
+            r.hset(ANSWER_KEY, session_id, answer)
+            r.hset(
+                ANSWER_POSITION_KEY,
+                session_id,
+                f"{left} {top} {right} {bottom}",
+            )
+            r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
 
         await send_image(
             bot,
@@ -537,21 +540,22 @@ async def guessstart(
 def _restore_guess_state(session_id: str, previous: dict) -> None:
     """把开题前的答案/冷却放回去（send_image 失败时用）。"""
     try:
-        for name in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY):
-            value = previous.get(name)
-            if isinstance(value, str):
-                r.hset(name, session_id, value)
+        with r.batch():
+            for name in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY):
+                value = previous.get(name)
+                if isinstance(value, str):
+                    r.hset(name, session_id, value)
+                else:
+                    r.hdel(name, session_id)
+            cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
+            ttl = previous.get("cooldown_ttl")
+            value = previous.get("cooldown")
+            if isinstance(value, str) and isinstance(ttl, int) and ttl > 0:
+                r.set(cooldown_key, value, ex=ttl)
+            elif isinstance(value, str) and ttl == -1:
+                r.set(cooldown_key, value)
             else:
-                r.hdel(name, session_id)
-        cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
-        ttl = previous.get("cooldown_ttl")
-        value = previous.get("cooldown")
-        if isinstance(value, str) and isinstance(ttl, int) and ttl > 0:
-            r.set(cooldown_key, value, ex=ttl)
-        elif isinstance(value, str) and ttl == -1:
-            r.set(cooldown_key, value)
-        else:
-            r.delete(cooldown_key)
+                r.delete(cooldown_key)
     except Exception:
         logger.exception("guess: 恢复开题前的状态失败")
 

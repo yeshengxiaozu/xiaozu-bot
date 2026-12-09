@@ -4,7 +4,8 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,11 @@ class JsonRedis:
         # Monotonic deadline of the next full expiry scan; 0 forces one on the
         # first read. Reads check the keys they report themselves.
         self._next_sweep: float = 0.0
+        # Nesting depth of batch() blocks and whether a write was deferred
+        # inside one. A command that touches four keys used to serialize and
+        # fsync the whole store four times; batching makes it one.
+        self._batch_depth = 0
+        self._pending_write = False
         self._load()
 
     def _load(self) -> None:
@@ -161,15 +167,43 @@ class JsonRedis:
             logger.exception("[JsonRedis] 连坏文件都挪不走，本次运行只读不写")
         self.data = {}
 
-    def _save(self) -> None:
-        """Persist a complete snapshot through an atomic same-filesystem replace."""
+    def _save(self, *, force: bool = False) -> None:
+        """Persist a complete snapshot through an atomic same-filesystem replace.
+
+        Inside a :meth:`batch` block the write is deferred: memory is already
+        updated and the lock is held by the caller, so the only thing waiting
+        is the disk snapshot. ``force`` is how the outermost batch writes it.
+        """
         if self._write_disabled:
             logger.error(f"[JsonRedis] 已禁止写入（文件读不了或隔离失败）：{self.file_path}")
             return
+        if self._batch_depth and not force:
+            self._pending_write = True
+            return
+        self._pending_write = False
         try:
             write_json_atomic(self.file_path, self.data, indent=4)
         except OSError:
             logger.exception(f"[JsonRedis] 写入失败：{self.file_path}")
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Coalesce every write made inside the block into one snapshot write.
+
+        Callers that touch several keys in one command (guess writes a cooldown
+        plus three hash fields per question) otherwise pay a full serialize and
+        ``fsync`` per field. The block may raise: memory has already changed, so
+        the deferred write still happens on the way out.
+        """
+        with self.lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._batch_depth -= 1
+                if self._batch_depth == 0 and self._pending_write:
+                    self._save(force=True)
 
     def _clean_expired(self) -> bool:
         """Remove expired values and report whether anything was deleted.

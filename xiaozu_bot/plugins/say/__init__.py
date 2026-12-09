@@ -20,6 +20,7 @@ from xiaozu_bot.utils.adapter_compat import (
     react,
     send_audio,
 )
+from xiaozu_bot.utils.config import PROHIBITED_GROUPS
 
 from .config import Config
 
@@ -294,8 +295,8 @@ async def handle_function(
     event: Event,
     arg: Message = CommandArg(),
 ):
-    # 与 ai.PROHIBITED_GROUP / joy 里的是同一个群（QQ group_openid）。
-    if is_group_event(event) and get_group_id(event) == "81E7771CC0429DD4FE726EC2B0234D0E":
+    # Same list as ai / joy; it lives in xiaozu_bot.utils.config.
+    if is_group_event(event) and get_group_id(event) in PROHIBITED_GROUPS:
         await react(bot, event, "424")
         await say.finish()
     text = arg.extract_plain_text().strip()

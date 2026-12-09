@@ -27,6 +27,9 @@ OneBot V11 和 QQ 适配器，并从 `pyproject.toml` 加载 `xiaozu_bot/plugins
   不配也能用）、`GOOGLE_SHEETS_API_KEY`（缺了 `nlw` / `ids` / `lw` / `hds` / `platdiff`
   那几条 Sheets 抓取任务及其下游 `platbatch` 会失败）。
   源码里不再有回退值，`tests/test_audit_scripts.py` 会扫描整棵树防止写回去。
+- `PROHIBITED_GROUPS`（可选）是 `ai` / `joy` / `say` 共用的禁用群列表，JSON 数组，
+  值必须是 QQ `group_openid`（32 位十六进制），不是 OneBot 群号。不配时沿用
+  `xiaozu_bot/utils/config.py` 里的默认那一个群；配成 `[]` 才是全部解禁。
 
 ## 运行与本地脚本
 
@@ -141,6 +144,8 @@ CI 中 `ruff check .` 是阻塞合并的门禁；大多数自动修复可以使�
 `updater/jobs/{nlw,ids,lw,hds}.py` 以前写的是 `if not lvl: break`。手维护的表格里
 分隔行、被清空的行、公式还没回填的行很常见，**一个空格子就会让后面所有关卡消失**，而
 `publish()` 的 50% 下限拦不住"丢 40%"。现在是 `continue`，真正的结束只由哨兵文本决定。
+四张表共用的循环在 `updater/jobs/sheet_table.py`：列布局、表头规则、跳过/收尾哨兵都在
+各自的 `SheetSpec` 里，改哨兵改 spec，**不要**在 spec 之外再写一个 if。
 
 同理两件事要记住：
 

@@ -1350,7 +1350,11 @@ class TestAiPureHelpers:
 
     def test_constants_match_what_the_tests_assume(self):
         """本文件里硬编码的群号得和插件里的一致，不然下面几十条用例全在测空气"""
-        assert ai.PROHIBITED_GROUP == [BANNED_GROUP]
+        from xiaozu_bot.utils.config import PROHIBITED_GROUPS
+
+        # 三个插件共用这一份列表（ai / joy / say），插件里不该再有各自的副本
+        assert BANNED_GROUP in PROHIBITED_GROUPS
+        assert not hasattr(ai, "PROHIBITED_GROUP")
         # 主人身份走 SUPERUSER，插件里不该再有写死的号
         assert not hasattr(ai, "MASTER_ID")
         # 改端口、改路径都行，指到外网就不行

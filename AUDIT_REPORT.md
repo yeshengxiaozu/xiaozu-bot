@@ -4,8 +4,9 @@
 > 第二节列出的绝大多数 High / Medium 问题已在第五节「修复记录」里改完并过了
 > `pytest`（1727 passed）。本报告里的**行号引用已随后续改动过期**，请勿把它当成
 > 当前代码状态来导航。
-> 仍然开放的待办已经抽到 `MAINTAINING.md` 第 10 节「已知技术债」做常维护；
-> 本报告**第六节**是那些待办的详细分析（含对第二节某些错误方案的更正），保留作归档。
+> 报告里的待办**已全部处理**：能修的在第五节，剩下的三项（L-1 / M-20 / L-15）
+> 在 2026-12-09 收尾时分别抽成公共模板、改成 `.env` 配置、判定为非问题，
+> 所以第六节已删除，当前状态以 `MAINTAINING.md` 第 10 节为准。
 
 - **审计日期**：2026-10-30
 - **仓库**：`xiaozu-bot`（NoneBot 2 机器人，Python 3.10+）
@@ -431,8 +432,9 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 ## 三、改进优先级
 
 当年的四梯队排期已全部执行完毕（逐条见第五节修复记录），不再保留过期的工作表。
-仍未处理的三项在 `MAINTAINING.md` 第 10 节常维护：**L-15**（`.env.dev.bak`）、
-**L-1**（`updater/jobs` 重复抓取）、**M-20**（管理员 / 禁用群 ID 硬编码）。
+报告里最后三项也已在 2026-12-09 收尾：**L-1** 抽成 `jobs/sheet_table.py` 与
+`jobs/url_index.py`，**M-20** 改成 `.env` 的 `PROHIBITED_GROUPS`，**L-15** 判定为
+生产配置备份、不是缺陷。当前没有未处理项。
 
 ---
 
@@ -510,9 +512,9 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 
 ### 5.3 未处理（按约定 / 有意保留）
 
-- **L-15 `.env.dev.bak`**：仍留在本机工作目录，未入库、不含凭据，暂不删。
-- **L-1 `updater/jobs` ~700 行重复**、**M-20 管理员 ID 硬编码**：
-  均属需要改动结构或配置的较大重构，本次未做，建议单独排期。
+三项都在 2026-12-09 收尾时处理完：L-1 抽成 `jobs/sheet_table.py` + `jobs/url_index.py`，
+M-20 改成 `.env` 的 `PROHIBITED_GROUPS`，L-15 的 `.env.dev.bak` 判定为生产配置备份、
+不是缺陷（未入库、不含凭据，留在本机）。
 
 ### 5.4 关于测试环境
 
@@ -526,93 +528,3 @@ Git 历史；**(2) 异步模型执行不彻底**——项目正确地引入了 `
 *本报告基于静态代码审查。所有 Critical / High 级发现均已通过直接读取源码确认。*
 *第五节的修复均已通过 `ruff check .` 与 `pytest`（1727 passed）验证。*
 
----
-
-## 六、未处理项详解
-
-对 5.3 里剩下的两项逐个展开。
-
-### 6.1 L-1 —— `updater/jobs/` 约 700 行重复
-
-目录共 3157 行。重复集中在两组：
-
-**A. 四个 Google Sheets 榜单抓取器（合计 711 行）**
-
-| 文件 | 行数 | 列映射（节选） |
-|---|---|---|
-| `nlw.py` | 200 | A=视频 B=名字 C=作者 D=长度 E=技能组 F= enjoyment G=描述 |
-| `ids.py` | 166 | A=名字 B=视频 C=作者 D=长度 E=技能组 F=描述 |
-| `lw.py` | 171 | A=视频 B=名字 …（另有 `fetch_pending_cells`） |
-| `hds.py` | 174 | B=名字 C=视频 D=作者 E=长度 G=技能组 I=描述（跳过 F/H） |
-
-结构完全一样：`fetch_regular_cells` / `fetch_platformer_cells` / `build_level_list` /
-`fetch_levels` / `fetch_all_levels` / `fetch`。差异只有：SHEET_ID、列字母映射、
-tier 解析规则、结束哨兵。实测 `diff nlw.py ids.py` **只有 114 行不同**（两文件合计 366 行的 31%）。
-
-**B. 三个 "URL → {id: 位置}" 映射抓取器（合计 324 行）**
-
-`tpl.py(116)`、`pemonlist.py(123)`、`sfh.py(85)` 是同一模板的三份拷贝，差异只有
-URL、字段名（`levelID` / `level_id`、`position` / `placement`）。
-`diff tpl.py pemonlist.py` 只有 47 行不同。
-
-**为什么是问题**：
-
-- 改一个 Sheets 列的语义要改四个文件，漏改一个 → 那张榜单**静默错位**（名字列读成作者列）；
-- `ids.py:119-124` 的 `pending` 参数**从来没被读取**，`nlw.py` 里 `if pending:` 与
-  `elif platformer:` 两个分支体还完全一样——复制后没清理的死参数和死分支；
-- 连带后果：`pyproject.toml` 里 `FBT001/002/003` 就是为了"让这四个保持同一签名好让
-  runner 统一调"才特意关掉的——**重复直接导致 lint 配置被放宽**。
-
-**修法**：
-
-1. 抽 `sheet_fetch.py`：把"列字母映射 + tier 解析函数 + 结束哨兵"参数化，
-   `build_level_list` / `fetch_levels` / `fetch_all_levels` 只留一份；
-2. 抽 `fetch_mapping(url, extractor, output_name)`：`tpl` / `pemonlist` / `sfh` 共用；
-3. 四个榜单文件退化成几十行的"配置"（SHEET_ID + 列映射 + tier 规则）。
-
-预计 A 组 711 → ~250 行，B 组 324 → ~120 行。
-
-**风险**：这四张榜单的列布局是**外部 Google Sheet 的属性**，各不相同。抽公共模板时
-很容易把某个榜单的特例错误处理掉。**建议先给四个榜单各补一条"列映射 → 期望输出"的
-测试再动手**，否则抽完没法证明行为没变。
-
-### 6.2 M-20 —— 管理员 ID 硬编码
-
-**全部位置**（当前行号，我改过 `say`/`joy`/`ai`，以现状为准）：
-
-| 位置 | 内容 | 用途 |
-|---|---|---|
-| `plugins/ai/__init__.py:22` | `PROHIBITED_GROUP = [569801410]` | 禁用群 |
-| `plugins/ai/__init__.py:23` | `MASTER_ID = 3251605531` | `.ai 清空` 权限 |
-| `plugins/joy/__init__.py:34` | `get_group_id(event) == "569801410"` | 同一个禁用群，第二次 |
-| `plugins/say/__init__.py:223` | `get_group_id(event) == "569801410"` | 第三次 |
-| `plugins/say/__init__.py:229` | `get_user_id(event) != "3251605531"` | 绕过 500 字限制 |
-| `plugins/say/__init__.py:245` | `not in ["3251605531", "2638056139"]` | `*say_i` 白名单 |
-| `gdlevelsearch/updater/notify.py:9` | `ADMIN_ID = "F64625024CCE65B4A389808F50896488"` | 报错私聊对象，注释还写着"改成你的 QQ" |
-
-**三个问题**：
-
-1. **重复**：同一个禁用群在三个文件各写一遍，`3251605531` 两处。
-2. **不走既有机制**：项目本身**有** `SUPERUSER`——`guess` 的 `guess_test` 和 `zhua` 的
-   `zhua_test` 用的就是 `on_command(..., permission=SUPERUSER)`。但 `*say_i` 的白名单
-   没用它，是自己拿字符串比较。两套权限体系并存。
-3. **适配器不兼容（最实际的一条）**：这些都是 **OneBot 的数字 QQ 号**。QQ 官方适配器下
-   `get_group_id()` 返回 `group_openid`（`F646...` 那种 32 位十六进制），
-   `get_user_id()` 返回 openid——**数字串永远匹配不上**。于是：
-   - `569801410` 禁言群在 QQ 侧**完全失效**；
-   - `3251605531` 的 500 字豁免在 QQ 侧失效（主人自己也会被拦）；
-   - `*say_i` 白名单在 QQ 侧**所有人不可用**；
-   - `notify.py` 的 `ADMIN_ID` 是 openid 格式，**只在 QQ 侧有效、OneBot 侧无效**——正好相反。
-
-**修法**：
-
-1. 各插件的 `config.py`（`say/config.py`、`joy/config.py` 等）现在都是空壳，填上后用
-   `get_plugin_config(Config)` 从 `.env` 读：禁用群列表、管理员 ID 集合；
-2. 纯管理员命令改用 `permission=SUPERUSER`，与 `guess_test` / `zhua_test` 一致；
-3. 需要"按人区分"的地方用**适配器中立**的身份键。`adapter_compat.get_context_id()`
-   已经带了 `ob11:` / `qq:` 前缀，但那是"会话"不是"人"，建议再加一个
-   `get_user_key(event)` 返回 `ob11:user:<id>` / `qq:user:<openid>`，配置里写全两种；
-4. `notify.py:9` 至少先挪到配置——那条注释说明它本身就是个没配置化的占位符。
-
-**优先级**：如果 bot 只跑 OneBot，这条**只是整洁问题**；如果要跑 QQ 官方适配器，
-这是**功能失效**，应提前。

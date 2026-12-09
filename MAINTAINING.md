@@ -430,27 +430,28 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 
 ## 10. 已知技术债（来自 2026-10-30 代码审计）
 
-一次性的静态审计见 `AUDIT_REPORT.md`，那份报告里发现的问题**大部分当时就修掉了**。
-下面这些是**至今还没排期**的，出问题先怀疑它们。每一项在报告第六节有完整分析
-（含对第二节某些错误方案的更正），这里是速查。
+一次性的静态审计见 `AUDIT_REPORT.md`。那份报告里的待办**已经全部处理完**：
+能修的都修了，其余按下面两条结论划掉，所以这一节现在没有未排期项 ——
+真要找活干，先看 `REVIEW_2026-12-01.md` 第五节（覆盖率盲区）。
 
-| 编号 | 问题 | 为什么还没修 | 详情 |
-|---|---|---|---|
-| L-1 | `updater/jobs/` 约 700 行重复抓取逻辑，连带逼 `pyproject` 放宽 `FBT` 规则 | 重构风险高，须先给四张榜单各补「列映射 → 期望输出」测试再动手（这部分**已经补完**，见 `tests/test_updater.py::TestSheetBuildersCommon`） | §6.1 |
-| M-20 | 禁用群 ID 在 `ai` / `joy` / `say` 各写死一份（同一个生产群 `81E7771CC0429DD4FE726EC2B0234D0E`） | 测试环境进不去这个群，暂时只能硬编码；换群要同时改三处 | §6.2 |
+- **L-1 / T-7（`updater/jobs` 重复抓取）已抽成模板**：四张 Sheets 榜单共用一个
+  `jobs/sheet_table.py`（`SheetSpec` 描述列映射 / 表头 / 改名表 / 收尾哨兵），
+  三个 URL 抓取器共用一个 `jobs/url_index.py`。以后新加一张表只写 spec，不抄循环。
+- **L-15（`.env.dev.bak`）不是缺陷**：那是生产环境的配置备份，炸了可以临时顶上去。
+  未入库、不含凭据，留在本机工作目录即可。
 
 「主人」不再写死：`ai` 的清空指令、`say` 的 500 字豁免和 `*say_i` 白名单都改判
 `SUPERUSER`，也就是 `.env` 的 `SUPERUSERS`。现在只跑 QQ 适配器，填 openid 就行；
 哪天又接回 OneBot，再把数字号加进去（`SuperUser` 比的是 `event.get_user_id()`）。
 `.env` 已被 `.gitignore` 盖住，换机器记得自己补。
 
+禁用群也不再写死：`ai` / `joy` / `say` 共用 `xiaozu_bot/utils/config.py` 里的
+`PROHIBITED_GROUPS`，值从 `.env` 的 `PROHIBITED_GROUPS=["<group_openid>", ...]` 读；
+不写这个键时沿用目前那一个群，不会被悄悄解禁。
+
 错误上报的收件人也跟着改成 `SUPERUSERS`（`updater/notify.py`），并补了 `qq:c2c:`
 前缀 —— 原来是裸 openid 交给 `send_private`，QQ 适配器第一步就抛
 `AdapterFeatureUnsupported`，所以「发过通知」只体现在日志里，人从来没收到过。
-
-还有一条待处理：
-
-- **L-15**：`.env.dev.bak` 仍留在本机工作目录（未入库，已被 `.gitignore` 盖住；核实不含凭据，见第 11 节）。确认无需保留后删掉，或移出仓库目录。
 
 
 ---
@@ -503,6 +504,11 @@ platformer 走月亮图标，`stars = 7` 是榜单上写的 moons 数）。负 i
 | `pyproject.toml`（复核补） | ruff 没启用 `S`（bandit），没有任何安全类静态门禁 | 启用 `S`。全仓库 21 条命中里 18 条是 `random` 掷骰/抽图（S311）与 QQ 上传接口要求的 md5/sha1 校验和（S324），逐条核过后写进 ignore 并注明理由；余下 `async_tools` 的取消路径（S110）与独立脚本读 constants 的 `exec`（S102）就地 `noqa` |
 | `xiaozubot_help/commands.py`（复核补） | `jrrp` / `jwz` / `today` / `ultra` / `nsdd` / `news` 都标着「只能在群里用」，但注册的 matcher 只有 `rule_notban`，私聊照样触发 | 删掉这句不成立的限制，只保留真实存在的「超过 100 字会被忽略」 |
 | `tests/test_gddl_store_update.py` / `test_updater_isolation.py`（复核补） | 弱测试：`lambda: called.append(...) or True` 恒为真；`hasattr(module, "reload_all")` 在 import 时就为真 | 换成普通函数并补 `refresh -> False` 分支（断言上报且返回 False）；启动钩子用例改成真的调一次 `reload_all(offline=True)` 并比对内存表长度 |
+| `jobs/sheet_table.py` / `jobs/url_index.py`（2026-12 收尾） | nlw/ids/lw/hds 四份 `build_level_list` 与 tpl/pemonlist/sfh 三份抓取流程各抄一遍，约 700 行同构代码；改一列映射要同步改四处 | 抽出 `SheetSpec`（列布局 / 表头规则 / 跳过与收尾哨兵 / 改名表 / 字面量修正）与 `UrlIndex`；四张表各剩一份 spec，三个 URL 抓取器只留自己的 payload 解析。各表原有分支（lw 的区间表头、hds 的 ∞ 与 Demoted/Promoted、ids 的 rerates）全部保留 |
+| `xiaozu_bot/utils/config.py`（2026-12 收尾） | 禁用群 `group_openid` 在 `ai` / `joy` / `say` 各写死一份 | 三处共用 `PROHIBITED_GROUPS`，从 `.env` 的 `PROHIBITED_GROUPS=["<openid>"]` 读；不配时沿用原来的那个群，配成 `[]` 才等于全部解禁 |
+| `utils/json_storage.py`（2026-12 收尾） | 每次改动都整份序列化 + `fsync`；`guess` 开一道题写 4 次盘 | 新增 `JsonRedis.batch()`：块内照常改内存、结束（含异常退出）时只落一次盘。`guess` 的开题、清会话、回滚三处已合并 |
+| `api/gddl_store.py`（2026-12 收尾） | 单页失败固定睡 60s 再重试一次；首页不走重试，抖一下整轮放弃 | 退避改 5/10/20s（`RETRY_DELAYS`），最多再试三次；首页也走同一条重试路径 |
+| `pyproject.toml`（2026-12 收尾） | `[dev]` 的 pytest 系依赖只写下限，与 CI 钉的 `==` 不一致 | `pytest==9.1.1` / `pytest-asyncio==1.4.0` / `pytest-cov==7.1.0`，与 `.github/workflows/ci.yml` 对齐 |
 
 ### 凭据轮换（2026-11-30 已完成）
 
@@ -560,8 +566,7 @@ force push 要传 1.13 GiB，GitHub 每次都在 89% 处回 HTTP 408 掐断**；
 
 还没做的：
 
-- **L-15** 同上一节，没动。`.env.dev.bak` 只在本机工作目录里（未入库），内容只有
-  `LOG_LEVEL` / 旧 `SUPERUSERS` / 空 `QQ_BOTS`，没有凭据。
+- 没有了。`.env.dev.bak` 是生产环境的配置备份（未入库、不含凭据），属于刻意保留。
 
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
 手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照

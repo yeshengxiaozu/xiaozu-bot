@@ -1139,6 +1139,110 @@ class TestSetMany:
 # ===========================================================================
 # 线程安全
 # ===========================================================================
+class TestBatch:
+    """`batch()` 把一条命令里的多次写合成一次落盘。
+
+    guess 开一道题要写一个冷却键 + 三个哈希字段，不合并就是四次全量序列化
+    加四次 fsync。
+    """
+
+    @staticmethod
+    def _count_replaces(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+        calls = {"replace": 0}
+        real_replace = json_storage.os.replace
+
+        def counting_replace(src: Any, dst: Any) -> Any:
+            calls["replace"] += 1
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(json_storage.os, "replace", counting_replace)
+        return calls
+
+    def test_writes_once_for_the_whole_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = JsonRedis(tmp_path / "storage.json")
+        calls = self._count_replaces(monkeypatch)
+
+        with redis.batch():
+            redis.set("cooldown", "v", ex=45)
+            redis.hset("answer", "g1", "Level")
+            redis.hset("answer", "g2", "Other")
+
+        assert calls["replace"] == 1
+        assert redis.get("cooldown") == "v"
+        assert redis.hget("answer", "g1") == "Level"
+        # 落盘的是合并后的快照，不是空文件
+        assert _read_raw(tmp_path / "storage.json")["cooldown"] == {
+            "_val": "v",
+            "_exp": pytest.approx(redis.data["cooldown"]["_exp"]),
+        }
+
+    def test_memory_is_updated_inside_the_block(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """块内读得到自己刚写的东西；延迟的只是磁盘快照。"""
+        redis = JsonRedis(tmp_path / "storage.json")
+        self._count_replaces(monkeypatch)
+
+        with redis.batch():
+            redis.set("k", "v")
+            assert redis.get("k") == "v"
+            assert redis.exists("k") is True
+
+    def test_nested_blocks_still_write_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = JsonRedis(tmp_path / "storage.json")
+        calls = self._count_replaces(monkeypatch)
+
+        with redis.batch():
+            redis.set("a", 1)
+            with redis.batch():
+                redis.set("b", 2)
+
+        assert calls["replace"] == 1
+        assert redis.get("a") == 1
+        assert redis.get("b") == 2
+
+    def test_a_raising_block_still_persists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """内存已经改了，异常退出时也要落盘，否则磁盘和内存就对不上。"""
+        redis = JsonRedis(tmp_path / "storage.json")
+        calls = self._count_replaces(monkeypatch)
+
+        with pytest.raises(RuntimeError), redis.batch():
+            redis.set("k", "v")
+            raise RuntimeError("handler blew up")
+
+        assert calls["replace"] == 1
+        assert redis.get("k") == "v"
+
+    def test_a_block_without_writes_touches_nothing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        redis = JsonRedis(tmp_path / "storage.json")
+        calls = self._count_replaces(monkeypatch)
+
+        with redis.batch():
+            assert redis.get("missing") is None
+
+        assert calls["replace"] == 0
+
+    def test_writes_outside_a_block_stay_immediate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """没有 batch 的调用点行为不变：一次写一次落盘。"""
+        redis = JsonRedis(tmp_path / "storage.json")
+        calls = self._count_replaces(monkeypatch)
+
+        redis.set("a", 1)
+        redis.set("b", 2)
+
+        assert calls["replace"] == 2
+
+
 class TestThreadSafety:
     """类里自带 threading.Lock，这里验证并发下不丢数据、文件不写坏。"""
 

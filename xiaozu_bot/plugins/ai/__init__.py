@@ -16,11 +16,8 @@ from xiaozu_bot.utils.adapter_compat import (
     is_group_event,
     react,
 )
+from xiaozu_bot.utils.config import PROHIBITED_GROUPS
 from xiaozu_bot.utils.http_client import async_request
-
-# 不接娱乐功能的生产群（QQ group_openid）。测试环境没有这个群的访问权，
-# 所以照旧写死；joy / say 里各有一份同样的判断。
-PROHIBITED_GROUP = ["81E7771CC0429DD4FE726EC2B0234D0E"]
 
 
 def remove_emoji(text: str) -> str:
@@ -194,9 +191,7 @@ async def handle_ai(
     event: Event,
     args: Message = CommandArg(),
 ) -> None:
-    if is_group_event(event) and get_group_id(event) in {
-        str(group_id) for group_id in PROHIBITED_GROUP
-    }:
+    if is_group_event(event) and get_group_id(event) in PROHIBITED_GROUPS:
         await react(bot, event, "424")
         await ai_cmd.finish()
     user_input = sanitize_text(remove_emoji(args.extract_plain_text().strip()))

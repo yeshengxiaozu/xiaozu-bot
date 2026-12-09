@@ -47,9 +47,12 @@ dev = [
     # 下限跟着 requirements-lint.txt 走：CI 里钉死那个版本，本地装的不能比它旧，
     # 否则同一份代码在本地绿、CI 红（新规则是跟着 ruff 版本进来的）。
     "ruff>=0.17.3",
-    "pytest>=8.0.0",
-    "pytest-asyncio>=0.24.0",
-    "pytest-cov>=5.0.0",
+    # 测试依赖与 CI 的 `pip install` 行保持一致（`==`）。pytest-asyncio 在
+    # 小版本之间改过 fixture 与 ini 选项名（1.0 删了 event_loop），只写下限
+    # 会让新贡献者拿到的版本与 CI 不同，本地红绿取决于运气。
+    "pytest==9.1.1",
+    "pytest-asyncio==1.4.0",
+    "pytest-cov==7.1.0",
 ]
 # mlx_audio 只能装在 Apple Silicon 上，放进必选依赖会让别的平台整个装不上。
 # say 插件是在 handler 里才 import 它的，所以不装也不影响其他插件加载。

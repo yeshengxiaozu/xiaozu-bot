@@ -23,7 +23,10 @@ DATA_FILE = DATA_DIR / "gddl_levels.json"
 PAGE_SIZE = 25
 FETCH_INTERVAL = 5
 FETCH_WORKERS = 5
-RETRY_WAIT = 60
+# Backoff between attempts on the same page. The old single 60s wait parked a
+# worker for a minute on one hiccup; three short waits recover from the same
+# blip in 35s worst case and give a flaky page two more chances instead of one.
+RETRY_DELAYS = (5, 10, 20)
 
 levels: list[dict[str, Any]] = []
 by_id: dict[int, dict[str, Any]] = {}
@@ -316,15 +319,19 @@ def fetch_all_levels() -> FetchResult | None:
 
     def fetch_with_retry(number: int) -> dict[str, Any] | None:
         payload = page(number)
-        if payload is None:
-            logger.warning(f"[gddl_store] page {number} failed; retrying once")
-            time.sleep(RETRY_WAIT)
+        for delay in RETRY_DELAYS:
+            if payload is not None:
+                return payload
+            logger.warning(f"[gddl_store] page {number} failed; retrying in {delay}s")
+            time.sleep(delay)
             payload = page(number)
         return payload
 
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
-        # Fetch page zero first because it provides the total page count.
-        first = executor.submit(page, 0).result()
+        # Fetch page zero first because it provides the total page count, and
+        # through the same retry path: one hiccup here used to abandon a scan
+        # that would otherwise have taken twenty minutes of fetching anyway.
+        first = executor.submit(fetch_with_retry, 0).result()
         if not first or not first.get("data"):
             logger.warning("[gddl_store] first page was empty; abandoning scan")
             return None
