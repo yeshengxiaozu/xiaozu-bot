@@ -37,7 +37,14 @@ PROHIBITED_GROUPS: frozenset[str] = frozenset(
     str(group).strip() for group in _config.prohibited_groups if str(group).strip()
 )
 
-if not PROHIBITED_GROUPS:
+if PROHIBITED_GROUPS:
+    # One line at startup is the only way to confirm from the outside that the
+    # .env value was picked up (and which of the two sources won).
+    logger.info(
+        f"[config] 禁用群 {len(PROHIBITED_GROUPS)} 个："
+        + "、".join(sorted(PROHIBITED_GROUPS))
+    )
+else:
     logger.warning(
         "PROHIBITED_GROUPS 为空：ai / joy / say 不再屏蔽任何群。"
         "如果这是无意的，检查 .env 里的这个键。"
