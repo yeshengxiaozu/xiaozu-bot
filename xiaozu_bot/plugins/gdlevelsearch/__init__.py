@@ -108,6 +108,8 @@ from .commands.gdicon import gdicon  # noqa: F401
 from .commands.gdsong import gdsong  # noqa: F401
 from .commands.gduser import gduser  # noqa: F401
 from .commands.help import (  # noqa: F401
+    gdsearch_aredl_update,
+    gdsearch_gddl_update,
     gdsearch_store_update,
     gdsearchhelp,
     update_cmd,

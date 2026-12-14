@@ -291,14 +291,21 @@ def _retain_previous(
 
 
 def _load_levels(
-    filename: str, label: str, fetcher: Callable[[], tuple[list[AREDLLevel], list[int]]]
-) -> list[AREDLLevel]:
+    filename: str,
+    label: str,
+    fetcher: Callable[[], tuple[list[AREDLLevel], list[int]]],
+    force: bool = False,
+) -> tuple[list[AREDLLevel], bool]:
+    """Load a cached source, returning (levels, refreshed_from_network)."""
     path = WORK_FOLDER / filename
     cached_levels, fresh, _readable = _load_cached_levels(path)
-    if fresh:
+    if fresh and not force:
         logger.info(f"successly load {len(cached_levels)} levels from {filename}")
-        return cached_levels
-    logger.info("cache expired, trying to re-fetch levels...")
+        return cached_levels, False
+    if force:
+        logger.info(f"force refresh {label}, trying to re-fetch levels...")
+    else:
+        logger.info("cache expired, trying to re-fetch levels...")
     fetched_levels, skipped_ids = fetcher()
     if skipped_ids:
         fetched_levels, retained = _retain_previous(fetched_levels, skipped_ids, path)
@@ -308,7 +315,8 @@ def _load_levels(
         )
     if not fetched_levels and cached_levels:
         logger.warning(f"[aredlapi] 刷新失败，继续使用过期的 {label} 缓存")
-        return cached_levels
+        return cached_levels, False
+    refreshed = False
     if fetched_levels:
         # Same guard as updater.paths.publish(): a snapshot that lost most of
         # its rows is almost always an upstream format change, not a real
@@ -318,7 +326,7 @@ def _load_levels(
                 f"[aredlapi] {label} 新数据只有 {len(fetched_levels)} 条，"
                 f"旧缓存有 {len(cached_levels)} 条，拒绝覆写，继续使用旧缓存"
             )
-            return cached_levels
+            return cached_levels, False
         levels_data = [level.to_dict() for level in fetched_levels]
         try:
             write_json_atomic(
@@ -329,18 +337,19 @@ def _load_levels(
             # so serving it keeps memory and disk in agreement. Without a usable
             # snapshot, keep this run's rows rather than wiping the chart.
             logger.exception(f"[aredlapi] {label} 快照写入失败，保留旧缓存: {path}")
-            return cached_levels or fetched_levels
+            return cached_levels or fetched_levels, False
+        refreshed = True
     else:
         logger.error(f"failed to save 0 {label} level datas")
-    return fetched_levels
+    return fetched_levels, refreshed
 
 
-def get_aredl_levels() -> list[AREDLLevel]:
-    return _load_levels("aredl_levels.json", "AREDL", _fetch_aredl)
+def get_aredl_levels(force: bool = False) -> list[AREDLLevel]:
+    return _load_levels("aredl_levels.json", "AREDL", _fetch_aredl, force=force)[0]
 
 
-def get_arepl_levels() -> list[AREDLLevel]:
-    return _load_levels("arepl_levels.json", "AREPL", _fetch_arepl)
+def get_arepl_levels(force: bool = False) -> list[AREDLLevel]:
+    return _load_levels("arepl_levels.json", "AREPL", _fetch_arepl, force=force)[0]
 
 
 aredllevels: list[AREDLLevel] = []
@@ -406,7 +415,7 @@ def _publish(new_aredl: list[AREDLLevel], new_arepl: list[AREDLLevel]) -> None:
         aredl_max_position = max(positions, default=0)
 
 
-def reload(allow_network: bool = True) -> None:
+def reload(allow_network: bool = True, force: bool = False) -> bool:
     """重新拉取 AREDL / AREPL 数据并重建查询字典。
 
     注意这里必须原地改 list/dict（clear + extend/update）而不是重新赋值：
@@ -414,10 +423,18 @@ def reload(allow_network: bool = True) -> None:
     新数据先在局部变量里建好（抓取可能很慢，全程不碰共享状态），再在锁内一次性替换。
 
     ``allow_network=False`` 只读本地缓存，缓存缺失/损坏时保留内存里的旧数据。
+    ``force=True`` 忽略 24 小时缓存窗口，强制从上游重新抓取。
+    Returns whether both snapshots were refreshed from the network this call.
     """
+    refreshed = False
     if allow_network:
-        new_aredl = get_aredl_levels()
-        new_arepl = get_arepl_levels()
+        new_aredl, aredl_refreshed = _load_levels(
+            "aredl_levels.json", "AREDL", _fetch_aredl, force=force
+        )
+        new_arepl, arepl_refreshed = _load_levels(
+            "arepl_levels.json", "AREPL", _fetch_arepl, force=force
+        )
+        refreshed = aredl_refreshed and arepl_refreshed
     else:
         new_aredl, _fresh, _readable = _load_cached_levels(
             WORK_FOLDER / "aredl_levels.json"
@@ -437,6 +454,7 @@ def reload(allow_network: bool = True) -> None:
         f"[aredlapi] 已加载 {len(aredl_dict)} 条关卡，"
         f"AREDL 最大排名 {aredl_max_position}"
     )
+    return refreshed
 
 
 def load_from_cache_only() -> None:

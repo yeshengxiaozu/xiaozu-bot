@@ -2195,6 +2195,48 @@ class TestReload:
         assert [lv.level_id for lv in aredlapi.aredllevels] == [7]
         assert stub_requests.calls == []
 
+    def test_force_refetches_even_when_cache_is_fresh(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
+    ) -> None:
+        """*gdsearch_aredl_update 要跳过 24 小时窗口强制抓一次。"""
+        write_cache(
+            aredl_workdir / "aredl_levels.json",
+            [aredl_dict_payload(level_id=100, name="cached")],
+            age_seconds=60,
+        )
+        write_cache(
+            aredl_workdir / "arepl_levels.json",
+            [aredl_dict_payload(level_id=200, name="cached")],
+            age_seconds=60,
+        )
+        stub_requests.get(AREDL_URL, json_data=[aredl_dict_payload(level_id=100, name="fresh")])
+        stub_requests.get(AREPL_URL, json_data=[aredl_dict_payload(level_id=200, name="fresh")])
+
+        assert aredlapi.reload(force=True) is True
+        assert [lv.name for lv in aredlapi.aredllevels] == ["fresh"]
+        assert [lv.name for lv in aredlapi.arepllevels] == ["fresh"]
+
+    def test_force_reload_reports_false_when_fetch_fails(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
+    ) -> None:
+        """强制刷新失败时返回 False，命令才能提示用户而不是假装成功。"""
+        write_cache(
+            aredl_workdir / "aredl_levels.json",
+            [aredl_dict_payload(level_id=100, name="cached")],
+            age_seconds=60,
+        )
+        write_cache(
+            aredl_workdir / "arepl_levels.json",
+            [aredl_dict_payload(level_id=200, name="cached")],
+            age_seconds=60,
+        )
+        stub_requests.get(AREDL_URL, requests.Timeout("timeout"))
+        stub_requests.get(AREPL_URL, requests.Timeout("timeout"))
+
+        assert aredlapi.reload(force=True) is False
+        assert [lv.name for lv in aredlapi.aredllevels] == ["cached"]
+        assert [lv.name for lv in aredlapi.arepllevels] == ["cached"]
+
     def test_rebuilds_globals_in_place(
         self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
     ) -> None:

@@ -271,6 +271,80 @@ async def _successful_update() -> bool:
     return True
 
 
+async def test_gdsearch_gddl_update_is_an_alias_for_store_update(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_bot: FakeBot,
+    make_group_event: Any,
+) -> None:
+    calls: list[str] = []
+
+    async def fake_job() -> bool:
+        calls.append("ran")
+        return True
+
+    monkeypatch.setattr(updater_pkg, "gddl_store_update_job", fake_job)
+
+    await run_handler(
+        gdlevelsearch.gdsearch_gddl_update,
+        fake_bot,
+        make_group_event("*gdsearch_gddl_update", user_id=10000),
+    )
+
+    messages = sent_texts(fake_bot)
+    assert calls == ["ran"]
+    assert messages[0].endswith("GDDL store...")
+    assert "完成" in messages[1]
+
+
+async def test_gdsearch_aredl_update_forces_reload(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_bot: FakeBot,
+    make_group_event: Any,
+) -> None:
+    from xiaozu_bot.plugins.gdlevelsearch.api import aredlapi
+
+    calls: list[tuple[bool, bool]] = []
+
+    def fake_reload(*, allow_network: bool = True, force: bool = False) -> bool:
+        calls.append((allow_network, force))
+        return True
+
+    monkeypatch.setattr(aredlapi, "reload", fake_reload)
+    monkeypatch.setattr(aredlapi, "aredl_dict", {1: object(), 2: object(), 3: object()})
+    monkeypatch.setattr(aredlapi, "aredl_max_position", 3)
+
+    await run_handler(
+        gdlevelsearch.gdsearch_aredl_update,
+        fake_bot,
+        make_group_event("*gdsearch_aredl_update", user_id=10000),
+    )
+
+    messages = sent_texts(fake_bot)
+    assert calls == [(True, True)]
+    assert messages[0].endswith("AREDL...")
+    assert "3 条关卡" in messages[1]
+    assert "最大排名 3" in messages[1]
+
+
+async def test_gdsearch_aredl_update_reports_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_bot: FakeBot,
+    make_group_event: Any,
+) -> None:
+    from xiaozu_bot.plugins.gdlevelsearch.api import aredlapi
+
+    monkeypatch.setattr(aredlapi, "reload", lambda **_: False)
+
+    await run_handler(
+        gdlevelsearch.gdsearch_aredl_update,
+        fake_bot,
+        make_group_event("*gdsearch_aredl_update", user_id=10000),
+    )
+
+    messages = sent_texts(fake_bot)
+    assert "失败" in messages[1]
+
+
 def test_offline_search_refuses_a_minimum_it_cannot_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

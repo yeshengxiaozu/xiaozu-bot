@@ -59,7 +59,8 @@ python scripts/try_search.py Tartarus
 
 - 每天凌晨 3 点自动跑一次（在 NoneBot startup 阶段注册，用 APScheduler 配置的服务器时区）
 - 超级用户发 `*gdsearch_update` 手动触发
-- 超级用户发 `*gdsearch_store_update` 立即刷新 GDDL 本地缓存
+- 超级用户发 `*gdsearch_store_update`（别名 `*gdsearch_gddl_update`）立即刷新 GDDL 本地缓存
+- 超级用户发 `*gdsearch_aredl_update` 强制刷新 AREDL / AREPL，忽略 24 小时缓存窗口
 - GDDL 快照另有每天 07:00 的独立刷新任务；写入 `data/gddl_levels.json`，除首页外的失败页
   不会作废整轮扫描，而是按 ID 合并保留旧记录并记 `partial` / `failedPages`
 

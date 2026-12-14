@@ -1,4 +1,4 @@
-"""*gdsearchhelp, *gdsearch_update, and *gdsearch_store_update."""
+"""*gdsearchhelp, *gdsearch_update, *gdsearch_store_update, *gdsearch_gddl_update, and *gdsearch_aredl_update."""
 
 import asyncio
 
@@ -44,6 +44,12 @@ async def handle_gdsearchhelp() -> None:
 update_cmd = on_command("gdsearch_update", permission=SUPERUSER, priority=1, block=True)
 gdsearch_store_update = on_command(
     "gdsearch_store_update", permission=SUPERUSER, priority=1, block=True
+)
+gdsearch_gddl_update = on_command(
+    "gdsearch_gddl_update", permission=SUPERUSER, priority=1, block=True
+)
+gdsearch_aredl_update = on_command(
+    "gdsearch_aredl_update", permission=SUPERUSER, priority=1, block=True
 )
 
 
@@ -93,11 +99,40 @@ async def _handle(event: Event):
     await update_cmd.finish(f"更新完成，缓存已重载\n{result}")
 
 
-@gdsearch_store_update.handle()
-async def _handle_store_update() -> None:
+async def _run_gddl_store_update(matcher) -> None:
     from ..updater import gddl_store_update_job
 
-    await gdsearch_store_update.send("开始更新 GDDL store...")
+    await matcher.send("开始更新 GDDL store...")
     if await gddl_store_update_job():
-        await gdsearch_store_update.finish("GDDL store 更新完成，缓存已重载")
-    await gdsearch_store_update.finish("GDDL store 更新失败，或已有更新正在进行")
+        await matcher.finish("GDDL store 更新完成，缓存已重载")
+    await matcher.finish("GDDL store 更新失败，或已有更新正在进行")
+
+
+@gdsearch_store_update.handle()
+async def _handle_store_update() -> None:
+    await _run_gddl_store_update(gdsearch_store_update)
+
+
+@gdsearch_gddl_update.handle()
+async def _handle_gddl_update() -> None:
+    await _run_gddl_store_update(gdsearch_gddl_update)
+
+
+@gdsearch_aredl_update.handle()
+async def _handle_aredl_update() -> None:
+    from ..api import aredlapi
+
+    await gdsearch_aredl_update.send("开始更新 AREDL...")
+    try:
+        refreshed = await asyncio.to_thread(aredlapi.reload, force=True)
+    except Exception as e:
+        logger.exception("[gdsearch_aredl_update] 手动更新失败")
+        await gdsearch_aredl_update.finish(f"AREDL 更新失败：{e}")
+        return
+    if not refreshed:
+        await gdsearch_aredl_update.finish("AREDL 更新失败，继续使用旧缓存，详情见日志")
+        return
+    await gdsearch_aredl_update.finish(
+        f"AREDL 更新完成：{len(aredlapi.aredl_dict)} 条关卡，"
+        f"最大排名 {aredlapi.aredl_max_position}"
+    )
