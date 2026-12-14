@@ -899,6 +899,7 @@ class TestConstants:
         assert constants.FRUITY_CREATORS_NLW[""] == ""
         assert constants.FRUITY_LEVELS_IDS["'10"] == "10"
         assert constants.FRUITY_CREATORS_IDS["Shocksidan"] == "Shocksidian"
+        assert constants.FRUITY_CREATORS_IDS["not no ob"] == "SaQreeZ"
         assert constants.FRUITY_LEVELS_HDS["ABLAZE (New Info)"] == "ABLAZE"
         # The sheet strikes "NightRise" through; formatting is invisible to the
         # API, so the prefix only disappears through this mapping.
@@ -3672,6 +3673,24 @@ class TestFetchLevelId:
         monkeypatch.setattr(metadata, "search_levels_page", fake_search)
 
         assert metadata.fetch_level_id("Null", "Bob") == 99
+
+    def test_fourth_page_is_searched(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """37 rated results ("hope") put the target on page 4; must still reach it."""
+
+        def fake_search(**kwargs: Any) -> FakeSearchPage:
+            page = kwargs["page"]
+            if page < 3:
+                return FakeSearchPage(
+                    [_gd_level(i, f"Other {i}", "Alice") for i in range(10)],
+                    total=37,
+                )
+            return FakeSearchPage(
+                [_gd_level(147051414, "Hope", "SaQreeZ")], total=37
+            )
+
+        monkeypatch.setattr(metadata, "search_levels_page", fake_search)
+
+        assert metadata.fetch_level_id("Hope", "SaQreeZ") == 147051414
 
     def test_search_error_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def boom(**kwargs: Any) -> Any:

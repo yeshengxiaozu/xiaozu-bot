@@ -167,6 +167,9 @@ FRUITY_CREATORS_IDS = {
     'Umbraveliathan': 'Umbraleviathan',
     'lLRELL': 'ILRELL',
     'sendxx': 'sendoxx',
+    # The IDS sheet credits this row's previous level author; the in-game
+    # uploader account (and author of "hope") is SaQreeZ.
+    'not no ob': 'SaQreeZ',
 }
 
 # ------------------------------

@@ -39,10 +39,11 @@ SOURCE_LABELS = {
 # Boomlings is happier with a few concurrent requests than with a burst.
 MAX_CONCURRENT = 3
 REQUEST_INTERVAL = 0.5
-# A common name can match dozens of rated levels. Three pages (30 results) is
-# enough to contain every same-name demon we have seen; beyond that stop and
-# let the row go to manual matching instead of crawling the whole search.
-MAX_SEARCH_PAGES = 3
+# A common name can match dozens of rated levels. Five pages (50 results)
+# contains every same-name demon we have seen; "hope" needs the 4th page
+# (37 rated results). Beyond that stop and let the row go to manual matching
+# instead of crawling the whole search.
+MAX_SEARCH_PAGES = 5
 
 # "Alice and more", "Alice & more", "Alice, more" are all credit suffixes, not
 # separate creators. Split the rest on the usual collaborator separators.
