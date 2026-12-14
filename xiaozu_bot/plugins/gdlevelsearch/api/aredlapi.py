@@ -25,24 +25,31 @@ AREDL_TIMEOUT = 15
 # updater package (and its scheduler setup) from an api module.
 MIN_KEEP_RATIO = 0.5
 
-"""get /api/aredl/levels SCHEMA
+"""get /api/aredl/levels SCHEMA (v2, current as of 2026-12)
 [{
 id*: uuid           # the code didn't use the internal id of aredl
 name*: string
-position*: integer
-publisher_id*: uuid # the code didn't use the internal id of aredl
+position*: integer | null
 points*: integer
 status*: enum       # Pending┃MainList┃Legacy┃Removed
+requires_raw_footage*: boolean
 level_id*: integer
 two_player*: bool   # Whether this is the 2P version of a level or not.
 tags*: [string or null]
-description: string or null
 song: integer or null
 edel_enjoyment: number or null
 is_edel_pending*: boolean
 gddl_tier: number or null
 nlw_tier: string or null
-}]"""
+nlw_tier_estimate: string or null
+}]
+
+The list endpoints (AREDL and AREPL alike) no longer return ``description``
+(and ``publisher_id`` was dropped too); descriptions only exist on the
+per-level detail endpoint. ``description`` is therefore optional here —
+requiring it used to reject every row after the upstream change and left the
+chart frozen on the old snapshot.
+"""
 class AREDLLevel:
     id: str
     name: str
@@ -68,7 +75,8 @@ class AREDLLevel:
         self.level_id = jsondict["level_id"]
         self.two_player = jsondict["two_player"]
         self.tags = jsondict["tags"]
-        self.description = jsondict["description"]
+        # Removed from the list endpoints; only the detail endpoint has it.
+        self.description = jsondict.get("description")
         self.song = jsondict["song"]
         self.edel_enjoyment = jsondict["edel_enjoyment"]
         self.is_edel_pending = jsondict["is_edel_pending"]

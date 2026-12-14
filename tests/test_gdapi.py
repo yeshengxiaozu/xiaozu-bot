@@ -1796,7 +1796,7 @@ AREDL_KEYS = tuple(AREDL_SAMPLE)
 
 
 def aredl_dict_payload(**over: Any) -> dict[str, Any]:
-    """造一条合法的 AREDL 关卡 json（14 个键一个都不能少）。"""
+    """造一条 AREDL 关卡 json（旧形状，带 description 键）。"""
     data = dict(AREDL_SAMPLE)
     data.update(over)
     return data
@@ -1877,17 +1877,29 @@ class TestAREDLLevel:
         assert AREDLLevel(dumped).to_dict() == dumped
         assert dumped is not level.__dict__
 
-    @pytest.mark.parametrize("missing", AREDL_KEYS)
+    @pytest.mark.parametrize(
+        "missing", [key for key in AREDL_KEYS if key != "description"]
+    )
     def test_any_missing_key_raises(self, missing: str) -> None:
-        """14 个键**全部**用 [] 取，缺任何一个都是 KeyError。
-
-        但 aredlapi.py:20-37 的 schema 注释里 description/song/edel_enjoyment/
-        gddl_tier/nlw_tier 是没有 `*` 标记的可选键 —— 上游一旦省略就会炸。
-        """
+        """除 description 外其余键都用 [] 硬取，缺任何一个都是 KeyError。"""
         payload = dict(AREDL_SAMPLE)
         del payload[missing]
         with pytest.raises(KeyError, match=missing):
             AREDLLevel(payload)
+
+    def test_missing_description_is_allowed(self) -> None:
+        """2026-12 上游把 description / publisher_id 从列表接口移除了。
+
+        AREDL 和 AREPL 的列表响应里都不再有 description，还要求这个键会把
+        整张榜判成解析失败、只能一直吃旧快照。
+        """
+        payload = dict(AREDL_SAMPLE)
+        del payload["description"]
+        payload["requires_raw_footage"] = False
+        payload["nlw_tier_estimate"] = None
+        level = AREDLLevel(payload)
+        assert level.description is None
+        assert level.level_id == AREDL_SAMPLE["level_id"]
 
 
 class TestFetchAredlLevels:
