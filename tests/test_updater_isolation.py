@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from tests.conftest import NetworkBlocked
+from tests.test_gdapi import aredl_dict_payload, aredl_globals  # noqa: F401
 from xiaozu_bot.plugins import gdlevelsearch
 from xiaozu_bot.plugins.gdlevelsearch import aredlapi, nlwapi, platapi
 from xiaozu_bot.plugins.gdlevelsearch.updater import paths
@@ -41,15 +42,37 @@ class TestStartupSurvivesNoNetwork:
         await gdlevelsearch._refresh_aredl_on_startup()
         # 没抛出来就算过
 
-    async def test_启动钩子失败后插件仍然可用(self) -> None:
-        """刷新失败之后，内存里的旧数据要还在，命令还能查。"""
+    async def test_启动钩子失败后插件仍然可用(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        aredl_globals: Any,
+    ) -> None:
+        """刷新失败之后，插件仍能把磁盘上的旧数据读回来，命令还能查。
+
+        `data/` 是被 gitignore 的部署产物，CI 的干净检出里根本没有
+        `aredl_levels.json`。所以不能拿"打完钩子内存里有没有数据"当断言 ——
+        那测的是跑测试的机器有没有跑过 updater，而不是这里想守住的行为。
+        自己造一份快照并把 WORK_FOLDER 指过去，重载必须把它读进来。
+        """
+        workdir = tmp_path / "aredl_data"
+        workdir.mkdir()
+        cache = workdir / "aredl_levels.json"
+        row = aredl_dict_payload(name="cached-row")
+        # timestamp 故意写成过期：钩子会真的去拉一次网络（被 conftest 拦掉），
+        # 走到"刷新失败"那条分支；随后 reload_all(offline=True) 只读磁盘。
+        cache.write_text(
+            json.dumps({"timestamp": 0, "levels": [row]}), encoding="utf-8"
+        )
+        monkeypatch.setattr(aredlapi, "WORK_FOLDER", workdir)
+
         await gdlevelsearch._refresh_aredl_on_startup()
-        # `hasattr(gdlevelsearch, "reload_all")` 这种断言在 import 时就为真，
-        # 跟钩子跑没跑无关。改成真的调一次重载：插件仍能把磁盘缓存读进来，
-        # 上一次失败的刷新也不会留下空表。
-        before = len(aredlapi.aredl_dict)
         gdlevelsearch.reload_all(offline=True)
-        assert len(aredlapi.aredl_dict) == before
+
+        # 命令查 id 走 aredl_dict，查名次走 aredl_max_position，两个都得能用。
+        # 这里只断言"这份快照被读回来了"，不假设机器上还有别的缓存 ——
+        # 本仓库的 data/ 里可能另有 arepl 快照，CI 里则一份都没有。
+        assert aredlapi.aredl_dict[row["level_id"]].name == "cached-row"
         assert aredlapi.aredl_max_position >= 1
 
 
