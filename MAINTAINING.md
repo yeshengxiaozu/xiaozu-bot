@@ -296,6 +296,16 @@ GDDL 是独立于主流水线的后台任务，快照发布为
 会回退到这份快照；按 ID 查询需要显式传 `fallback=True` 才返回降级的
 `GDDLSearchEntry`。
 
+GDDL API 4.0.0（v4）是破坏性改版：DTO 全部改 camelCase，`id` 变成 UUID、游戏内
+ID 改名 `levelId`，新增 `mode` 并把双人关拆成独立行（`two_player`，`/levels/<id>`
+不再带 `TwoPlayer*`，要 `GET /levels/<id>_2p`），`length` / `difficulty` / `rarity`
+变字符串枚举，搜索的 `difficulty` 参数大小写也从 `Extreme` 变成 `extreme`。
+兼容处理集中在 `api/gddl_fields.py`，解析层（`gddlapi.py`）同时认 v3/v4 两种报文，
+**`gddl_levels.json` 的 schema 保持 v3 不变**（行里 `id` 仍是游戏内 ID 整数，
+`difficulty` 仍首字母大写，`rarity` 仍是整数 0-4，双人重复行丢弃）—— 有下游项目
+直接读这份快照，改这里不要动行结构。v4 的双人评分在 `getlevelbyid` 里按需再请求
+一次 `<id>_2p` 补回 `TwoPlayer*`，渲染层的 `/x(2p)` 后缀因此不受影响。
+
 主 updater 的 APScheduler job 在 NoneBot startup 阶段注册，沿用 APScheduler 的
 服务器时区，并使用 job id `gdlevelsearch.daily_update`。启动日志必须出现
 `[UPDATER] daily update job registered`；如果只看到 APScheduler 的日志而没有这条，

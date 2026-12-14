@@ -312,3 +312,178 @@ def test_offline_search_still_filters_on_fields_it_has(
 
     assert payload is not None
     assert [level["id"] for level in payload["data"]] == [2]
+
+
+# --------------------------------------------------------------------------
+# GDDL API v4 (4.0.0): rows arrive as UUID id + levelId + mode with string
+# enums. The snapshot file schema must stay as v3 because a downstream
+# project reads gddl_levels.json and keys rows by the in-game id ("id").
+# --------------------------------------------------------------------------
+def test_fetch_all_levels_normalizes_v4_rows_and_drops_two_player(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+        return {
+            "total": 2,
+            "data": [
+                {
+                    "id": "6f1c9e2a-0000-4000-8000-000000000001",
+                    "levelId": 1000,
+                    "mode": "solo",
+                    "rating": 20.5,
+                    "enjoyment": 7.5,
+                    "showcase": None,
+                    "name": "Solo Level",
+                    "difficulty": "extreme",
+                    "rarity": "feature",
+                    "publisherName": "Pub",
+                    "songName": "Song",
+                    "isInPack": False,
+                    "isComplete": False,
+                },
+                {
+                    "id": "6f1c9e2a-0000-4000-8000-000000000002",
+                    "levelId": 1000,
+                    "mode": "two_player",
+                    "rating": 6.0,
+                    "enjoyment": 8.0,
+                    "showcase": None,
+                    "name": "Solo Level",
+                    "difficulty": "extreme",
+                    "rarity": "star",
+                    "publisherName": "Pub",
+                    "songName": "Song",
+                    "isInPack": False,
+                    "isComplete": False,
+                },
+            ],
+        }
+
+    monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
+    monkeypatch.setattr(gddl_store.time, "sleep", lambda _seconds: None)
+
+    result = gddl_store.fetch_all_levels()
+
+    assert result is not None
+    assert result.levels == [
+        {
+            "id": 1000,
+            "rating": 20.5,
+            "enjoyment": 7.5,
+            "showcase": None,
+            "name": "Solo Level",
+            "difficulty": "Extreme",
+            "rarity": 1,
+            "publisherName": "Pub",
+            "songName": "Song",
+        }
+    ]
+
+
+def test_refresh_publishes_v4_rows_in_v3_snapshot_shape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot_path = tmp_path / "gddl_levels.json"
+
+    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+        return {
+            "total": 1,
+            "data": [
+                {
+                    "id": "6f1c9e2a-0000-4000-8000-000000000003",
+                    "levelId": 77,
+                    "mode": "solo",
+                    "rating": 12.5,
+                    "enjoyment": 6.0,
+                    "showcase": None,
+                    "name": "Legacy Shape",
+                    "difficulty": "hard",
+                    "rarity": "star",
+                    "publisherName": "Pub",
+                    "songName": "Song",
+                    "isInPack": False,
+                    "isComplete": False,
+                }
+            ],
+        }
+
+    monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
+    monkeypatch.setattr(gddl_store.time, "sleep", lambda _seconds: None)
+
+    assert gddl_store.refresh(snapshot_path, reload_after=False) is True
+    payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert payload["levels"] == [
+        {
+            "id": 77,
+            "rating": 12.5,
+            "enjoyment": 6.0,
+            "showcase": None,
+            "name": "Legacy Shape",
+            "difficulty": "Hard",
+            "rarity": 0,
+            "publisherName": "Pub",
+            "songName": "Song",
+            "fetchedAt": payload["fetchedAt"],
+        }
+    ]
+
+
+def test_reload_normalizes_v4_snapshot_rows(tmp_path: Path) -> None:
+    snapshot_path = tmp_path / "gddl_levels.json"
+    snapshot_path.write_text(
+        json.dumps(
+            {
+                "fetchedAt": "v4",
+                "levels": [
+                    {
+                        "id": "6f1c9e2a-0000-4000-8000-000000000004",
+                        "levelId": 1000,
+                        "mode": "solo",
+                        "rating": 20.5,
+                        "enjoyment": 7.5,
+                        "showcase": None,
+                        "name": "Solo",
+                        "difficulty": "extreme",
+                        "rarity": "feature",
+                        "publisherName": "Pub",
+                        "songName": "Song",
+                    },
+                    {
+                        "id": "6f1c9e2a-0000-4000-8000-000000000005",
+                        "levelId": 1000,
+                        "mode": "two_player",
+                        "rating": 5.0,
+                        "name": "Two Player",
+                        "difficulty": "extreme",
+                        "rarity": "star",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    saved_levels = list(gddl_store.levels)
+    saved_by_id = dict(gddl_store.by_id)
+    saved_by_name = {key: list(value) for key, value in gddl_store._by_name.items()}
+    saved_fetched = gddl_store.fetched_at
+    try:
+        gddl_store.reload(snapshot_path)
+
+        assert len(gddl_store.levels) == 1
+        row = gddl_store.get_by_id(1000)
+        assert row is not None
+        assert row["id"] == 1000
+        assert row["name"] == "Solo"
+        assert row["difficulty"] == "Extreme"
+        assert row["rarity"] == 1
+        assert "levelId" not in row
+        assert "mode" not in row
+    finally:
+        gddl_store.levels[:] = saved_levels
+        gddl_store.by_id.clear()
+        gddl_store.by_id.update(saved_by_id)
+        gddl_store._by_name.clear()
+        gddl_store._by_name.update(saved_by_name)
+        gddl_store.fetched_at = saved_fetched

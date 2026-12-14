@@ -17,6 +17,7 @@ from nonebot import logger
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from ..paths import DATA_DIR
+from .gddl_fields import normalize_snapshot_row
 
 DATA_FILE = DATA_DIR / "gddl_levels.json"
 
@@ -185,16 +186,17 @@ def _rebuild_indexes(new_levels: list[dict[str, Any]], stamp: str | None) -> Non
     fresh_by_id: dict[int, dict[str, Any]] = {}
     fresh_by_name: dict[str, list[dict[str, Any]]] = {}
     for level in new_levels:
-        try:
-            level_id = int(level["id"])
-        except (KeyError, TypeError, ValueError):
+        # Accept both the v3 snapshot rows and raw v4 rows (levelId + UUID id)
+        # so an older or newer file on disk always loads into one shape.
+        row = normalize_snapshot_row(level)
+        if row is None:
             continue
-        level["id"] = level_id
-        fresh_levels.append(level)
-        fresh_by_id[level_id] = level
-        name = str(level.get("name") or "").strip().lower()
+        level_id = row["id"]
+        fresh_levels.append(row)
+        fresh_by_id[level_id] = row
+        name = str(row.get("name") or "").strip().lower()
         if name:
-            fresh_by_name.setdefault(name, []).append(level)
+            fresh_by_name.setdefault(name, []).append(row)
 
     with _lock:
         levels[:] = fresh_levels
@@ -218,9 +220,11 @@ def reload(path: Path | None = None) -> None:
     new_levels = payload.get("levels") if isinstance(payload, dict) else None
     if not isinstance(new_levels, list) or not new_levels:
         return
-    usable_levels = [
-        level for level in new_levels if isinstance(level, dict) and _valid_id(level)
-    ]
+    usable_levels = []
+    for level in new_levels:
+        row = normalize_snapshot_row(level)
+        if row is not None and _valid_id(row):
+            usable_levels.append(row)
     if not usable_levels:
         return
     _rebuild_indexes(usable_levels, payload.get("fetchedAt"))
@@ -253,15 +257,20 @@ def _merge_old_data_for_failed_pages(
     if not isinstance(old_levels, list):
         old_levels = []
 
-    merged = {int(level["id"]): level for level in new_levels if _valid_id(level)}
+    merged: dict[int, dict[str, Any]] = {}
+    for level in new_levels:
+        row = normalize_snapshot_row(level)
+        if row is not None and _valid_id(row):
+            merged[row["id"]] = row
     retained = 0
     for level in old_levels:
-        if not _valid_id(level):
+        row = normalize_snapshot_row(level)
+        if row is None or not _valid_id(row):
             continue
-        level_id = int(level["id"])
+        level_id = row["id"]
         if level_id in merged:
             continue
-        merged[level_id] = level
+        merged[level_id] = row
         retained += 1
 
     return list(merged.values()), retained
@@ -340,14 +349,9 @@ def fetch_all_levels() -> FetchResult | None:
         seen: dict[int, dict[str, Any]] = {}
         failed_pages: list[int] = []
         for level in first.get("data") or []:
-            if isinstance(level, dict) and "id" in level:
-                try:
-                    level_id = int(level["id"])
-                except (TypeError, ValueError):
-                    continue
-                level.pop("isInPack", None)
-                level.pop("isComplete", None)
-                seen[level_id] = level
+            row = normalize_snapshot_row(level)
+            if row is not None:
+                seen[row["id"]] = row
 
         for batch_start in range(1, pages, FETCH_WORKERS):
             # Keep a short pause between batches to avoid overwhelming the API.
@@ -366,14 +370,9 @@ def fetch_all_levels() -> FetchResult | None:
                     failed_pages.append(number)
                     continue
                 for level in payload.get("data") or []:
-                    if isinstance(level, dict) and "id" in level:
-                        try:
-                            level_id = int(level["id"])
-                        except (TypeError, ValueError):
-                            continue
-                        level.pop("isInPack", None)
-                        level.pop("isComplete", None)
-                        seen[level_id] = level
+                    row = normalize_snapshot_row(level)
+                    if row is not None:
+                        seen[row["id"]] = row
                 if number % 50 == 0:
                     logger.info(f"[gddl_store] page {number} fetched")
 

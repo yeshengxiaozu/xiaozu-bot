@@ -5,14 +5,26 @@ import httpx
 from nonebot import logger
 
 try:
-    from ..constants import HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
+    from ..constants import HTTP_BAD_REQUEST, HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
     from . import gddl_store
+    from .gddl_fields import (
+        is_two_player_row,
+        normalize_difficulty,
+        normalize_length,
+        normalize_rarity,
+    )
     from .http import GDDL_RETRY_POLICY, RetryPolicy
     from .http import request as http_request
 except ImportError:  # standalone updater script mode
     import gddl_store
-    from constants import HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
+    from constants import HTTP_BAD_REQUEST, HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
 
+    from xiaozu_bot.plugins.gdlevelsearch.api.gddl_fields import (
+        is_two_player_row,
+        normalize_difficulty,
+        normalize_length,
+        normalize_rarity,
+    )
     from xiaozu_bot.plugins.gdlevelsearch.api.http import (
         GDDL_RETRY_POLICY,
         RetryPolicy,
@@ -92,6 +104,11 @@ def _body_head(response: httpx.Response, limit: int = 200) -> str:
         return "<unreadable body>"
     return text[:limit] + ("..." if len(text) > limit else "")
 
+
+def _swap_case(value: str) -> str:
+    """Flip "Extreme" <-> "extreme"; v3 and v4 disagree on the enum case."""
+    return value.title() if value == value.lower() else value.lower()
+
 """
 SongDTO{
 ID*	integer
@@ -106,9 +123,14 @@ class SongInfo:
     Author: str
 
     def __init__(self, jsondict: dict[str, Any]) -> None:
-        self.ID = jsondict["ID"]
-        self.Name = jsondict["Name"]
-        self.Author = jsondict["Author"]
+        if "id" in jsondict and "ID" not in jsondict:  # v4 camelCase
+            self.ID = jsondict["id"]
+            self.Name = jsondict["name"]
+            self.Author = jsondict["author"]
+        else:  # v3 PascalCase
+            self.ID = jsondict["ID"]
+            self.Name = jsondict["Name"]
+            self.Author = jsondict["Author"]
 
     def __str__(self) -> str:
         return f"ID: {self.ID}\nName: {self.Name}\nAuthor: {self.Author}"
@@ -145,16 +167,30 @@ class LevelMeta:
     Song: SongInfo
 
     def __init__(self, jsondict: dict[str, Any]) -> None:
-        self.ID = jsondict["ID"]
-        self.Name = jsondict["Name"]
-        self.Description = jsondict["Description"]
-        self.SongID = jsondict["SongID"]
-        self.Length = jsondict["Length"]
-        self.IsTwoPlayer = jsondict["IsTwoPlayer"]
-        self.Difficulty = jsondict["Difficulty"]
-        self.Rarity = jsondict["Rarity"]
-        self.seconds = jsondict.get("seconds")
-        self.Song = SongInfo(jsondict["Song"])
+        if "name" in jsondict and "Name" not in jsondict:  # v4 camelCase
+            self.ID = jsondict["id"]
+            self.Name = jsondict["name"]
+            self.Description = jsondict["description"]
+            self.SongID = jsondict["songId"]
+            # v4 sends strings ("xl", "platformer"); keep the v3 ints so
+            # callers (is_pemon, length labels) stay unchanged.
+            self.Length = normalize_length(jsondict["length"])
+            self.IsTwoPlayer = bool(jsondict["isTwoPlayer"])
+            self.Difficulty = normalize_difficulty(jsondict["difficulty"])
+            self.Rarity = normalize_rarity(jsondict["rarity"])
+            self.seconds = jsondict.get("seconds")
+            self.Song = SongInfo(jsondict["Song"])
+        else:  # v3 PascalCase
+            self.ID = jsondict["ID"]
+            self.Name = jsondict["Name"]
+            self.Description = jsondict["Description"]
+            self.SongID = jsondict["SongID"]
+            self.Length = jsondict["Length"]
+            self.IsTwoPlayer = jsondict["IsTwoPlayer"]
+            self.Difficulty = jsondict["Difficulty"]
+            self.Rarity = jsondict["Rarity"]
+            self.seconds = jsondict.get("seconds")
+            self.Song = SongInfo(jsondict["Song"])
 
     def is_pemon(self) -> bool:
         return self.Length == GDDL_PLAT_LENGTH
@@ -195,6 +231,8 @@ class GDDLLevel:
     Showcase: str | None = None
     Meta: LevelMeta
     Tags: list[dict[str,str]]
+    # v4 reports which mode this row describes; None on v3 payloads.
+    Mode: str | None = None
 
     @property
     def Name(self):
@@ -203,19 +241,40 @@ class GDDLLevel:
     def __init__(self, jsondict: dict[str, Any], tags: list[dict[str, str]] | None = None) -> None:
         if tags is None:
             tags = []
-        self.ID = jsondict["ID"]
-        self.Rating = jsondict["Rating"]
-        self.Enjoyment = jsondict["Enjoyment"]
-        self.Deviation = jsondict["Deviation"]
-        self.RatingCount = jsondict["RatingCount"]
-        self.EnjoymentCount = jsondict["EnjoymentCount"]
-        self.SubmissionCount = jsondict["SubmissionCount"]
-        self.TwoPlayerRating = jsondict["TwoPlayerRating"]
-        self.TwoPlayerEnjoyment = jsondict["TwoPlayerEnjoyment"]
-        self.TwoPlayerDeviation = jsondict["TwoPlayerDeviation"]
-        self.DefaultRating = jsondict["DefaultRating"]
-        self.Showcase = jsondict["Showcase"]
-        self.Meta = LevelMeta(jsondict["Meta"])
+        if "levelId" in jsondict:  # v4 camelCase, id is a UUID
+            self.ID = jsondict["levelId"]
+            self.Rating = jsondict["rating"]
+            self.Enjoyment = jsondict["enjoyment"]
+            self.Deviation = jsondict["deviation"]
+            self.RatingCount = jsondict["ratingCount"]
+            self.EnjoymentCount = jsondict["enjoymentCount"]
+            self.SubmissionCount = jsondict["submissionCount"]
+            # v4 dropped the two-player stats from the solo payload; they are
+            # fetched on demand with the "<id>_2p" suffix (see getlevelbyid).
+            self.TwoPlayerRating = None
+            self.TwoPlayerEnjoyment = None
+            self.TwoPlayerDeviation = None
+            self.DefaultRating = jsondict["defaultRating"]
+            meta_raw = jsondict["Meta"]
+            self.Showcase = (
+                meta_raw.get("showcase") if isinstance(meta_raw, dict) else None
+            )
+            self.Meta = LevelMeta(meta_raw)
+            self.Mode = jsondict.get("mode")
+        else:  # v3 PascalCase
+            self.ID = jsondict["ID"]
+            self.Rating = jsondict["Rating"]
+            self.Enjoyment = jsondict["Enjoyment"]
+            self.Deviation = jsondict["Deviation"]
+            self.RatingCount = jsondict["RatingCount"]
+            self.EnjoymentCount = jsondict["EnjoymentCount"]
+            self.SubmissionCount = jsondict["SubmissionCount"]
+            self.TwoPlayerRating = jsondict["TwoPlayerRating"]
+            self.TwoPlayerEnjoyment = jsondict["TwoPlayerEnjoyment"]
+            self.TwoPlayerDeviation = jsondict["TwoPlayerDeviation"]
+            self.DefaultRating = jsondict["DefaultRating"]
+            self.Showcase = jsondict["Showcase"]
+            self.Meta = LevelMeta(jsondict["Meta"])
         self.Tags = tags or []
 
     def is_pemon(self) -> bool:
@@ -231,15 +290,21 @@ class GDDLSearchEntry:
     Rarity: int
     PublisherName: str
     SongName: str
+    Mode: str | None = None
+
     def __init__(self, jsondict: dict[str, Any]) -> None:
-        self.ID = jsondict["id"]
+        if "levelId" in jsondict:  # v4: UUID id + in-game levelId + mode
+            self.ID = jsondict["levelId"]
+        else:
+            self.ID = jsondict["id"]
         self.Rating = jsondict["rating"]
         self.Enjoyment = jsondict["enjoyment"]
         self.Name = jsondict["name"]
-        self.Difficulty = jsondict["difficulty"]
-        self.Rarity = jsondict["rarity"]
+        self.Difficulty = normalize_difficulty(jsondict["difficulty"])
+        self.Rarity = normalize_rarity(jsondict["rarity"])
         self.PublisherName = jsondict["publisherName"]
         self.SongName = jsondict["songName"]
+        self.Mode = jsondict.get("mode")
 
     def is_pemon(self) -> bool:
         return False # we cant do this now but we believe we will later, like after plat tier
@@ -252,21 +317,48 @@ class Submission:
     """
 
     def __init__(self, jsondict: dict[str, Any]) -> None:
-        self.id = jsondict.get("ID")
-        self.rating = jsondict.get("Rating")          # tier，可能为 None
-        self.enjoyment = jsondict.get("Enjoyment")    # 0-10，可能为 None
-        self.refresh_rate = jsondict.get("RefreshRate")
-        self.device = jsondict.get("Device")
-        self.proof = jsondict.get("Proof")
-        self.is_solo = jsondict.get("IsSolo", True)
-        self.progress = jsondict.get("Progress")
-        self.attempts = jsondict.get("Attempts")
-        self.date_added = jsondict.get("DateAdded")
-        user = jsondict.get("User") or {}
-        self.user_id = jsondict.get("UserID")
-        self.user_name = user.get("Name")
-        second = jsondict.get("SecondaryUser") or {}
-        self.second_user_name = second.get("Name")
+        if any(k in jsondict for k in ("isSolo", "addedAt", "userId")):
+            # v4 camelCase. The live v3 endpoint also names the nested second
+            # player "SecondUser" (only the old fixtures used "SecondaryUser").
+            self.id = jsondict.get("id")
+            self.rating = jsondict.get("rating")
+            self.enjoyment = jsondict.get("enjoyment")
+            self.refresh_rate = jsondict.get("refreshRate")
+            self.device = jsondict.get("device")
+            self.proof = jsondict.get("proof")
+            self.is_solo = jsondict.get("isSolo", True)
+            self.progress = jsondict.get("progress")
+            self.attempts = jsondict.get("attempts")
+            self.date_added = jsondict.get("addedAt")
+            user = jsondict.get("User") or {}
+            self.user_id = jsondict.get("userId")
+            self.user_name = user.get("name")
+            second = (
+                jsondict.get("SecondUser")
+                or jsondict.get("SecondaryUser")
+                or {}
+            )
+            self.second_user_name = second.get("name")
+        else:
+            self.id = jsondict.get("ID")
+            self.rating = jsondict.get("Rating")          # tier，可能为 None
+            self.enjoyment = jsondict.get("Enjoyment")    # 0-10，可能为 None
+            self.refresh_rate = jsondict.get("RefreshRate")
+            self.device = jsondict.get("Device")
+            self.proof = jsondict.get("Proof")
+            self.is_solo = jsondict.get("IsSolo", True)
+            self.progress = jsondict.get("Progress")
+            self.attempts = jsondict.get("Attempts")
+            self.date_added = jsondict.get("DateAdded")
+            user = jsondict.get("User") or {}
+            self.user_id = jsondict.get("UserID")
+            self.user_name = user.get("Name")
+            second = (
+                jsondict.get("SecondUser")
+                or jsondict.get("SecondaryUser")
+                or {}
+            )
+            self.second_user_name = second.get("Name")
 
     def to_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -394,7 +486,8 @@ class Gddl:
             if not isinstance(tag, dict):
                 continue
             try:
-                tag_id = int(tag["TagID"])
+                raw_tag_id = tag["tagId"] if "tagId" in tag else tag["TagID"]
+                tag_id = int(raw_tag_id)
                 count = tag["ReactCount"]
             except (KeyError, TypeError, ValueError):
                 logger.warning(f"[gddl] 跳过一条无法解析的 tag level={level_id}: {tag!r}")
@@ -426,7 +519,14 @@ class Gddl:
             )
             if response.status_code == HTTP_OK:
                 data = response.json()
-                return [GDDLSearchEntry(level_data) for level_data in data["data"]]
+                # v4 can return a two_player row next to the solo row for the
+                # same level; this lookup feeds "select a level id" callers,
+                # so keep only the solo entry.
+                return [
+                    GDDLSearchEntry(level_data)
+                    for level_data in data["data"]
+                    if not is_two_player_row(level_data)
+                ]
             logger.info(f"[gddl] networl error: HTTP {response.status_code}")
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error fetching levels: {e}")
@@ -530,7 +630,7 @@ class Gddl:
                                         f"[gddl] tags 获取失败，忽略 level={level_id}"
                                     )
                             try:
-                                return GDDLLevel(data, tags)
+                                level = GDDLLevel(data, tags)
                             except (KeyError, TypeError, ValueError) as e:
                                 # Parsed, non-empty, but not a LevelDTO: an error
                                 # object, a schema change or an injected page.
@@ -540,6 +640,21 @@ class Gddl:
                                     f"content-type={response.headers.get('content-type', '?')} "
                                     f"body={_body_head(response)}"
                                 )
+                            else:
+                                if (
+                                    level.Mode == "solo"
+                                    and level.Meta is not None
+                                    and level.Meta.IsTwoPlayer
+                                    and level.TwoPlayerRating is None
+                                ):
+                                    stats = Gddl._get_two_player_stats(level_id)
+                                    if stats is not None:
+                                        (
+                                            level.TwoPlayerRating,
+                                            level.TwoPlayerEnjoyment,
+                                            level.TwoPlayerDeviation,
+                                        ) = stats
+                                return level
 
         if fallback:
             cached = gddl_store.get_by_id(level_id)
@@ -548,6 +663,38 @@ class Gddl:
             except (KeyError, TypeError, ValueError):
                 logger.warning(f"[gddl] malformed local snapshot for level={level_id}")
         return None
+
+    @staticmethod
+    def _get_two_player_stats(level_id: str | int) -> tuple[Any, Any, Any] | None:
+        """Fetch the two-player rating of a level (v4 splits it into "_2p")."""
+        url = f"https://gdladder.com/api/levels/{level_id}_2p"
+        try:
+            response = http_request(
+                "GET",
+                url,
+                headers=_headers(),
+                timeout=GDDL_TIMEOUT,
+                policy=GDDL_RETRY_POLICY,
+                allow_retry=True,
+            )
+        except httpx.HTTPError as e:
+            logger.info(f"[gddl] 拉取 2p 评分失败 level={level_id}: {e}")
+            return None
+        if response.status_code != HTTP_OK:
+            logger.info(
+                f"[gddl] 2p 评分接口返回 {response.status_code} level={level_id}"
+            )
+            return None
+        try:
+            data = response.json()
+        except (ValueError, TypeError):
+            logger.info(f"[gddl] 2p 评分响应不是合法 JSON level={level_id}")
+            return None
+        if not isinstance(data, dict) or not data:
+            return None
+        if "rating" in data:  # v4 camelCase
+            return data.get("rating"), data.get("enjoyment"), data.get("deviation")
+        return data.get("Rating"), data.get("Enjoyment"), data.get("Deviation")
 
     @staticmethod
     def _searchlevels_online(
@@ -559,7 +706,14 @@ class Gddl:
     ) -> dict[str, Any] | None:
         url = "https://gdladder.com/api/levels"
         headers = _headers()
-        params: dict[str, Any] = {"page": max(0, page), "limit": limit, "sort": sort}
+        params: dict[str, Any] = {
+            "page": max(0, page),
+            "limit": limit,
+            "sort": sort,
+            # v4 splits two-player levels into their own rows; v3 ignores the
+            # unknown parameter (verified live), so this is safe on both.
+            "mode": "solo",
+        }
         if sort_direction is not None:
             params["sortDirection"] = sort_direction
         params.update({k: v for k, v in filters.items() if v is not None})
@@ -573,6 +727,23 @@ class Gddl:
                 policy=GDDL_RETRY_POLICY,
                 allow_retry=True,
             )
+            if (
+                response.status_code == HTTP_BAD_REQUEST
+                and params.get("difficulty") is not None
+            ):
+                # v3 only accepts "Extreme", v4 wants "extreme"; retry once
+                # with the other spelling instead of dropping the filter.
+                retry_params = dict(params)
+                retry_params["difficulty"] = _swap_case(str(params["difficulty"]))
+                response = http_request(
+                    "GET",
+                    url,
+                    headers=headers,
+                    params=retry_params,
+                    timeout=GDDL_TIMEOUT,
+                    policy=GDDL_RETRY_POLICY,
+                    allow_retry=True,
+                )
         except (httpx.HTTPError, ValueError) as e:
             logger.error(f"[gddl] 搜索失败: {e}")
             return None

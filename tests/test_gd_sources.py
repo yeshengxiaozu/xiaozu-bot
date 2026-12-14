@@ -1117,6 +1117,7 @@ class TestGddlSearch:
             "page": 2,
             "limit": 5,
             "sort": "ID",
+            "mode": "solo",
             "minRating": 3,
         }
 
@@ -1179,6 +1180,7 @@ class TestGddlSearch:
             "page": 42,
             "limit": 1,
             "sort": "ID",
+            "mode": "solo",
             "minRating": 1,
         }
 
@@ -1362,6 +1364,334 @@ class TestGddlSearch:
 
         assert level is not None
         assert level.ID == 2
+
+
+# ==========================================================================
+# GDDL API v4 (4.0.0): camelCase, UUID id + levelId, mode / two_player split,
+# string enums for length / difficulty / rarity.
+# ==========================================================================
+def make_v4_song_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": -1,
+        "name": "Stereo Madness",
+        "author": "ForeverBound",
+        "size": "0MB",
+    }
+    payload.update(over)
+    return payload
+
+
+def make_v4_meta_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": 1000,
+        "name": "Test Level",
+        "description": "a description",
+        "songId": -1,
+        "length": "long",
+        "isTwoPlayer": False,
+        "difficulty": "extreme",
+        "rarity": "feature",
+        "publisherId": 7,
+        "showcase": "dQw4w9WgXcQ",
+        "flags": 0,
+        "seconds": 123.0,
+        "objects": 1000,
+        "uploadedAt": None,
+        "addedAt": "2025-11-29T20:38:00.000Z",
+        "Song": make_v4_song_payload(),
+        "Publisher": {"name": "Test Publisher"},
+    }
+    payload.update(over)
+    return payload
+
+
+def make_v4_level_payload(**over: Any) -> dict[str, Any]:
+    meta_over = over.pop("meta", {})
+    payload = {
+        "id": "123e4567-e89b-12d3-a456-426614174000",
+        "levelId": 1000,
+        "mode": "solo",
+        "rating": 20.5,
+        "enjoyment": 7.5,
+        "deviation": 1.25,
+        "ratingCount": 12,
+        "enjoymentCount": 10,
+        "submissionCount": 15,
+        "defaultRating": None,
+        "popularity": 10.0,
+        "Meta": make_v4_meta_payload(**meta_over),
+    }
+    payload.update(over)
+    return payload
+
+
+def make_v4_search_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": "123e4567-e89b-12d3-a456-426614174000",
+        "levelId": 1000,
+        "mode": "solo",
+        "rating": 20.5,
+        "enjoyment": 7.5,
+        "showcase": "dQw4w9WgXcQ",
+        "name": "Test Level",
+        "difficulty": "extreme",
+        "rarity": "feature",
+        "publisherName": "Test Publisher",
+        "songName": "Stereo Madness",
+        "isInPack": False,
+        "isComplete": False,
+    }
+    payload.update(over)
+    return payload
+
+
+def make_v4_submission_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": 7,
+        "rating": 21,
+        "enjoyment": 8,
+        "device": "pc",
+        "isSolo": True,
+        "progress": 100,
+        "attempts": 1234,
+        "refreshRate": 240,
+        "weight": 1.0,
+        "userId": 42,
+        "addedAt": "2026-01-02T03:04:05Z",
+        "proof": "https://youtu.be/p",
+        "User": {"id": 42, "name": "someone", "avatar": "a", "roles": []},
+        "SecondUser": {"id": None, "name": "partner", "avatar": None, "roles": []},
+    }
+    payload.update(over)
+    return payload
+
+
+class TestGddlV4Payloads:
+    def test_v4_song_info(self) -> None:
+        song = SongInfo(make_v4_song_payload())
+        assert (song.ID, song.Name, song.Author) == (
+            -1,
+            "Stereo Madness",
+            "ForeverBound",
+        )
+        assert set(song.to_dict()) == {"ID", "Name", "Author"}
+
+    def test_v4_meta_normalizes_enums_to_v3_shape(self) -> None:
+        meta = LevelMeta(
+            make_v4_meta_payload(
+                length="platformer", difficulty="insane", rarity="epic"
+            )
+        )
+        assert meta.ID == 1000
+        assert meta.Name == "Test Level"
+        assert meta.SongID == -1
+        assert meta.Length == 6
+        assert meta.is_pemon() is True
+        assert meta.IsTwoPlayer is False
+        assert meta.Difficulty == "Insane"
+        assert meta.Rarity == 2
+        assert meta.Song.Name == "Stereo Madness"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("tiny", 1),
+            ("short", 2),
+            ("medium", 3),
+            ("long", 4),
+            ("xl", 5),
+            ("platformer", 6),
+        ],
+    )
+    def test_v4_length_strings(self, value: str, expected: int) -> None:
+        assert LevelMeta(make_v4_meta_payload(length=value)).Length == expected
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("star", 0),
+            ("feature", 1),
+            ("epic", 2),
+            ("legendary", 3),
+            ("mythic", 4),
+        ],
+    )
+    def test_v4_rarity_strings(self, value: str, expected: int) -> None:
+        assert LevelMeta(make_v4_meta_payload(rarity=value)).Rarity == expected
+
+    def test_v4_level_reads_level_id_and_moves_showcase(self) -> None:
+        payload = make_v4_level_payload(levelId=4321)
+        level = GDDLLevel(payload)
+        # `id` is a UUID in v4; the in-game id lives in levelId.
+        assert level.ID == 4321
+        assert level.Rating == 20.5
+        assert level.Enjoyment == 7.5
+        assert level.RatingCount == 12
+        assert level.Showcase == "dQw4w9WgXcQ"
+        assert level.Mode == "solo"
+        # v4 dropped the two-player stats from the solo payload.
+        assert level.TwoPlayerRating is None
+        assert level.TwoPlayerEnjoyment is None
+        assert level.Meta.Difficulty == "Extreme"
+        assert level.Meta.Rarity == 1
+        assert level.Name == "Test Level"
+
+    def test_v4_level_missing_key_raises(self) -> None:
+        for missing in ("levelId", "rating", "Meta"):
+            payload = make_v4_level_payload()
+            del payload[missing]
+            with pytest.raises(KeyError):
+                GDDLLevel(payload)
+
+    def test_v4_search_entry_uses_level_id_not_uuid(self) -> None:
+        entry = GDDLSearchEntry(
+            make_v4_search_payload(
+                levelId=9876, difficulty="extreme", rarity="legendary"
+            )
+        )
+        assert entry.ID == 9876
+        assert entry.Difficulty == "Extreme"
+        assert entry.Rarity == 3
+        assert entry.Mode == "solo"
+        assert entry.Name == "Test Level"
+
+    def test_v4_submission_keys(self) -> None:
+        sub = Submission(make_v4_submission_payload())
+        assert sub.id == 7
+        assert sub.rating == 21
+        assert sub.enjoyment == 8
+        assert sub.refresh_rate == 240
+        assert sub.device == "pc"
+        assert sub.proof == "https://youtu.be/p"
+        assert sub.is_solo is True
+        assert sub.progress == 100
+        assert sub.attempts == 1234
+        assert sub.date_added == "2026-01-02T03:04:05Z"
+        assert sub.user_id == 42
+        assert sub.user_name == "someone"
+        assert sub.second_user_name == "partner"
+
+    def test_v3_second_user_key_variants(self) -> None:
+        """Live v3 names the nested field SecondUser; old fixtures used SecondaryUser."""
+        live = Submission(make_submission_payload(SecondUser={"Name": "live"}))
+        assert live.second_user_name == "live"
+        legacy = Submission(make_submission_payload())
+        assert legacy.second_user_name == "partner"
+
+
+class TestGddlV4Http:
+    def test_v4_tags_use_tag_id_key(
+        self, stub_requests: Any, make_response: Any
+    ) -> None:
+        stub_requests.get(
+            "/tags",
+            make_response(
+                json_data=[{"tagId": 1, "ReactCount": 5, "HasVoted": False}]
+            ),
+        )
+        assert Gddl.getleveltags(500) == [{"Name": "Cube", "Count": 5}]
+
+    def test_v4_name_search_drops_two_player_rows(
+        self,
+        empty_gddl_snapshot: None,
+        stub_requests: Any,
+        make_response: Any,
+    ) -> None:
+        stub_requests.get(
+            GDDL_SEARCH_URL,
+            make_response(
+                json_data={
+                    "data": [
+                        make_v4_search_payload(levelId=1, mode="solo"),
+                        make_v4_search_payload(
+                            levelId=1,
+                            mode="two_player",
+                            id="123e4567-e89b-12d3-a456-426614174999",
+                        ),
+                    ]
+                }
+            ),
+        )
+        levels = Gddl.getlevelsbyname("Test Level")
+        assert [level.ID for level in levels] == [1]
+
+    def test_v4_two_player_stats_fetched_with_suffix(
+        self,
+        empty_gddl_snapshot: None,
+        stub_requests: Any,
+        make_response: Any,
+    ) -> None:
+        stub_requests.get(
+            "/api/levels/123_2p",
+            make_response(
+                json_data=make_v4_level_payload(
+                    levelId=123,
+                    mode="two_player",
+                    rating=6.0,
+                    enjoyment=8.5,
+                    deviation=0.5,
+                    meta={"isTwoPlayer": True},
+                )
+            ),
+        )
+        stub_requests.get(
+            "/api/levels/123",
+            make_response(
+                json_data=make_v4_level_payload(
+                    levelId=123, meta={"isTwoPlayer": True}
+                )
+            ),
+        )
+        level = Gddl.getlevelbyid(123, with_tags=False)
+
+        assert level is not None
+        assert isinstance(level, GDDLLevel)
+        assert level.ID == 123
+        assert level.Rating == 20.5
+        assert level.TwoPlayerRating == 6.0
+        assert level.TwoPlayerEnjoyment == 8.5
+        assert level.TwoPlayerDeviation == 0.5
+        assert stub_requests.urls[-1].endswith("/api/levels/123_2p")
+
+    def test_v4_solo_level_needs_no_second_request(
+        self,
+        empty_gddl_snapshot: None,
+        stub_requests: Any,
+        make_response: Any,
+    ) -> None:
+        stub_requests.get(
+            "/api/levels/123",
+            make_response(json_data=make_v4_level_payload(levelId=123)),
+        )
+        level = Gddl.getlevelbyid(123, with_tags=False)
+        assert level is not None
+        assert level.TwoPlayerRating is None
+        assert len(stub_requests.calls) == 1
+
+    def test_difficulty_case_is_retried_after_400(
+        self,
+        empty_gddl_snapshot: None,
+        stub_requests: Any,
+        make_response: Any,
+    ) -> None:
+        """v3 wants "Extreme", v4 wants "extreme"; one 400 retry bridges both."""
+
+        def decide(**call: Any) -> Any:
+            if call["params"].get("difficulty") == "Extreme":
+                return make_response(400, json_data={"statusCode": 400})
+            return make_response(
+                json_data={"total": 1, "data": [make_v4_search_payload()]}
+            )
+
+        stub_requests.get(GDDL_SEARCH_URL, decide)
+        level = Gddl.getrandomlevelbytier(10, difficulty="Extreme")
+
+        assert level is not None
+        assert level.ID == 1000
+        assert [call["params"].get("difficulty") for call in stub_requests.calls] == [
+            "Extreme",
+            "extreme",
+        ]
 
 
 # ==========================================================================
