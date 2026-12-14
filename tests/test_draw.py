@@ -1251,6 +1251,7 @@ class TestAredlRankLine:
         monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
         monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: solo)
         monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (solo, two_player))
+        monkeypatch.setattr(draw.Aredl, "getdescription", lambda *_args: None)
         monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
@@ -1294,6 +1295,7 @@ class TestAredlRankLine:
         monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
         monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: legacy)
         monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (legacy, None))
+        monkeypatch.setattr(draw.Aredl, "getdescription", lambda *_args: None)
         monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Lists, "search_level", lambda _id: "IDL #20")
@@ -1314,6 +1316,7 @@ class TestAredlRankLine:
         monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
         monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: live)
         monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (live, None))
+        monkeypatch.setattr(draw.Aredl, "getdescription", lambda *_args: None)
         monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
 
@@ -1326,6 +1329,95 @@ class TestAredlRankLine:
 
         assert fetched.list_rank is None
         assert draw._build_render_data(fetched).rank_line == "AREDL #83"
+
+
+class TestAredlDescriptionOnRender:
+    """列表接口删了 description 之后，渲染时按需补一次详情请求。"""
+
+    def _pipeline_stubs(
+        self, monkeypatch: pytest.MonkeyPatch, aredl_info: AREDLLevel
+    ) -> None:
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(draw.Gddl, "getlevelbyid", lambda *_args: None)
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: aredl_info)
+        monkeypatch.setattr(draw.Aredl, "getrankpair", lambda _id: (aredl_info, None))
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
+
+    async def test_missing_description_is_fetched_and_rendered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=83, description=None)
+        self._pipeline_stubs(monkeypatch, entry)
+        seen: list[tuple[int, bool]] = []
+
+        def fake_description(level_id: int, two_player: bool) -> str:
+            seen.append((level_id, two_player))
+            return "detail description"
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", fake_description)
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert seen == [(123, False)]
+        assert fetched.aredl_info.description == "detail description"
+        assert "AREDL Description: detail description" in draw._build_render_data(
+            fetched
+        ).detail_text
+
+    async def test_two_player_entry_asks_for_two_player_description(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=1059, two_player=True, description=None)
+        self._pipeline_stubs(monkeypatch, entry)
+        seen: list[tuple[int, bool]] = []
+
+        def fake_description(level_id: int, two_player: bool) -> str:
+            seen.append((level_id, two_player))
+            return "2p description"
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", fake_description)
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert seen == [(123, True)]
+        assert fetched.aredl_info.description == "2p description"
+
+    async def test_cached_description_skips_the_request(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=83, description="already cached")
+        self._pipeline_stubs(monkeypatch, entry)
+
+        def _boom(_level_id: int, _two_player: bool = False) -> Any:
+            raise AssertionError("description already present")
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", _boom)
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert "AREDL Description: already cached" in draw._build_render_data(
+            fetched
+        ).detail_text
+
+    async def test_failed_description_lookup_still_renders(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=83, description=None)
+        self._pipeline_stubs(monkeypatch, entry)
+
+        def _broken(*_args: Any) -> Any:
+            raise RuntimeError("detail endpoint down")
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", _broken)
+
+        fetched = await draw._fetch_all_data(123)
+
+        assert fetched.aredl_info is entry
+        assert "AREDL Description" not in draw._build_render_data(fetched).detail_text
 
 
 # ==========================================================================

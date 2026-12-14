@@ -1815,6 +1815,7 @@ def aredl_globals() -> Any:
     saved_positions = dict(aredlapi.aredl_position_dict)
     saved_solo = dict(aredlapi.aredl_solo_dict)
     saved_two_player = dict(aredlapi.aredl_two_player_dict)
+    saved_lists = dict(aredlapi._level_lists)
     saved_max = aredlapi.aredl_max_position
     try:
         yield
@@ -1829,6 +1830,8 @@ def aredl_globals() -> Any:
         aredlapi.aredl_solo_dict.update(saved_solo)
         aredlapi.aredl_two_player_dict.clear()
         aredlapi.aredl_two_player_dict.update(saved_two_player)
+        aredlapi._level_lists.clear()
+        aredlapi._level_lists.update(saved_lists)
         aredlapi.aredl_max_position = saved_max
 
 
@@ -2461,6 +2464,70 @@ class TestAredlGetLevelById:
         aredlapi.aredllevels[:] = []
         aredlapi.arepllevels[:] = [plat]
         assert Aredl.getlevelbyid(300) is plat
+
+
+class TestAredlDescriptionDetail:
+    """列表接口不再带 description；渲染时按需从详情接口补一次。"""
+
+    SOLO_URL = AREDL_URL + "/100"
+    TWO_PLAYER_URL = AREDL_URL + "/100_2p"
+
+    def test_solo_detail_returns_description(self, stub_requests: Any) -> None:
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 100, "two_player": False, "description": "solo-desc"},
+        )
+
+        assert aredlapi.fetch_description(100) == "solo-desc"
+        assert stub_requests.urls == [self.SOLO_URL]
+
+    def test_two_player_tries_solo_detail_first(self, stub_requests: Any) -> None:
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 100, "two_player": False, "description": "solo-desc"},
+        )
+
+        assert aredlapi.fetch_description(100, two_player=True) == "solo-desc"
+        assert stub_requests.urls == [self.SOLO_URL]
+
+    def test_two_player_falls_back_to_the_2p_detail(self, stub_requests: Any) -> None:
+        """只有 2P 版本的关卡 solo 路径是 404，要再试一次 _2p。"""
+        stub_requests.get(self.SOLO_URL, status_code=404, json_data={})
+        stub_requests.get(
+            self.TWO_PLAYER_URL,
+            json_data={"level_id": 100, "two_player": True, "description": "2p-desc"},
+        )
+
+        assert aredlapi.fetch_description(100, two_player=True) == "2p-desc"
+        assert stub_requests.urls == [self.SOLO_URL, self.TWO_PLAYER_URL]
+
+    def test_rejects_a_row_for_another_level(self, stub_requests: Any) -> None:
+        """小 id 可能被上游当成名次解析，返回别的关卡时必须丢弃。"""
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 149, "two_player": False, "description": "wrong"},
+        )
+
+        assert aredlapi.fetch_description(100) is None
+
+    def test_reload_records_the_source_list_for_arepl_entries(
+        self, stub_requests: Any, aredl_workdir: Path, aredl_globals: Any
+    ) -> None:
+        arepl_detail = AREPL_URL + "/300"
+        stub_requests.get(AREDL_URL, json_data=[])
+        stub_requests.get(
+            AREPL_URL,
+            json_data=[aredl_dict_payload(level_id=300, two_player=False)],
+        )
+        stub_requests.get(
+            arepl_detail,
+            json_data={"level_id": 300, "two_player": False, "description": "plat"},
+        )
+        aredlapi.reload()
+
+        assert Aredl.getdescription(300) == "plat"
+        assert arepl_detail in stub_requests.urls
+        assert AREDL_URL + "/300" not in stub_requests.urls
 
 
 class TestAredlPositionIndex:

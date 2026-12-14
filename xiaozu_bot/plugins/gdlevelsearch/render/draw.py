@@ -765,23 +765,6 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     is the slowest and least reliable part of rendering, so re-fetching it
     just to draw the same level can double the command's worst-case latency.
     """
-    gd_source = (
-        _immediate(gdlevel)
-        if gdlevel is not None
-        else asyncio.to_thread(get_level_by_id, level_id)
-    )
-    gdlevel_result, gddl_info, gddl_tags, thumb_bytes = await asyncio.gather(
-        gd_source,
-        asyncio.to_thread(Gddl.getlevelbyid, level_id, False),
-        asyncio.to_thread(Gddl.getleveltags, level_id),
-        fetch_thumbnail(level_id),
-        return_exceptions=True,
-    )
-    gdlevel = _optional_remote_result(gdlevel_result, "GD level")
-    gddl_info = _optional_remote_result(gddl_info, "GDDL level")
-    gddl_tags = _optional_remote_result(gddl_tags, "GDDL tags")
-    thumb_bytes = _optional_remote_result(thumb_bytes, "thumbnail")
-
     aredl_info = Aredl.getlevelbyid(level_id)
     # An AREDL entry can stand for the 2P version (DICHOTOMY: the 2P placement
     # is better), so pull the solo entry too instead of trusting aredl_info to
@@ -789,6 +772,43 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     aredl_solo_info, aredl_two_player_info = (
         Aredl.getrankpair(level_id) if aredl_info is not None else (None, None)
     )
+    # The AREDL list feeds dropped description; only the per-level detail
+    # endpoint has it, so fetch once per render when the entry has none yet.
+    aredl_description_source = (
+        asyncio.to_thread(
+            Aredl.getdescription,
+            level_id,
+            bool(getattr(aredl_info, "two_player", False)),
+        )
+        if aredl_info is not None and not getattr(aredl_info, "description", None)
+        else _immediate(None)
+    )
+    gd_source = (
+        _immediate(gdlevel)
+        if gdlevel is not None
+        else asyncio.to_thread(get_level_by_id, level_id)
+    )
+    gdlevel_result, gddl_info, gddl_tags, thumb_bytes, aredl_description = (
+        await asyncio.gather(
+            gd_source,
+            asyncio.to_thread(Gddl.getlevelbyid, level_id, False),
+            asyncio.to_thread(Gddl.getleveltags, level_id),
+            fetch_thumbnail(level_id),
+            aredl_description_source,
+            return_exceptions=True,
+        )
+    )
+    gdlevel = _optional_remote_result(gdlevel_result, "GD level")
+    gddl_info = _optional_remote_result(gddl_info, "GDDL level")
+    gddl_tags = _optional_remote_result(gddl_tags, "GDDL tags")
+    thumb_bytes = _optional_remote_result(thumb_bytes, "thumbnail")
+    aredl_description = _optional_remote_result(
+        aredl_description, "AREDL description"
+    )
+    if aredl_description and aredl_info is not None:
+        # Cache on the shared entry so later renders skip the request.
+        aredl_info.description = aredl_description
+
     nlw_info = Nlw.getlevelbyid(level_id)
     plat_info = Platapi.getlevelbyid(level_id)
     if gddl_info is None:

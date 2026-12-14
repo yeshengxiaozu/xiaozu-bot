@@ -158,6 +158,64 @@ def _fetch_arepl() -> tuple[list[AREDLLevel], list[int]]:
     return _fetch_levels("https://api.aredl.net/v2/api/arepl/levels")
 
 
+# Detail endpoint: the path segment accepts a UUID, a list rank or a GD id;
+# only the GD id form matters here. A 2P entry keeps the same GD id and adds
+# the "_2p" suffix. The list feeds no longer carry ``description``, so that
+# field is only available from this endpoint.
+DETAIL_URL = "https://api.aredl.net/v2/api/{list_name}/levels/{level_id}{suffix}"
+
+
+def _fetch_detail_description(
+    level_id: int, list_name: str, two_player: bool
+) -> str | None:
+    suffix = "_2p" if two_player else ""
+    url = DETAIL_URL.format(
+        list_name=list_name, level_id=level_id, suffix=suffix
+    )
+    try:
+        response = http_request(
+            "GET",
+            url,
+            headers={"Content-Type": "application/json"},
+            timeout=AREDL_TIMEOUT,
+        )
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning(f"[aredlapi] 详情请求失败 {url}: {e}")
+        return None
+    if response.status_code != HTTP_OK:
+        return None
+    try:
+        data = response.json()
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # A small GD id can collide with a list rank or UUID path segment and
+    # resolve to a different level; only accept the row we asked for.
+    if data.get("level_id") != level_id:
+        return None
+    if bool(data.get("two_player")) != two_player:
+        return None
+    description = data.get("description")
+    return description if isinstance(description, str) and description.strip() else None
+
+
+def fetch_description(
+    level_id: int, two_player: bool = False, list_name: str = "aredl"
+) -> str | None:
+    """Fetch one level's description from the AREDL detail endpoint.
+
+    A 2P entry tries the solo detail first (same map, suffix-less path) and
+    falls back to the ``_2p`` variant, since a 2P-only level has no solo row.
+    """
+    variants = (False, True) if two_player else (False,)
+    for use_two_player in variants:
+        description = _fetch_detail_description(level_id, list_name, use_two_player)
+        if description:
+            return description
+    return None
+
+
 def _load_cached_levels(path: Path) -> tuple[list[AREDLLevel], bool, bool]:
     """Load a cache and report (levels, fresh, readable).
 
@@ -301,6 +359,10 @@ aredl_position_dict: dict[int, AREDLLevel] = {}
 # Highest rank currently on the AREDL list (0 when nothing is loaded).
 # Commands use it to reject out-of-range input without touching the dict.
 aredl_max_position: int = 0
+# level_id -> list name ("aredl" / "arepl") the entry came from. Detail
+# requests need the right list in the path; AREPL-only rows are reachable
+# through aredl_dict too, so the dict key alone does not tell them apart.
+_level_lists: dict[int, str] = {}
 
 # The updater reloads these tables on a worker thread while searches read them.
 # New tables are built outside the lock and swapped in place under it; readers
@@ -316,14 +378,17 @@ def _publish(new_aredl: list[AREDLLevel], new_arepl: list[AREDLLevel]) -> None:
     positions: dict[int, AREDLLevel] = {}
     solo: dict[int, AREDLLevel] = {}
     two_player: dict[int, AREDLLevel] = {}
+    level_lists: dict[int, str] = {}
     for level in new_aredl:
         # Keep the first entry per position, same tie-break as aredl_dict.
         by_id.setdefault(level.level_id, level)
         positions.setdefault(level.position, level)
+        level_lists.setdefault(level.level_id, "aredl")
         target = two_player if level.two_player else solo
         target.setdefault(level.level_id, level)
     for level in new_arepl:
         by_id.setdefault(level.level_id, level)
+        level_lists.setdefault(level.level_id, "arepl")
 
     with _lock:
         aredllevels[:] = new_aredl
@@ -336,6 +401,8 @@ def _publish(new_aredl: list[AREDLLevel], new_arepl: list[AREDLLevel]) -> None:
         aredl_solo_dict.update(solo)
         aredl_two_player_dict.clear()
         aredl_two_player_dict.update(two_player)
+        _level_lists.clear()
+        _level_lists.update(level_lists)
         aredl_max_position = max(positions, default=0)
 
 
@@ -435,6 +502,25 @@ class Aredl:
         """
         with _lock:
             return aredl_solo_dict.get(level_id), aredl_two_player_dict.get(level_id)
+
+    @staticmethod
+    def getdescription(level_id: int, two_player: bool = False) -> str | None:
+        """Fetch the description on demand from the detail endpoint.
+
+        The list feeds dropped ``description``; rendering asks for it only when
+        the in-memory entry has none yet, so repeated renders reuse the result
+        once the caller stores it on the entry.
+        """
+        with _lock:
+            list_name = _level_lists.get(level_id)
+        # Ad-hoc entries built outside _publish (tests, partial caches) have
+        # no list mapping; try AREDL first and AREPL after that.
+        candidates = (list_name,) if list_name else ("aredl", "arepl")
+        for candidate in candidates:
+            description = fetch_description(level_id, two_player, candidate)
+            if description:
+                return description
+        return None
 
 # 这里原本自己挂了一个 3 点的 scheduled_job，但它是坏的：赋值的是局部变量，
 # 没有 global，抓完数据就丢了，模块全局一直是启动时那份。
