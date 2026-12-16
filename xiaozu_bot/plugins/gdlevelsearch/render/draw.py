@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import io
 import json
-import os
 from pathlib import Path
 from typing import TypeVar
 
@@ -108,15 +107,6 @@ from .viewmodel import (  # noqa: F401
     _build_render_data,
     _tier_label_text,
     _truncate_nlw_description,
-)
-
-# Keep the QQ websocket and other plain clients off the system SOCKS proxy.
-# http_client captures the system proxy before this module sets NO_PROXY and
-# passes it explicitly, so HTTP requests still use Clash. Dropping this block
-# during the render refactor broke QQ login with "requires python-socks".
-_no_proxy = os.environ.get("NO_PROXY", "")
-os.environ["NO_PROXY"] = ",".join(
-    filter(None, [_no_proxy, "history.geometrydash.eu,geometrydash.eu"])
 )
 
 # NONG song index. Missing or corrupt cache only degrades song names and must
