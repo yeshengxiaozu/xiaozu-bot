@@ -72,23 +72,23 @@ class PlatDiff:
 
 
 def fetch_plat_diff_cells(service, sheet_id: str, sheet_name: str) -> dict[str, Any]:
-    names = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'A')
-    ids = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'C')
-    creators = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'D')
-    tags = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'E')
-    enjoyments = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'F')
-    videos = SheetAPI.get_hyperlink_column(service, sheet_id, sheet_name, 'G')
-    hidden_rows = SheetAPI.get_hidden_rows(service, sheet_id, sheet_name)
-
-    return {
-        'names': names,
-        'ids': ids,
-        'creators': creators,
-        'tags': tags,
-        'enjoyments': enjoyments,
-        'videos': videos,
-        'hidden_rows': hidden_rows,
-    }
+    grids = SheetAPI.get_sheets_grid(
+        service,
+        sheet_id,
+        {sheet_name: ('A', 'G')},
+        include_hyperlinks=True,
+    )
+    return SheetAPI.extract_grid_columns(
+        grids[sheet_name],
+        {
+            'names': ('A', 'values'),
+            'ids': ('C', 'values'),
+            'creators': ('D', 'values'),
+            'tags': ('E', 'values'),
+            'enjoyments': ('F', 'values'),
+            'videos': ('G', 'hyperlink'),
+        },
+    )
 
 
 def build_plat_diff_list(columns: dict[str, Any]) -> list[PlatDiff]:

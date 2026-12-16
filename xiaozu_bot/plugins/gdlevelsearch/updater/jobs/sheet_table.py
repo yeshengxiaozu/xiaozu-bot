@@ -20,7 +20,7 @@ from typing import Any
 
 from nonebot import logger
 
-from .googlesheetapi import SheetAPI
+from .googlesheetapi import SheetAPI, column_to_index, index_to_column
 
 VALUES = "values"
 NOTE = "note"
@@ -101,36 +101,46 @@ def _cell(column: list, index: int) -> Any:
     return column[index] if index < len(column) else ""
 
 
-def fetch_cells(service: Any, spec: SheetSpec, layout_name: str, sheet_name: str) -> dict[str, Any]:
-    """Read every column the given layout needs, in declared order.
+def _layout_span(layout: Layout) -> tuple[str, str]:
+    indices = [column_to_index(col.letter) for col in layout.columns.values()]
+    return index_to_column(min(indices)), index_to_column(max(indices))
 
-    Order matters twice: the Sheets API calls are issued in this order, and the
-    placeholder lists are sized from the levels column, so it must stay first.
-    Hidden row indices are fetched last via rowMetadata so values.get rows hid
-    by sheet staff can be excluded without shifting sheetIndex.
-    """
-    layout = spec.layouts[layout_name]
-    columns: dict[str, Any] = {}
-    for name, column in layout.columns.items():
-        if column.kind == HYPERLINK:
-            columns[name] = SheetAPI.get_hyperlink_column(
-                service, spec.sheet_id, sheet_name, column.letter
-            )
-        elif column.kind == NOTE:
-            columns[name] = SheetAPI.get_column_values_with_note(
-                service, spec.sheet_id, sheet_name, column.letter
-            )
-        else:
-            columns[name] = SheetAPI.get_column_values(
-                service, spec.sheet_id, sheet_name, column.letter
-            )
+
+def _merge_span(
+    first: tuple[str, str], second: tuple[str, str]
+) -> tuple[str, str]:
+    lo = min(column_to_index(first[0]), column_to_index(second[0]))
+    hi = max(column_to_index(first[1]), column_to_index(second[1]))
+    return index_to_column(lo), index_to_column(hi)
+
+
+def _columns_from_grid(grid: Mapping[str, Any], layout: Layout) -> dict[str, Any]:
+    col_spec = {
+        name: (column.letter, column.kind)
+        for name, column in layout.columns.items()
+    }
+    columns = SheetAPI.extract_grid_columns(grid, col_spec)
     size = len(columns.get("levels") or [])
     for name in layout.empty:
         columns[name] = [None] * size
-    columns["hidden_rows"] = SheetAPI.get_hidden_rows(
-        service, spec.sheet_id, sheet_name
-    )
     return columns
+
+
+def fetch_cells(
+    service: Any, spec: SheetSpec, layout_name: str, sheet_name: str
+) -> dict[str, Any]:
+    """Read every column and hidden-row metadata for one worksheet in 1 call."""
+    layout = spec.layouts[layout_name]
+    grids = SheetAPI.get_sheets_grid(
+        service,
+        spec.sheet_id,
+        {sheet_name: _layout_span(layout)},
+        include_hyperlinks=any(
+            col.kind == HYPERLINK for col in layout.columns.values()
+        ),
+        include_notes=any(col.kind == NOTE for col in layout.columns.values()),
+    )
+    return _columns_from_grid(grids[sheet_name], layout)
 
 
 def _header_tier(text: str, rule: HeaderRule) -> str | None:
@@ -243,11 +253,35 @@ def build_level_list(columns: Mapping[str, Any], spec: SheetSpec) -> list[dict[s
 
 
 def fetch_all_levels(spec: SheetSpec) -> dict[str, list[dict[str, Any]]]:
-    """Fetch every worksheet of a spec and group the rows by output bucket."""
+    """Fetch every worksheet of a spec in one Sheets API call and group by bucket."""
     service = SheetAPI.get_service()
     logger.info(f"[{spec.label}] Fetching {spec.label} levels...")
+    sheet_ranges: dict[str, tuple[str, str]] = {}
+    include_hyperlinks = False
+    include_notes = False
+    for sheet_name, layout_name, _bucket in spec.sheets:
+        layout = spec.layouts[layout_name]
+        span = _layout_span(layout)
+        sheet_ranges[sheet_name] = (
+            _merge_span(sheet_ranges[sheet_name], span)
+            if sheet_name in sheet_ranges
+            else span
+        )
+        if any(col.kind == HYPERLINK for col in layout.columns.values()):
+            include_hyperlinks = True
+        if any(col.kind == NOTE for col in layout.columns.values()):
+            include_notes = True
+
+    grids = SheetAPI.get_sheets_grid(
+        service,
+        spec.sheet_id,
+        sheet_ranges,
+        include_hyperlinks=include_hyperlinks,
+        include_notes=include_notes,
+    )
     buckets: dict[str, list[dict[str, Any]]] = {}
     for sheet_name, layout_name, bucket in spec.sheets:
-        rows = build_level_list(fetch_cells(service, spec, layout_name, sheet_name), spec)
+        columns = _columns_from_grid(grids[sheet_name], spec.layouts[layout_name])
+        rows = build_level_list(columns, spec)
         buckets.setdefault(bucket, []).extend(rows)
     return buckets

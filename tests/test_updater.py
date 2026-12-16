@@ -1093,6 +1093,53 @@ class TestPlatDiffBuild:
             ("Beta", "1", 5),
         ]
 
+    def test_fetch_plat_diff_levels_单次网格请求并过滤隐藏行与忽略B列(self) -> None:
+        service = FakeSheetsService(
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "properties": {"title": "The Chart"},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {"values": [{"formattedValue": "TIER 20 - SILENT"}]},
+                                        {"values": [{"formattedValue": "Coming never...."}]},
+                                        {"values": [{"formattedValue": "TIER 1"}]},
+                                        {
+                                            "values": [
+                                                {"formattedValue": "Alpha"},
+                                                {"formattedValue": "IGNORED-B"},
+                                                {"formattedValue": "12345"},
+                                                {"formattedValue": "CreatorA"},
+                                                {"formattedValue": "Robot"},
+                                                {"formattedValue": "8.5"},
+                                                {"hyperlink": "https://v/1"},
+                                            ]
+                                        },
+                                    ],
+                                    "rowMetadata": [
+                                        {"hiddenByUser": True},
+                                        {"hiddenByUser": True},
+                                        {},
+                                        {},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        )
+
+        entries = platdiff.fetch_plat_diff_levels(service, "PLAT-ID", "The Chart")
+        assert len(service.values_calls) == 0
+        assert len(service.get_calls) == 1
+        assert service.get_calls[0]["ranges"] == ["'The Chart'!A:G"]
+        assert [(e.name, e.id, e.creator, e.tags, e.enjoyment, e.video, e.tier, e.sheet_index) for e in entries] == [
+            ("Alpha", "12345", "CreatorA", "Robot", 8.5, "https://v/1", "1", 3)
+        ]
+
 
 class TestPlatDiffCache:
     def test_存读往返(self, data_dirs: SimpleNamespace) -> None:
@@ -2639,34 +2686,37 @@ class TestNlwBuild:
     def test_底端隐藏的已降级关卡不会混入最后档位(self) -> None:
         """Regression test for hidden staff-archived rows under Excruciating Tier."""
         service = FakeSheetsService(
-            values_by_range={
-                "'Tha Plevles'!B:B": {
-                    "values": [
-                        ["| Inexorable Tier"],
-                        ["delightful climb"],
-                        ["| Excruciating Tier"],
-                        ["None Yet!"],
-                        [],
-                        ["The Tower XXII"],
-                    ]
-                },
-                "'Tha Plevles'!C:C": {
-                    "values": [[""], ["creatorA"], [""], [""], [""], ["o1iv3"]]
-                },
-            },
             get_results=[
-                # Column A hyperlinks
-                {"sheets": [{"data": [{}]}]},
-                # Column E skillsets notes
-                {"sheets": [{"data": [{}]}]},
-                # Column G descriptions notes
-                {"sheets": [{"data": [{}]}]},
-                # Row visibility metadata
                 {
                     "sheets": [
                         {
+                            "properties": {"title": "Tha Plevles"},
                             "data": [
                                 {
+                                    "rowData": [
+                                        {"values": [{}, {"formattedValue": "| Inexorable Tier"}]},
+                                        {
+                                            "values": [
+                                                {"hyperlink": "https://v/1"},
+                                                {"formattedValue": "delightful climb"},
+                                                {"formattedValue": "creatorA"},
+                                                {"formattedValue": "3"},
+                                                {"formattedValue": "Precision", "note": "hard"},
+                                                {"formattedValue": "8.0"},
+                                                {"formattedValue": "desc", "note": "extra"},
+                                            ]
+                                        },
+                                        {"values": [{}, {"formattedValue": "| Excruciating Tier"}]},
+                                        {"values": [{}, {"formattedValue": "None Yet!"}]},
+                                        {},
+                                        {
+                                            "values": [
+                                                {"hyperlink": "https://v/2"},
+                                                {"formattedValue": "The Tower XXII"},
+                                                {"formattedValue": "o1iv3"},
+                                            ]
+                                        },
+                                    ],
                                     "rowMetadata": [
                                         {},
                                         {},
@@ -2674,19 +2724,93 @@ class TestNlwBuild:
                                         {},
                                         {},
                                         {"hiddenByUser": True},
-                                    ]
+                                    ],
                                 }
-                            ]
+                            ],
                         }
                     ]
-                },
-            ],
+                }
+            ]
         )
 
         entries = nlw.fetch_levels(service, "Tha Plevles", platformer=True)
-        assert [(e["name"], e["tier"], e["sheetIndex"]) for e in entries] == [
-            ("delightful climb", "Inexorable", 1),
+        assert len(service.values_calls) == 0
+        assert len(service.get_calls) == 1
+        assert service.get_calls[0]["ranges"] == ["'Tha Plevles'!A:G"]
+        assert [(e["name"], e["tier"], e["sheetIndex"], e["skillset"], e["description"], e["video"]) for e in entries] == [
+            ("delightful climb", "Inexorable", 1, "Precision[hard]", "desc[extra]", "https://v/1"),
         ]
+
+    def test_fetch_all_levels_四张工作表合并为一次_Sheets_请求且按标题对齐(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Return sheets in reverse tab order to verify title-based matching."""
+        service = FakeSheetsService(
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "properties": {"title": constants.NLW_REGULAR_PLATFORMER_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {"values": [{}, {"formattedValue": "| Inexorable Tier"}]},
+                                        {"values": [{}, {"formattedValue": "PlatLvl"}]},
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "properties": {"title": constants.NLW_PENDING_PLATFORMER_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {"values": [{}, {"formattedValue": "| Pending Tier"}]},
+                                        {"values": [{}, {"formattedValue": "PendPlatLvl"}]},
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "properties": {"title": constants.NLW_PENDING_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {"values": [{}, {"formattedValue": "| Pending Tier"}]},
+                                        {"values": [{}, {"formattedValue": "PendRegLvl"}]},
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "properties": {"title": constants.NLW_REGULAR_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {"values": [{}, {"formattedValue": "| Beginner Tier"}]},
+                                        {"values": [{}, {"formattedValue": "RegLvl"}]},
+                                    ]
+                                }
+                            ],
+                        },
+                    ]
+                }
+            ]
+        )
+        monkeypatch.setattr(googlesheetapi.SheetAPI, "get_service", staticmethod(lambda: service))
+
+        data = nlw.fetch_all_levels()
+        assert len(service.values_calls) == 0
+        assert len(service.get_calls) == 1
+        assert service.get_calls[0]["ranges"] == [
+            f"'{constants.NLW_REGULAR_LEVELS_NAME}'!A:G",
+            f"'{constants.NLW_PENDING_LEVELS_NAME}'!A:G",
+            f"'{constants.NLW_PENDING_PLATFORMER_LEVELS_NAME}'!A:G",
+            f"'{constants.NLW_REGULAR_PLATFORMER_LEVELS_NAME}'!A:G",
+        ]
+        assert [e["name"] for e in data["regular"]] == ["RegLvl"]
+        assert [e["name"] for e in data["pending"]] == ["PendRegLvl", "PendPlatLvl"]
+        assert [e["name"] for e in data["platformer"]] == ["PlatLvl"]
 
 
 class TestIdsBuild:
@@ -2746,45 +2870,96 @@ class TestHdsColumns:
     """classic 表和 plat 表的列布局不一样，抄错一列是静默错位
 
     "THE List" 现在是 A 占位 / B 关名 / C 视频 / D 作者 / E 长度 / F skillset /
-    G FUN / H 描述 / I 关卡 ID，只取其中五项；G/I 跳过不读。
+    G FUN / H 描述 / I 关卡 ID，单次抓取 B:H 并跳过 G（FUN），A/I 不读。
     """
 
     def test_classic_表只读它需要的那几列(self) -> None:
         service = FakeSheetsService(
-            values_result={}, get_results=[{"sheets": [{"data": [{}]}]}]
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "properties": {"title": constants.HDS_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "startColumn": 1,  # Column B
+                                    "rowData": [
+                                        {
+                                            "values": [
+                                                {"formattedValue": "Alpha"},       # B: level
+                                                {"hyperlink": "https://v/hds"},    # C: video
+                                                {"formattedValue": "CreatorA"},    # D: creator
+                                                {"formattedValue": "Long"},        # E: length
+                                                {"formattedValue": "Timings"},     # F: skillset
+                                                {"formattedValue": "9.9 FUN"},     # G: skipped
+                                                {"formattedValue": "Real desc"},   # H: description
+                                            ]
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
         )
 
-        hds.fetch_regular_cells(service, constants.HDS_LEVELS_NAME)
+        cols = hds.fetch_regular_cells(service, constants.HDS_LEVELS_NAME)
 
-        assert [call["range"] for call in service.values_calls] == [
-            f"'{constants.HDS_LEVELS_NAME}'!B:B",  # 关名
-            f"'{constants.HDS_LEVELS_NAME}'!D:D",  # 作者
-            f"'{constants.HDS_LEVELS_NAME}'!E:E",  # 长度
-            f"'{constants.HDS_LEVELS_NAME}'!F:F",  # skillset
-            f"'{constants.HDS_LEVELS_NAME}'!H:H",  # 描述
-        ]
-        # 视频走 hyperlink 那一支，在 C 列
+        assert service.values_calls == []
+        assert len(service.get_calls) == 1
         assert service.get_calls[0]["ranges"] == [
-            f"'{constants.HDS_LEVELS_NAME}'!C:C"
+            f"'{constants.HDS_LEVELS_NAME}'!B:H"
         ]
+        assert cols["levels"] == ["Alpha"]
+        assert cols["videos"] == ["https://v/hds"]
+        assert cols["creators"] == ["CreatorA"]
+        assert cols["lengths"] == ["Long"]
+        assert cols["skillsets"] == ["Timings"]
+        assert cols["descriptions"] == ["Real desc"]
 
     def test_plat_表布局没变(self) -> None:
         service = FakeSheetsService(
-            values_result={}, get_results=[{"sheets": [{"data": [{}]}]}]
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "properties": {"title": constants.HDS_PLATFORMER_LEVELS_NAME},
+                            "data": [
+                                {
+                                    "rowData": [
+                                        {
+                                            "values": [
+                                                {"formattedValue": "PlatAlpha"},
+                                                {"hyperlink": "https://v/plat"},
+                                                {"formattedValue": "CreatorB"},
+                                                {"formattedValue": "5"},
+                                                {"formattedValue": "Robot"},
+                                                {"formattedValue": "Plat desc"},
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
         )
 
-        hds.fetch_platformer_cells(service, constants.HDS_PLATFORMER_LEVELS_NAME)
+        cols = hds.fetch_platformer_cells(service, constants.HDS_PLATFORMER_LEVELS_NAME)
 
-        assert [call["range"] for call in service.values_calls] == [
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!A:A",
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!C:C",
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!D:D",
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!E:E",
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!F:F",
-        ]
+        assert service.values_calls == []
+        assert len(service.get_calls) == 1
         assert service.get_calls[0]["ranges"] == [
-            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!B:B"
+            f"'{constants.HDS_PLATFORMER_LEVELS_NAME}'!A:F"
         ]
+        assert cols["levels"] == ["PlatAlpha"]
+        assert cols["videos"] == ["https://v/plat"]
+        assert cols["creators"] == ["CreatorB"]
+        assert cols["checkpoints"] == ["5"]
+        assert cols["skillsets"] == ["Robot"]
+        assert cols["descriptions"] == ["Plat desc"]
 
 
 class TestLwBuild:
@@ -3170,6 +3345,91 @@ class TestSheetAPI:
         )
         assert googlesheetapi.SheetAPI.get_hidden_rows(service, "SID", "S") == frozenset({6})
         assert googlesheetapi.SheetAPI.get_hidden_rows(service, "SID", "S") == frozenset()
+
+    def test_column_index_conversion_roundtrip(self) -> None:
+        for idx, letter in [(0, "A"), (7, "H"), (25, "Z"), (26, "AA"), (27, "AB")]:
+            assert googlesheetapi.column_to_index(letter) == idx
+            assert googlesheetapi.index_to_column(idx) == letter
+        with pytest.raises(ValueError):
+            googlesheetapi.column_to_index("")
+        with pytest.raises(ValueError):
+            googlesheetapi.column_to_index("1A")
+        with pytest.raises(ValueError):
+            googlesheetapi.index_to_column(-1)
+
+    def test_get_sheets_grid_按标题匹配并按需裁剪字段掩码(self) -> None:
+        service = FakeSheetsService(
+            get_results=[
+                {
+                    "sheets": [
+                        {"properties": {"title": "Sheet B"}, "data": [{"rowData": [{}]}]},
+                        {"properties": {"title": "Sheet A"}, "data": [{"rowData": []}]},
+                    ]
+                }
+            ]
+        )
+        grids = googlesheetapi.SheetAPI.get_sheets_grid(
+            service,
+            "SID",
+            {"Sheet A": ("A", "F"), "Sheet B": ("B", "H")},
+            include_hyperlinks=True,
+            include_notes=False,
+        )
+        assert list(grids) == ["Sheet A", "Sheet B"]
+        assert grids["Sheet B"] == {"rowData": [{}]}
+        assert service.get_calls == [
+            {
+                "spreadsheetId": "SID",
+                "ranges": ["'Sheet A'!A:F", "'Sheet B'!B:H"],
+                "fields": (
+                    "sheets(properties/title,"
+                    "data(startRow,startColumn,"
+                    "rowMetadata(hiddenByUser,hiddenByFilter),"
+                    "rowData/values(formattedValue,hyperlink)))"
+                ),
+            }
+        ]
+
+    def test_get_sheets_grid_缺少目标工作表时抛_KeyError(self) -> None:
+        service = FakeSheetsService(
+            get_results=[
+                {"sheets": [{"properties": {"title": "Other"}, "data": [{}]}]}
+            ]
+        )
+        with pytest.raises(KeyError, match="Missing"):
+            googlesheetapi.SheetAPI.get_sheets_grid(service, "SID", {"Missing": ("A", "C")})
+
+    def test_extract_grid_columns_支持偏移与稀疏行和三类列(self) -> None:
+        grid = {
+            "startRow": 2,
+            "startColumn": 1,  # Column B
+            "rowData": [
+                {
+                    "values": [
+                        {"formattedValue": "Lvl1"},
+                        {"hyperlink": "https://v/1"},
+                        {"formattedValue": "Wave", "note": "fast"},
+                    ]
+                },
+                {"values": [{"formattedValue": "0"}]},  # short row, falsy "0" string
+            ],
+            "rowMetadata": [{}, {"hiddenByFilter": True}],
+        }
+        cols = googlesheetapi.SheetAPI.extract_grid_columns(
+            grid,
+            {
+                "levels": ("B", "values"),
+                "videos": ("C", "hyperlink"),
+                "skillsets": ("D", "note"),
+            },
+        )
+        assert cols["levels"] == ["", "", "Lvl1", "0"]
+        assert cols["videos"] == [None, None, "https://v/1", None]
+        assert cols["skillsets"] == ["", "", "Wave[fast]", ""]
+        assert cols["hidden_rows"] == frozenset({3})
+
+        with pytest.raises(ValueError, match="precedes"):
+            googlesheetapi.SheetAPI.extract_grid_columns(grid, {"bad": ("A", "values")})
 
 
 # ==========================================================================

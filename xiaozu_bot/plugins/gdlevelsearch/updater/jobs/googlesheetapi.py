@@ -1,6 +1,6 @@
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from threading import Semaphore
 from time import monotonic
 from typing import Any
@@ -79,6 +79,30 @@ class _SheetsHttp:
 
 def _status_code(error: HttpError) -> int | None:
     return getattr(getattr(error, "resp", None), "status", None)
+
+
+def column_to_index(column: str) -> int:
+    """Convert A1 column letters (e.g. 'A', 'H', 'AA') to a 0-based index."""
+    index = 0
+    for ch in column.strip().upper():
+        if not ("A" <= ch <= "Z"):
+            raise ValueError(f"Invalid column letter: {column!r}")
+        index = index * 26 + (ord(ch) - ord("A") + 1)
+    if index == 0:
+        raise ValueError(f"Invalid column letter: {column!r}")
+    return index - 1
+
+
+def index_to_column(index: int) -> str:
+    """Convert a 0-based column index to A1 column letters."""
+    if index < 0:
+        raise ValueError(f"Column index must be non-negative: {index}")
+    chars: list[str] = []
+    n = index + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        chars.append(chr(ord("A") + rem))
+    return "".join(reversed(chars))
 
 
 def _execute(request: Callable[[], Any], *, label: str = "Sheets request") -> Any:
@@ -272,3 +296,137 @@ class SheetAPI:
                     ):
                         hidden.add(start_row + row_idx)
         return frozenset(hidden)
+
+    @staticmethod
+    def get_sheets_grid(
+        service,
+        sheet_ID: str,
+        sheet_ranges: Mapping[str, tuple[str, str]],
+        *,
+        include_hyperlinks: bool = False,
+        include_notes: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        """Fetch values, visibility, and optional links/notes in one API call.
+
+        All worksheets in ``sheet_ranges`` are requested together via one
+        ``spreadsheets.get`` call, reducing a full updater run from ~88 column
+        requests to 1 request per spreadsheet (well below the 60 req/min quota).
+        Results are matched by ``properties.title`` because the API returns
+        ``sheets`` in tab order rather than the order of ``ranges``.
+        """
+        if not sheet_ranges:
+            return {}
+        ranges = [
+            f"'{name.replace(chr(39), chr(39) * 2)}'!{start_col}:{end_col}"
+            for name, (start_col, end_col) in sheet_ranges.items()
+        ]
+        value_fields = ["formattedValue"]
+        if include_hyperlinks:
+            value_fields.append("hyperlink")
+        if include_notes:
+            value_fields.append("note")
+        fields = (
+            "sheets(properties/title,"
+            "data(startRow,startColumn,"
+            "rowMetadata(hiddenByUser,hiddenByFilter),"
+            f"rowData/values({','.join(value_fields)})))"
+        )
+        result = _execute(
+            service.spreadsheets()
+            .get(
+                spreadsheetId=sheet_ID,
+                ranges=ranges,
+                fields=fields,
+            )
+            .execute,
+            label=(
+                f"spreadsheets.get grid sheet={sheet_ID!r} "
+                f"ranges={len(ranges)}"
+            ),
+        )
+        sheets = result["sheets"]
+        by_title: dict[str, dict[str, Any]] = {}
+        for sheet in sheets:
+            title = sheet.get("properties", {}).get("title")
+            grid_list = sheet.get("data") or []
+            grid = grid_list[0] if grid_list else {}
+            if title is not None:
+                by_title[title] = grid
+
+        # Single-sheet test stubs may omit properties.title when only one
+        # worksheet is requested.
+        if not by_title and len(sheet_ranges) == 1 and len(sheets) == 1:
+            only_name = next(iter(sheet_ranges))
+            grid_list = sheets[0].get("data") or []
+            return {only_name: grid_list[0] if grid_list else {}}
+
+        output: dict[str, dict[str, Any]] = {}
+        for name in sheet_ranges:
+            if name not in by_title:
+                raise KeyError(
+                    f"Worksheet {name!r} missing from Sheets API response"
+                )
+            output[name] = by_title[name]
+        return output
+
+    @staticmethod
+    def extract_grid_columns(
+        grid: Mapping[str, Any],
+        columns: Mapping[str, tuple[str, str]],
+    ) -> dict[str, Any]:
+        """Extract named columns and ``hidden_rows`` from one GridData dict.
+
+        ``columns`` maps logical name -> ``(col_letter, kind)`` where ``kind``
+        is ``"values"``, ``"note"``, or ``"hyperlink"``. Row indices stay
+        0-based in worksheet coordinates via ``startRow``, and column offsets
+        are adjusted by ``startColumn``.
+        """
+        start_row = int(grid.get("startRow", 0) or 0)
+        start_col = int(grid.get("startColumn", 0) or 0)
+        row_data = grid.get("rowData") or []
+        total_rows = start_row + len(row_data) if row_data else 0
+
+        extracted: dict[str, Any] = {}
+        for name, (letter, kind) in columns.items():
+            offset = column_to_index(letter) - start_col
+            if offset < 0:
+                raise ValueError(
+                    f"Column {letter!r} precedes grid startColumn {start_col}"
+                )
+            if kind == "hyperlink":
+                col_values: list[Any] = [None] * total_rows
+                for row_idx, row in enumerate(row_data):
+                    cells = row.get("values") or []
+                    if offset < len(cells) and cells[offset]:
+                        col_values[start_row + row_idx] = cells[offset].get(
+                            "hyperlink"
+                        )
+            elif kind == "note":
+                col_values = [""] * total_rows
+                for row_idx, row in enumerate(row_data):
+                    cells = row.get("values") or []
+                    if offset < len(cells) and cells[offset]:
+                        cell = cells[offset]
+                        text = cell.get("formattedValue") or ""
+                        note = cell.get("note")
+                        col_values[start_row + row_idx] = (
+                            f"{text}[{note}]" if note else text
+                        )
+            else:
+                col_values = [""] * total_rows
+                for row_idx, row in enumerate(row_data):
+                    cells = row.get("values") or []
+                    if offset < len(cells) and cells[offset]:
+                        col_values[start_row + row_idx] = (
+                            cells[offset].get("formattedValue") or ""
+                        )
+            extracted[name] = col_values
+
+        hidden: set[int] = set()
+        for row_idx, meta in enumerate(grid.get("rowMetadata") or []):
+            if meta and (
+                meta.get("hiddenByUser") or meta.get("hiddenByFilter")
+            ):
+                hidden.add(start_row + row_idx)
+        extracted["hidden_rows"] = frozenset(hidden)
+        return extracted
