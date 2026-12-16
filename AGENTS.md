@@ -50,6 +50,10 @@ python scripts/try_search.py Tartarus
 需要网络，并将关卡缓存写入被忽略的 `gdlevelsearch/data/`；`try_search.py` 需要已有缓存，
 并把图片写入 `temp/`。两个脚本当前都会检查工作目录，因此不要从其他目录调用它们。
 
+- 本地 `.env` 配的是测试用机器人账号。凡是改到启动链路、代理/网络（如 `http_client.py`）、
+  适配器兼容层或插件初始化，离线单测（`conftest.py` 会清空代理变量并桩掉网络）测不到真实
+  建连，改完后应顺手在本地 `nb run`（或 `python bot.py`）拉起测试号做一次启动烟测。
+
 创建新插件时使用 `xiaozu_bot/plugins/<plugin_name>/`，保持现有的
 `__plugin_meta__`、`Config` 和 NoneBot matcher 注册模式。跨 OneBot/QQ 的消息、媒体和
 事件逻辑优先复用 `xiaozu_bot/utils/adapter_compat.py`。
@@ -152,8 +156,11 @@ CI 中 `ruff check .` 是阻塞合并的门禁；大多数自动修复可以使�
 
 同理两件事要记住：
 
-- `SheetAPI.get_column_values` 是**逐列**取值的，空单元格会被省略，所以各列的行号会错开；
-  想稳妥就整行取（`A1:G`）再补齐。
+- **不要退回逐列请求，也不要忽略隐藏行**：5 张榜单（`nlw` / `ids` / `lw` / `hds` / `platdiff`）
+  现已统一走 `SheetAPI.get_sheets_grid()`——**每个文档 1 次 `spreadsheets.get`**（全量 5 次，
+  避免撞 60 req/min 的 429 配额），同时拉回 `rowMetadata(hiddenByUser, hiddenByFilter)` 过滤
+  被 staff 藏在底部替代删除的旧关卡（`values.get` 会把隐藏行照常返回）。此外 API 返回的
+  `sheets` 按表格标签页顺序排列而非 `ranges` 入参顺序，必须按 `properties.title` 对齐。
 - 表格里出现异常 tier 值（`Demote`/`Promoted`/rerates）时，先对账生产快照再动手，
   本轮就是"看起来会漏、实测没漏"的典型，别照直觉改。
 
@@ -184,10 +191,21 @@ if timeout_tasks.get(key) is not asyncio.current_task():
   否则 03:00 那次更新会把整个 bot 卡住十几秒。反过来，`to_thread` 里的函数**不能**碰
   asyncio 对象（锁、Task、Semaphore）。
 - `render/draw.py` 的 `create_vertical_gradient` / `_load_static_rgba` / `_no_thumb_image`
-  和 `_load_font` 都带 `lru_cache`，**同一参数返回同一个对象**。要改返回值先 `.copy()`，
-  否则污染缓存会让后续用例连环失败。
+  / `_load_font`（主实现已拆到 `render/theme.py`，含新增的 `_load_scaled_rgba` /
+  `_load_icon_at_height` / `_rounded_mask` / `_thumbnail_shadow_tile`）都带 `lru_cache`，
+  **同一参数返回同一个只读对象**。要改返回值先 `.copy()`，否则污染缓存会让后续用例连环失败。
 - `nlwapi` 的 `getlevelbyname` 读的是 `namelevel_dict` 名称索引，不是 list。测试或工具里
   直接往 `nlwlevels` 塞完数据，必须补一次 `nlwapi._rebuild_dicts()`。
+
+### `NO_PROXY` 与 QQ WebSocket 的 SOCKS 代理坑
+
+`xiaozu_bot/utils/http_client.py` 里 `_SYSTEM_PROXY = _detect_system_proxy()` 之后紧跟的
+`_shield_plain_clients_from_system_socks()` **不能删、也不能调换顺序**。CPython 的
+`urllib.request.getproxies()` 只要环境变量里有 `NO_PROXY`，就会跳过 macOS sysconf /
+Windows 注册表里的系统代理——这样 `httpx` 继续显式走前面捕获到的 Clash HTTP 代理，而 QQ
+适配器的 `websockets` 不会误读系统 SOCKS 代理报 `ImportError: connecting through a SOCKS
+proxy requires python-socks`。这条坑在线下 pytest 里完全复现不出来（`no_network` 清空了
+代理变量），删掉就会在真机启动 QQ 适配器时炸。
 
 ### `JsonRedis` 的过期包装壳
 
