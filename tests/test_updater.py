@@ -1075,6 +1075,24 @@ class TestPlatDiffBuild:
         assert platdiff.build_plat_diff_list({}) == []
         assert platdiff.build_plat_diff_list(_diff_cols([])) == []
 
+    def test_隐藏行跳过且不影响分档和行号(self) -> None:
+        cols = _diff_cols(
+            [
+                "TIER 20 - SILENT",
+                "Coming never....",
+                "TIER 1",
+                "Alpha",
+                "Hidden Level",
+                "Beta",
+            ],
+            hidden_rows={0, 1, 4},
+        )
+        entries = platdiff.build_plat_diff_list(cols)
+        assert [(e.name, e.tier, e.sheet_index) for e in entries] == [
+            ("Alpha", "1", 3),
+            ("Beta", "1", 5),
+        ]
+
 
 class TestPlatDiffCache:
     def test_存读往返(self, data_dirs: SimpleNamespace) -> None:
@@ -2554,6 +2572,26 @@ class TestSheetBuildersCommon:
         entries = mod.build_level_list(make_cols(rows))
         assert [(e["name"], e["tier"]) for e in entries] == expected
 
+    @pytest.mark.parametrize(("mod", "make_cols", "header", "_extra"), _ALL_SHEETS)
+    def test_隐藏行跳过_不改分档且保留原_sheetIndex(
+        self, mod: Any, make_cols: Any, header: Any, _extra: set
+    ) -> None:
+        cols = make_cols(
+            [
+                header("Extreme"),
+                "Alpha",
+                "Hidden Removed",
+                header("Hidden Tier"),
+                "Beta",
+            ],
+            hidden_rows={2, 3},
+        )
+        entries = mod.build_level_list(cols)
+        assert [(e["name"], e["tier"], e["sheetIndex"]) for e in entries] == [
+            ("Alpha", "Extreme", 1),
+            ("Beta", "Extreme", 4),
+        ]
+
 
 class TestNlwBuild:
     """nlw 独有的分支（共有的那些在 TestSheetBuildersCommon）"""
@@ -2596,6 +2634,58 @@ class TestNlwBuild:
             "12-14-2026",
             "week = 12-14-2026",
             "Beta",
+        ]
+
+    def test_底端隐藏的已降级关卡不会混入最后档位(self) -> None:
+        """Regression test for hidden staff-archived rows under Excruciating Tier."""
+        service = FakeSheetsService(
+            values_by_range={
+                "'Tha Plevles'!B:B": {
+                    "values": [
+                        ["| Inexorable Tier"],
+                        ["delightful climb"],
+                        ["| Excruciating Tier"],
+                        ["None Yet!"],
+                        [],
+                        ["The Tower XXII"],
+                    ]
+                },
+                "'Tha Plevles'!C:C": {
+                    "values": [[""], ["creatorA"], [""], [""], [""], ["o1iv3"]]
+                },
+            },
+            get_results=[
+                # Column A hyperlinks
+                {"sheets": [{"data": [{}]}]},
+                # Column E skillsets notes
+                {"sheets": [{"data": [{}]}]},
+                # Column G descriptions notes
+                {"sheets": [{"data": [{}]}]},
+                # Row visibility metadata
+                {
+                    "sheets": [
+                        {
+                            "data": [
+                                {
+                                    "rowMetadata": [
+                                        {},
+                                        {},
+                                        {},
+                                        {},
+                                        {},
+                                        {"hiddenByUser": True},
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                },
+            ],
+        )
+
+        entries = nlw.fetch_levels(service, "Tha Plevles", platformer=True)
+        assert [(e["name"], e["tier"], e["sheetIndex"]) for e in entries] == [
+            ("delightful climb", "Inexorable", 1),
         ]
 
 
@@ -2764,6 +2854,9 @@ class _FakeValuesEndpoint:
 
     def get(self, **kwargs: Any) -> _FakeExecutable:
         self._owner.values_calls.append(kwargs)
+        rng = kwargs.get("range")
+        if self._owner.values_by_range and rng in self._owner.values_by_range:
+            return _FakeExecutable(self._owner.values_by_range[rng])
         return _FakeExecutable(self._owner.values_result)
 
 
@@ -2782,12 +2875,16 @@ class _FakeSpreadsheets:
 
 
 class FakeSheetsService:
-    """假的 sheets service，够 SheetAPI 那三个静态方法用。"""
+    """Fake sheets service for SheetAPI unit tests."""
 
     def __init__(
-        self, values_result: Any = None, get_results: list | None = None
+        self,
+        values_result: Any = None,
+        get_results: list | None = None,
+        values_by_range: dict[str, Any] | None = None,
     ) -> None:
         self.values_result = {} if values_result is None else values_result
+        self.values_by_range = dict(values_by_range or {})
         self.get_results = list(get_results or [])
         self.values_calls: list[dict] = []
         self.get_calls: list[dict] = []
@@ -3012,6 +3109,67 @@ class TestSheetAPI:
             service, "SID", "S", "A"
         ) == ["a", "b"]
         assert len(service.get_calls) == 1
+
+    def test_get_hidden_rows_识别用户隐藏与筛选隐藏(self) -> None:
+        service = FakeSheetsService(
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "data": [
+                                {
+                                    "rowMetadata": [
+                                        {},
+                                        {"hiddenByUser": True},
+                                        {"hiddenByUser": False},
+                                        {"hiddenByFilter": True},
+                                        {"hiddenByUser": True, "hiddenByFilter": True},
+                                    ]
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        )
+        out = googlesheetapi.SheetAPI.get_hidden_rows(service, "SID", "Tha Plevles")
+
+        assert out == frozenset({1, 3, 4})
+        assert service.get_calls == [
+            {
+                "spreadsheetId": "SID",
+                "ranges": ["'Tha Plevles'!A:A"],
+                "fields": (
+                    "sheets/data/startRow,"
+                    "sheets/data/rowMetadata/hiddenByUser,"
+                    "sheets/data/rowMetadata/hiddenByFilter"
+                ),
+            }
+        ]
+
+    def test_get_hidden_rows_支持_startRow_偏移与空表(self) -> None:
+        service = FakeSheetsService(
+            get_results=[
+                {
+                    "sheets": [
+                        {
+                            "data": [
+                                {
+                                    "startRow": 5,
+                                    "rowMetadata": [
+                                        {},
+                                        {"hiddenByUser": True},
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {},
+            ]
+        )
+        assert googlesheetapi.SheetAPI.get_hidden_rows(service, "SID", "S") == frozenset({6})
+        assert googlesheetapi.SheetAPI.get_hidden_rows(service, "SID", "S") == frozenset()
 
 
 # ==========================================================================

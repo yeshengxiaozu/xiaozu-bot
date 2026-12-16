@@ -230,3 +230,45 @@ class SheetAPI:
             else:
                 links.append(None)
         return links
+
+    @staticmethod
+    def get_hidden_rows(
+        service, sheet_ID: str, sheet_name: str
+    ) -> frozenset[int]:
+        """Return 0-based row indices hidden by user or filter in a worksheet.
+
+        Sheets values.get returns hidden rows as normal cells, so callers must
+        consult rowMetadata to skip rows staff hid instead of deleting.
+        """
+        range_name = f"'{sheet_name}'!A:A"
+        sheet_meta = _execute(
+            service.spreadsheets()
+            .get(
+                spreadsheetId=sheet_ID,
+                ranges=[range_name],
+                fields=(
+                    "sheets/data/startRow,"
+                    "sheets/data/rowMetadata/hiddenByUser,"
+                    "sheets/data/rowMetadata/hiddenByFilter"
+                ),
+            )
+            .execute,
+            label=(
+                f"spreadsheets.get rowMetadata sheet={sheet_ID!r} "
+                f"range={range_name!r}"
+            ),
+        )
+        hidden: set[int] = set()
+        sheets = sheet_meta.get("sheets", [])
+        if sheets:
+            grid_data = sheets[0].get("data", [])
+            if grid_data:
+                start_row = grid_data[0].get("startRow", 0)
+                for row_idx, meta in enumerate(
+                    grid_data[0].get("rowMetadata", [])
+                ):
+                    if meta and (
+                        meta.get("hiddenByUser") or meta.get("hiddenByFilter")
+                    ):
+                        hidden.add(start_row + row_idx)
+        return frozenset(hidden)

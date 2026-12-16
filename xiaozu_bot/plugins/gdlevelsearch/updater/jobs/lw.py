@@ -72,15 +72,15 @@ SPEC = sheet_table.SheetSpec(
 )
 
 
-def fetch_regular_cells(service: Any, sheet_name: str) -> dict[str, list]:
+def fetch_regular_cells(service: Any, sheet_name: str) -> dict[str, Any]:
     return sheet_table.fetch_cells(service, SPEC, "regular", sheet_name)
 
 
-def fetch_pending_cells(service: Any, sheet_name: str) -> dict[str, list]:
+def fetch_pending_cells(service: Any, sheet_name: str) -> dict[str, Any]:
     return sheet_table.fetch_cells(service, SPEC, "pending", sheet_name)
 
 
-def build_level_list(columns: dict[str, list]) -> list[dict[str, Any]]:
+def build_level_list(columns: dict[str, Any]) -> list[dict[str, Any]]:
     return sheet_table.build_level_list(columns, SPEC)
 
 

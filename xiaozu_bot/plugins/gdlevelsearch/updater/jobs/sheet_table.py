@@ -101,14 +101,16 @@ def _cell(column: list, index: int) -> Any:
     return column[index] if index < len(column) else ""
 
 
-def fetch_cells(service: Any, spec: SheetSpec, layout_name: str, sheet_name: str) -> dict[str, list]:
+def fetch_cells(service: Any, spec: SheetSpec, layout_name: str, sheet_name: str) -> dict[str, Any]:
     """Read every column the given layout needs, in declared order.
 
     Order matters twice: the Sheets API calls are issued in this order, and the
     placeholder lists are sized from the levels column, so it must stay first.
+    Hidden row indices are fetched last via rowMetadata so values.get rows hid
+    by sheet staff can be excluded without shifting sheetIndex.
     """
     layout = spec.layouts[layout_name]
-    columns: dict[str, list] = {}
+    columns: dict[str, Any] = {}
     for name, column in layout.columns.items():
         if column.kind == HYPERLINK:
             columns[name] = SheetAPI.get_hyperlink_column(
@@ -125,6 +127,9 @@ def fetch_cells(service: Any, spec: SheetSpec, layout_name: str, sheet_name: str
     size = len(columns.get("levels") or [])
     for name in layout.empty:
         columns[name] = [None] * size
+    columns["hidden_rows"] = SheetAPI.get_hidden_rows(
+        service, spec.sheet_id, sheet_name
+    )
     return columns
 
 
@@ -139,13 +144,15 @@ def _header_tier(text: str, rule: HeaderRule) -> str | None:
     return None
 
 
-def build_level_list(columns: Mapping[str, list], spec: SheetSpec) -> list[dict[str, Any]]:
+def build_level_list(columns: Mapping[str, Any], spec: SheetSpec) -> list[dict[str, Any]]:
     """Walk the cells and emit one record per level row.
 
     Empty name cells are spacers, not the end of the table: breaking there used
     to hide every level below the first gap, and publish()'s 50% floor cannot
     notice a table that lost 40% of its rows. Only the configured sentinels end
-    the table.
+    the table. Rows listed in ``hidden_rows`` are skipped before header or
+    sentinel parsing so staff-hidden rows never leak phantom entries or alter
+    section state.
     """
     levels = columns.get("levels") or []
     creators = columns.get("creators") or []
@@ -155,11 +162,14 @@ def build_level_list(columns: Mapping[str, list], spec: SheetSpec) -> list[dict[
     enjoyments = columns.get("enjoyments") or []
     descriptions = columns.get("descriptions") or []
     videos = columns.get("videos") or []
+    hidden_rows = frozenset(columns.get("hidden_rows") or ())
 
     level_objs: list[dict[str, Any]] = []
     last_tier: str | None = None
 
     for index in range(len(levels)):
+        if index in hidden_rows:
+            continue
         raw = _cell(levels, index)
         text = str(raw).strip() if raw is not None else ""
         if not text:

@@ -71,13 +71,14 @@ class PlatDiff:
             return None
 
 
-def fetch_plat_diff_cells(service, sheet_id: str, sheet_name: str) -> dict[str, list[str]]:
+def fetch_plat_diff_cells(service, sheet_id: str, sheet_name: str) -> dict[str, Any]:
     names = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'A')
     ids = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'C')
     creators = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'D')
     tags = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'E')
     enjoyments = SheetAPI.get_column_values(service, sheet_id, sheet_name, 'F')
     videos = SheetAPI.get_hyperlink_column(service, sheet_id, sheet_name, 'G')
+    hidden_rows = SheetAPI.get_hidden_rows(service, sheet_id, sheet_name)
 
     return {
         'names': names,
@@ -85,22 +86,26 @@ def fetch_plat_diff_cells(service, sheet_id: str, sheet_name: str) -> dict[str, 
         'creators': creators,
         'tags': tags,
         'enjoyments': enjoyments,
-        'videos': videos, # pyright: ignore[reportReturnType]
+        'videos': videos,
+        'hidden_rows': hidden_rows,
     }
 
 
-def build_plat_diff_list(columns: dict[str, list[str]]) -> list[PlatDiff]:
+def build_plat_diff_list(columns: dict[str, Any]) -> list[PlatDiff]:
     names = columns.get('names', [])
     ids = columns.get('ids', [])
     creators = columns.get('creators', [])
     tags = columns.get('tags', [])
     enjoyments = columns.get('enjoyments', [])
     videos = columns.get('videos', [])
+    hidden_rows = frozenset(columns.get('hidden_rows') or ())
 
     entries: list[PlatDiff] = []
     last_tier: str | None = None
 
     for i in range(len(names)):
+        if i in hidden_rows:
+            continue
         name = names[i].strip() if i < len(names) else ''
         level_id = ids[i].strip() if i < len(ids) else ''
         creator = creators[i].strip() if i < len(creators) else ''
