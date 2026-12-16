@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api.http import (
     async_request,
     request,
 )
+from xiaozu_bot.utils import http_client
 from xiaozu_bot.utils.http_client import set_forbidden_listener
 
 
@@ -417,3 +419,26 @@ class TestForbiddenListener:
         request("POST", url, timeout=5)
 
         assert forbidden_calls == []
+
+
+class TestSystemSocksShield:
+    def test_sets_no_proxy_without_duplicating_existing_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NO_PROXY", "localhost, geometrydash.eu")
+
+        http_client._shield_plain_clients_from_system_socks()
+        http_client._shield_plain_clients_from_system_socks()
+
+        assert os.environ["NO_PROXY"] == (
+            "localhost,geometrydash.eu,history.geometrydash.eu"
+        )
+
+    def test_populates_no_proxy_when_unset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("NO_PROXY", raising=False)
+
+        http_client._shield_plain_clients_from_system_socks()
+
+        assert os.environ["NO_PROXY"] == "history.geometrydash.eu,geometrydash.eu"

@@ -10,6 +10,7 @@ module exists to avoid.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import threading
 import time
@@ -24,11 +25,12 @@ from nonebot import logger
 
 
 def _detect_system_proxy() -> str | None:
-    """Capture the system proxy before draw.py adds NO_PROXY.
+    """Capture the system proxy before NO_PROXY is set below.
 
-    On macOS, urllib.getproxies() returns only the bypass list once NO_PROXY
-    is set, dropping the system HTTP/SOCKS proxy entirely. Keeping the value
-    here lets httpx use Clash explicitly instead of silently going direct.
+    On macOS (and Windows), urllib.getproxies() returns only environment proxy
+    vars once NO_PROXY is set, skipping OS-level HTTP/SOCKS proxy configs.
+    Capturing the HTTP proxy here lets httpx keep using Clash explicitly while
+    the shield below keeps websockets off the OS SOCKS proxy.
     """
     try:
         proxies = getproxies()
@@ -37,7 +39,27 @@ def _detect_system_proxy() -> str | None:
     return proxies.get("https") or proxies.get("http") or None
 
 
+def _shield_plain_clients_from_system_socks() -> None:
+    """Keep websockets (QQ adapter) off the OS-level SOCKS proxy.
+
+    With NO_PROXY populated in os.environ, urllib.request.getproxies() skips
+    macOS sysconf / Windows registry where Clash advertises a SOCKS proxy that
+    makes websockets fail with ``ImportError: ... requires python-socks``.
+    Must run strictly after _detect_system_proxy().
+    """
+    existing = [
+        item.strip()
+        for item in os.environ.get("NO_PROXY", "").split(",")
+        if item.strip()
+    ]
+    for host in ("history.geometrydash.eu", "geometrydash.eu"):
+        if host not in existing:
+            existing.append(host)
+    os.environ["NO_PROXY"] = ",".join(existing)
+
+
 _SYSTEM_PROXY = _detect_system_proxy()
+_shield_plain_clients_from_system_socks()
 # Hosts that are known to fail on the direct/TUN path, so the proxy is tried
 # first. Everything else starts direct: plain HTTP hosts such as boomlings are
 # measurably slower through Clash, and the updater's bulk traffic has no reason
