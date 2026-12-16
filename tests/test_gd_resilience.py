@@ -195,6 +195,106 @@ class TestLevelCache:
         assert gdapi.get_level_by_id(555555) is None
 
 
+class TestGDBrowserFallbackLogging:
+    """Every boomlings -> GDBrowser fallback path must log visibly."""
+
+    @staticmethod
+    def _record_logger(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+        records: list[tuple[str, str]] = []
+
+        class _Logger:
+            def warning(self, msg: Any, *args: Any, **_kwargs: Any) -> None:
+                records.append(("WARNING", str(msg).format(*args) if args else str(msg)))
+
+            def info(self, msg: Any, *args: Any, **_kwargs: Any) -> None:
+                records.append(("INFO", str(msg).format(*args) if args else str(msg)))
+
+        monkeypatch.setattr(gdbrowserapi, "logger", _Logger())
+        return records
+
+    def test_level_fallback_logs_trigger_and_hit(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        records = self._record_logger(monkeypatch)
+
+        def boom(**_kwargs: Any) -> Any:
+            raise gdapi.GDAPIUnavailable("boomlings 403")
+
+        monkeypatch.setattr(gdapi, "_search_levels", boom)
+        monkeypatch.setattr(
+            gdbrowserapi,
+            "fetch_level_payload",
+            lambda _lid: {"id": "10565740", "name": "Bloodbath"},
+        )
+
+        level = gdapi.get_level_by_id(10565740)
+
+        assert level is not None
+        assert level.level_name == "Bloodbath"
+        assert any(lvl == "WARNING" and "fallback" in msg and "10565740" in msg for lvl, msg in records)
+        assert any(lvl == "INFO" and "兜底命中" in msg and "Bloodbath" in msg for lvl, msg in records)
+
+    def test_user_search_miss_logs_fallback(
+        self, stub_requests: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        records = self._record_logger(monkeypatch)
+        stub_requests.post(
+            "http://www.boomlings.com/database/getGJUsers20.php", text="-1"
+        )
+        monkeypatch.setattr(
+            gdbrowserapi, "fetch_profile_payload", lambda _name: None
+        )
+
+        assert gdapi.get_user_by_name("nobody") is None
+        assert any(lvl == "WARNING" and "fallback" in msg and "nobody" in msg for lvl, msg in records)
+        assert any(lvl == "WARNING" and "兜底未命中" in msg for lvl, msg in records)
+
+    def test_user_info_1005_block_falls_back_to_gdbrowser_and_logs(
+        self, stub_requests: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A 1005 block on the second boomlings step must fall back instead of raising."""
+        records = self._record_logger(monkeypatch)
+        stub_requests.post(
+            "http://www.boomlings.com/database/getGJUsers20.php",
+            text="1:Riot:2:503085:16:777#9:0:10",
+        )
+        stub_requests.post(
+            "http://www.boomlings.com/database/getGJUserInfo20.php",
+            text="1005",
+        )
+        monkeypatch.setattr(
+            gdbrowserapi,
+            "fetch_profile_payload",
+            lambda _name: {"username": "Riot", "playerID": 503085, "accountID": 777},
+        )
+
+        user = gdapi.get_user_by_name("Riot")
+
+        assert user is not None
+        assert user.account_id == 777
+        assert any(lvl == "WARNING" and "fallback" in msg and "get_user_info" in msg for lvl, msg in records)
+        assert any(lvl == "INFO" and "兜底命中" in msg and "777" in msg for lvl, msg in records)
+
+    def test_user_info_miss_logs_fallback(
+        self, stub_requests: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        records = self._record_logger(monkeypatch)
+        stub_requests.post(
+            "http://www.boomlings.com/database/getGJUsers20.php",
+            text="1:Riot:2:503085:16:777#9:0:10",
+        )
+        stub_requests.post(
+            "http://www.boomlings.com/database/getGJUserInfo20.php",
+            text="-1",
+        )
+        monkeypatch.setattr(
+            gdbrowserapi, "fetch_profile_payload", lambda _name: None
+        )
+
+        assert gdapi.get_user_by_name("Riot") is None
+        assert any(lvl == "WARNING" and "fallback" in msg and "get_user_info(777)" in msg for lvl, msg in records)
+
+
 class TestSheetsProxy:
     def test_request_is_forced_through_proxy(
         self, monkeypatch: pytest.MonkeyPatch

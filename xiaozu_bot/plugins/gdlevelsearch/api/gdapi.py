@@ -1,64 +1,49 @@
-import base64
+"""Geometry Dash domain models, official static tables, and fallback orchestration.
+
+Transport and wire-format parsing are split by upstream source:
+- ``api/boomlings.py``: official Boomlings HTTP endpoints and colon/tilde parsers.
+- ``api/gdbrowserapi.py``: GDBrowser JSON fallback client, model mappers, and
+  fallback logging.
+
+This module keeps the shared models (``GDLevel``, ``GDUser``, ``GDSongInfo``,
+``SearchPage``), local disk cache, Boomlings -> GDBrowser -> cache orchestration,
+and re-exports so existing imports and test monkeypatches remain compatible.
+"""
+
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from typing import Any, Final
-from urllib.parse import unquote
 
-import httpx
 from nonebot import logger
 
-from ..constants import HTTP_RETRY_STATUS_CODES
-from . import cache, gdbrowserapi
-from .http import RetryPolicy
-from .http import request as http_request
+from . import boomlings, cache, gdbrowserapi
+from .boomlings import (  # noqa: F401
+    GD_PAGE_SIZE,
+    GD_RETRIES,
+    GD_RETRY_BACKOFF,
+    GD_RETRY_POLICY,
+    GD_TIMEOUT,
+    GD_TOTAL_CAP,
+    USER_AGENT,
+    GDAPIBlocked,
+    GDAPIUnavailable,
+    _parse_server_value,
+    _parse_user_response,
+    _raise_if_blocked,
+    _search_levels,
+    get_song_info,
+    get_song_usage,
+    get_user_info,
+    parse_server_key_value_pairs,
+    parse_song_object,
+    search_levels_by_name,
+    search_levels_page,
+    search_user,
+)
 
 DEMON_STARS = 10
 LENGTH_PLAT = 5
-
-# boomlings 是 RobTop 自己的服务器，经常半死不活。
-# 网络请求必须带超时，一个卡住的连接能让调用方等到天荒地老。
-# 8s 已经比正常响应（通常 <1s）宽出一个数量级；再长就等于让一条命令
-# 替一次上游抖动买单。配合 GD_RETRY_POLICY 的两次尝试，单次调用最坏
-# 约 16s，而不是原来 15s x 3 = 45s 的量级。
-GD_TIMEOUT = 8
-# 只有两次尝试：这个接口的失败几乎都是「服务器整体不可用」，
-# 第 3 次重试换来的成功率远小于它带来的等待时间。
-GD_RETRIES = 2
-GD_RETRY_BACKOFF = 0.4
-# 403 也重试一次：Cloudflare 的拒绝经常只在某一条出口上出现（直连被拒、
-# 代理能过，或者反过来），http_client 的第二次尝试会自动换出口。
-GD_RETRY_POLICY = RetryPolicy(
-    attempts=GD_RETRIES,
-    backoff=GD_RETRY_BACKOFF,
-    retry_statuses=HTTP_RETRY_STATUS_CODES | frozenset({403}),
-)
-USER_AGENT = "" #似乎对于这个网站空ua更不容易被拦截
-
-# GD 服务器一页固定给 10 条
-GD_PAGE_SIZE = 10
-# 响应里的 total 到这个数就是封顶了，不是真实条数。
-# 实测：搜 bloodbath 不加筛选 total=9999，加 star=1 之后 total=5。
-GD_TOTAL_CAP = 9999
-
-
-class GDAPIUnavailable(RuntimeError):
-    """Raised when the Geometry Dash level endpoint stays unreachable."""
-
-
-class GDAPIBlocked(GDAPIUnavailable):
-    """Raised when boomlings/Cloudflare rejects the server IP (error 1005)."""
-
-
-def _raise_if_blocked(text: str, endpoint: str) -> None:
-    """Distinguish an IP block from a normal "not found" response."""
-    payload = text.strip()
-    blocked = payload == "1005" or (
-        "1005" in payload and "cloudflare" in payload.lower()
-    )
-    if blocked:
-        raise GDAPIBlocked(
-            f"{endpoint}: GD server blocked this IP (error 1005)"
-        )
-
 
 OFFICIAL_SONG_MAP = {
     -1: ("Practice: Stay Inside Me", "OcularNebula"),
@@ -106,7 +91,7 @@ OFFICIAL_SONG_MAP = {
 
 
 class GDLevel:
-    """Geometry Dash 关卡数据类"""
+    """Geometry Dash level record parsed from boomlings or GDBrowser."""
 
     FIELD_MAP: Final = {
         1: ("level_id", int),
@@ -180,31 +165,21 @@ class GDLevel:
     stars_requested: int
     low_detail_mode: bool | None = None
     daily_number: int | None = None
-    epic: int | None = None # The epic rating for the level. 0 = none, 1 = epic, 2 = legendary, 3 = mythic.
+    epic: int | None = None  # 0 = none, 1 = epic, 2 = legendary, 3 = mythic
     demon_difficulty: int
     is_gauntlet: bool
     objects: int
     editor_time: int
     editor_time_copies: int
-    song_ids: str | None = None # Comma-Separated List
-    sfx_ids: str | None = None # Comma-Separated List
+    song_ids: str | None = None  # Comma-separated list
+    sfx_ids: str | None = None  # Comma-separated list
     verification_time: int | None = None
 
     creator_name: str | None = None
     song_info: dict[str, Any] | None = None
 
-    # GDBrowser speaks human-readable names where boomlings uses the numeric
-    # field codes, and it simply omits the fields nobody reads. These maps
-    # translate back to the values the renderer already understands.
-    _GDB_LENGTH: Final = {
-        "tiny": 0,
-        "short": 1,
-        "medium": 2,
-        "long": 3,
-        "xl": 4,
-        "plat": 5,
-    }
-    _GDB_DEMON: Final = {"hard": 1, "easy": 3, "medium": 4, "insane": 5, "extreme": 6}
+    _GDB_LENGTH: Final = gdbrowserapi.GDB_LENGTH
+    _GDB_DEMON: Final = gdbrowserapi.GDB_DEMON
 
     def __init__(self) -> None:
         for attr, _ in self.FIELD_MAP.values():
@@ -213,79 +188,13 @@ class GDLevel:
         self.song_info = None
 
     @classmethod
-    def from_gdbrowser(cls, payload: dict[str, Any]) -> "GDLevel":
-        """Build a record from GDBrowser's JSON shape.
-
-        Only the fields the renderer and search actually read are filled in;
-        anything GDBrowser does not expose keeps GDLevel's None default so a
-        wrong number is never invented.
-        """
-        instance = cls()
-
-        def _int(key: str, default: int = 0) -> int:
-            value = payload.get(key)
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return default
-
-        difficulty = str(payload.get("difficulty") or "")
-        partial = str(payload.get("partialDiff") or "").lower()
-        length_name = str(payload.get("length") or "").lower()
-        demon_key = partial.removeprefix("demon-") if partial else ""
-
-        instance.level_id = _int("id")
-        instance.level_name = str(payload.get("name") or "")
-        instance.description = str(payload.get("description") or "")
-        instance.version = _int("version")
-        instance.player_id = _int("playerID")
-        instance.downloads = _int("downloads")
-        instance.likes = _int("likes")
-        instance.official_song = _int("officialSong")
-        # GDBrowser reports "2.2"; GD's wire format uses 22 for the same thing.
-        try:
-            instance.game_version = round(
-                float(payload.get("gameVersion") or 0) * 10
-            )
-        except (TypeError, ValueError):
-            instance.game_version = 0
-        instance.length = cls._GDB_LENGTH.get(length_name, 0)
-        instance.is_demon = "demon" in difficulty.lower() or bool(demon_key)
-        instance.stars = _int("stars")
-        instance.feature_score = 1 if payload.get("featured") else 0
-        instance.is_auto = difficulty.strip().lower() == "auto"
-        instance.copied_id = _int("copiedID")
-        instance.is_two_player = bool(payload.get("twoPlayer"))
-        instance.custom_song_id = _int("customSong")
-        instance.coins = _int("coins")
-        instance.verified_coins = bool(payload.get("verifiedCoins"))
-        instance.stars_requested = _int("starsRequested")
-        instance.epic = _int("epicValue") or (1 if payload.get("epic") else 0)
-        instance.demon_difficulty = (
-            cls._GDB_DEMON.get(demon_key) if instance.is_demon else None
-        )
-        instance.is_gauntlet = False
-        instance.objects = _int("objects")
-        instance.editor_time = _int("editorTime")
-        instance.editor_time_copies = 0
-        instance.difficulty_denominator = 0
-        instance.difficulty_numerator = 0
-        instance.extra_string = ""
-        instance.creator_name = str(payload.get("author") or "") or None
-
-        if payload.get("platformer"):
-            instance.length = LENGTH_PLAT
-        if instance.custom_song_id:
-            instance.song_info = {
-                "id": instance.custom_song_id,
-                "name": payload.get("songName") or "Unknown",
-                "artist_name": payload.get("songAuthor") or "Unknown",
-            }
-        return instance
+    def from_gdbrowser(cls, payload: dict[str, Any]) -> GDLevel:
+        """Build a record from GDBrowser's ``/api/level`` JSON shape."""
+        return gdbrowserapi.level_from_payload(payload)
 
     @classmethod
-    def from_server_response(cls, response: str) -> "GDLevel":
-        """解析 key:value:key:value 字符串"""
+    def from_server_response(cls, response: str) -> GDLevel:
+        """Parse a boomlings key:value:key:value level response string."""
         instance = cls()
         pairs = parse_server_key_value_pairs(response)
         for key, (attr, typ) in cls.FIELD_MAP.items():
@@ -296,7 +205,7 @@ class GDLevel:
 
     @property
     def song_id(self) -> int | None:
-        """返回当前歌曲 ID：custom song 直接返回 custom_song_id，official song 返回负值。"""
+        """Return custom_song_id for custom songs or -official_song for official."""
         if self.custom_song_id and self.custom_song_id != 0:
             return self.custom_song_id
         if self.official_song is not None:
@@ -305,19 +214,14 @@ class GDLevel:
 
     @property
     def song_name(self) -> Any:
-        """返回歌曲名称的可读字符串，若无信息则返回 Unknown"""
-        # 优先自定义歌曲
+        """Return readable song name, or 'Unknown' when missing."""
         if self.song_info:
             return self.song_info.get("name")
-        # 用了自定义歌曲却拿不到 song_info（歌曲段里没这条）时，字段 12 通常是
-        # 0，而 0 在 OFFICIAL_SONG_MAP 里正好是 Stereo Madness。直接查官方表
-        # 会把每一首查不到信息的新曲都显示成 Stereo Madness，所以这里先返回
-        # Unknown，交给上层去问 GDDL。
+        # Field 12 defaults to 0 (Stereo Madness) when a custom song is set; do
+        # not fall back to OFFICIAL_SONG_MAP if custom_song_id is non-zero.
         if self.custom_song_id:
             return "Unknown"
-        # 官方歌曲
         off_id = self.official_song
-        # 部分关卡可能 custom_song_id 为 0 但官方歌曲空，需要检查
         if off_id is not None and off_id in OFFICIAL_SONG_MAP:
             name, _author = OFFICIAL_SONG_MAP[off_id]
             return name
@@ -325,16 +229,12 @@ class GDLevel:
 
     @property
     def song_author(self) -> Any:
-        """返回歌曲作者的可读字符串，若无信息则返回 Unknown"""
-        # 优先自定义歌曲
+        """Return readable song author, or 'Unknown' when missing."""
         if self.song_info:
             return self.song_info.get("artist_name")
-        # 同 song_name：自定义曲缺信息时不要退到官方表
         if self.custom_song_id:
             return "Unknown"
-        # 官方歌曲
         off_id = self.official_song
-        # 部分关卡可能 custom_song_id 为 0 但官方歌曲空，需要检查
         if off_id is not None and off_id in OFFICIAL_SONG_MAP:
             _name, author = OFFICIAL_SONG_MAP[off_id]
             return author
@@ -347,13 +247,13 @@ class GDLevel:
         return self.is_plat() and self.is_demon
 
     def difficulty_label(self) -> str:
-        """获取该关卡的难度标识"""
+        """Format the level's difficulty badge text."""
         stars = int(self.stars) if self.stars is not None else None
         if stars is None:
             return "Unknown"
         sign = "🌙" if self.is_plat() else "⭐"
 
-        if stars < DEMON_STARS:  # nondemon
+        if stars < DEMON_STARS:
             return [
                 "Unrated",
                 f"1{sign}auto",
@@ -367,8 +267,10 @@ class GDLevel:
                 f"9{sign}insane",
             ][stars]
         if self.demon_difficulty is not None:
-            return f"{['Hard', 'Unknown', 'Unknown', 'Easy', 'Medium', 'Insane', 'Extreme'][self.demon_difficulty]} {'Pemon' if self.is_pemon() else 'Demon'}"
-            # bro what is rubtap doing it dont make sense
+            return (
+                f"{['Hard', 'Unknown', 'Unknown', 'Easy', 'Medium', 'Insane', 'Extreme'][self.demon_difficulty]} "
+                f"{'Pemon' if self.is_pemon() else 'Demon'}"
+            )
         return "10⭐demon"
 
     @property
@@ -382,52 +284,8 @@ class GDLevel:
         return self.__dict__.copy()
 
 
-def parse_server_key_value_pairs(response: str) -> dict[int, str]:
-    """Parse a RobTop-style key:value key:value response into a dict."""
-    parts = response.split(":")
-    result: dict[int, str] = {}
-    i = 0
-    while i < len(parts) - 1:
-        key_str = parts[i]
-        value_str = parts[i + 1]
-        try:
-            key = int(key_str)
-        except ValueError:
-            i += 1
-            continue
-        result[key] = value_str
-        i += 2
-    return result
-
-
-def _parse_server_value(value: str, typ: Any) -> Any:
-    if typ is int:
-        try:
-            return int(value) if value != "" else 0
-        except ValueError:
-            return value
-    if typ is bool:
-        return value == "1"
-    if typ == "base64":
-        value = value.replace("-", "+").replace("_", "/")
-        if len(value) % 4 != 0:
-            value += "=" * (4 - (len(value) % 4))
-        try:
-            return base64.b64decode(value).decode("utf-8")
-        except Exception as e:
-            logger.error("base64解码错误：{} for {}", e, value)
-            return value
-    if typ == "comma_int_list":
-        if not value:
-            return []
-        return [int(item) for item in value.split(",") if item != ""]
-    if typ is str:
-        return unquote(value) if "%" in value else value
-    return value
-
-
 class GDUser:
-    """Geometry Dash 用户数据类，解析服务器 key:value 响应。"""
+    """Geometry Dash user record parsed from boomlings or GDBrowser."""
 
     FIELD_MAP: Final = {
         1: ("user_name", str),
@@ -478,7 +336,7 @@ class GDUser:
         55: ("demons_breakdown", "comma_int_list"),
         56: ("classic_levels", "comma_int_list"),
         57: ("platformer_levels", "comma_int_list"),
-        67: ("follower_count", int)
+        67: ("follower_count", int),
     }
 
     user_name: str
@@ -536,98 +394,13 @@ class GDUser:
             setattr(self, attr, None)
 
     @classmethod
-    def from_gdbrowser(cls, payload: dict[str, Any]) -> "GDUser":
-        """Build a user record from GDBrowser's /api/profile JSON.
-
-        That endpoint answers for both a username and an account id, so it
-        replaces the two boomlings calls (getGJUsers20 -> getGJUserInfo20)
-        with a single request when the official server is unreachable.
-        """
-
-        def _int(key: str, default: int = 0) -> int:
-            value = payload.get(key)
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return default
-
-        def _int_from(block: Any, key: str) -> int:
-            if not isinstance(block, dict):
-                return 0
-            try:
-                return int(block.get(key) or 0)
-            except (TypeError, ValueError):
-                return 0
-
-        def _bucket(key: str, names: tuple[str, ...]) -> list[int]:
-            block = payload.get(key)
-            if not isinstance(block, dict):
-                return [0] * len(names)
-            return [_int_from(block, name) for name in names]
-
-        classic_demons_block = payload.get("classicDemonsCompleted")
-        classic_demons = _bucket(
-            "classicDemonsCompleted", ("easy", "medium", "hard", "insane", "extreme")
-        )
-        platformer_demons = _bucket(
-            "platformerDemonsCompleted",
-            ("easy", "medium", "hard", "insane", "extreme"),
-        )
-        weekly = _int_from(classic_demons_block, "weekly")
-        gauntlet = _int_from(classic_demons_block, "gauntlet")
-
-        instance = cls()
-        instance.user_name = str(payload.get("username") or "")
-        instance.user_id = _int("playerID")
-        instance.account_id = _int("accountID")
-        instance.stars = _int("stars")
-        instance.demons_count = _int("demons")
-        instance.moons = _int("moons")
-        instance.ranking = _int("rank") or None
-        instance.global_rank = _int("rank")
-        instance.creator_points = _int("cp")
-        instance.diamonds = _int("diamonds")
-        instance.user_coins = _int("userCoins")
-        instance.secret_coins = _int("coins")
-        instance.follower_count = _int("followers")
-        instance.youtube = payload.get("youtube") or None
-        instance.twitter = payload.get("twitter") or None
-        instance.twitch = payload.get("twitch") or None
-        instance.icon_id = _int("icon")
-        instance.acc_icon = _int("cube")
-        instance.acc_ship = _int("ship")
-        instance.acc_ball = _int("ball")
-        instance.acc_bird = _int("ufo")
-        instance.acc_dart = _int("wave")
-        instance.acc_robot = _int("robot")
-        instance.acc_spider = _int("spider")
-        instance.acc_swing = _int("swing")
-        instance.acc_jetpack = _int("jetpack")
-        instance.color = _int("col1")
-        instance.color2 = _int("col2")
-        instance.color3 = _int("colG")
-        instance.acc_glow = 1 if payload.get("glow") else 0
-        instance.icon_type = 0
-        instance.is_registered = True
-        instance.classic_levels = _bucket(
-            "classicLevelsCompleted",
-            ("auto", "easy", "normal", "hard", "harder", "insane", "daily", "gauntlet"),
-        )
-        instance.platformer_levels = _bucket(
-            "platformerLevelsCompleted",
-            ("auto", "easy", "normal", "hard", "harder", "insane"),
-        )
-        instance.demons_breakdown = [
-            *classic_demons,
-            *platformer_demons,
-            weekly,
-            gauntlet,
-        ]
-        return instance
+    def from_gdbrowser(cls, payload: dict[str, Any]) -> GDUser:
+        """Build a user record from GDBrowser's ``/api/profile`` JSON."""
+        return gdbrowserapi.user_from_payload(payload)
 
     @classmethod
-    def from_server_response(cls, response: str) -> "GDUser":
-        """Parse a single user server response string into a GDUser."""
+    def from_server_response(cls, response: str) -> GDUser:
+        """Parse a single boomlings user response string into a GDUser."""
         instance = cls()
         pairs = parse_server_key_value_pairs(response)
         for key, (attr, typ) in cls.FIELD_MAP.items():
@@ -642,6 +415,7 @@ class GDUser:
     def to_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
 
+
 class GDSongInfo:
     id: int
     name: str
@@ -653,11 +427,8 @@ class GDSongInfo:
     downloads: int | None
     usage_detail: list | None
 
-    #: Every attribute above, reset to None by __init__. An unknown song id makes
-    #: GD answer "-1", which parse_song_object turns into None, so from_dict()
-    #: builds the instance without touching any field. Without this reset the
-    #: result would have no attributes at all and `song.name` would raise
-    #: AttributeError instead of reporting "not found".
+    # Reset every field to None on construction so "-1" (not found) still
+    # yields an object whose attributes can be read without AttributeError.
     FIELDS: Final = (
         "id",
         "name",
@@ -675,7 +446,7 @@ class GDSongInfo:
             setattr(self, attr, None)
 
     @classmethod
-    def from_dict(cls, song_dict: dict[str, Any] | None) -> "GDSongInfo":
+    def from_dict(cls, song_dict: dict[str, Any] | None) -> GDSongInfo:
         ret = cls()
         if not song_dict:
             return ret
@@ -687,7 +458,7 @@ class GDSongInfo:
         return ret
 
     @classmethod
-    def from_server_response(cls, response: str) -> "GDSongInfo":
+    def from_server_response(cls, response: str) -> GDSongInfo:
         """Parse a single getGJSongInfo response string into a GDSongInfo."""
         instance = cls()
         song_dict = parse_song_object(response)
@@ -697,87 +468,11 @@ class GDSongInfo:
         return self.__dict__.copy()
 
 
-def parse_song_object(song_str: str) -> dict[str, Any] | None:
-    tokens = song_str.split("~|~")
-    song_data = {}
-    needed = {
-        1: "id",
-        2: "name",
-        3: "artist_id",
-        4: "artist_name",
-        5: "size",
-        10: "link",
-    }
-    try:
-        i = 0
-        while i < len(tokens) - 1:
-            key_str = tokens[i]
-            value_str = tokens[i + 1]
-            try:
-                key = int(key_str)
-            except ValueError:
-                i += 1  # 跳过无法解析的部分
-                continue
-            if key in needed:
-                attr = needed[key]
-                if key in {1, 3}:
-                    song_data[attr] = int(value_str) if value_str else 0
-                elif key == 5:
-                    song_data[attr] = float(value_str) if value_str else 0.0
-                elif key == 10:
-                    song_data[attr] = unquote(value_str) if value_str else ""
-                else:
-                    song_data[attr] = value_str
-            i += 2
-    except Exception as e:
-        logger.warning("Song parse failed: {}", e)
-        return None
-    return song_data if "id" in song_data else None
-
-
-def _parse_user_response(
-    response: str,
-    *,
-    endpoint: str,
-    require_account_id: bool = False,
-) -> GDUser | None:
-    """Parse a user response and reject incomplete or malformed payloads."""
-    if not isinstance(response, str):
-        logger.error("[gdapi] {} 返回了非文本响应", endpoint)
-        return None
-
-    payload = response.split("#", 1)[0].strip()
-    if not payload or payload == "-1":
-        return None
-
-    try:
-        user = GDUser.from_server_response(payload)
-    except (TypeError, ValueError, IndexError) as e:
-        logger.error("[gdapi] {} 响应解析失败: {}", endpoint, e)
-        return None
-
-    # A response without these fields is usually an HTML/error body or a
-    # truncated GD response, not a usable user record.
-    if (
-        not isinstance(user.user_name, str)
-        or not user.user_name
-        or not isinstance(user.user_id, int)
-        or (require_account_id and not isinstance(user.account_id, int))
-    ):
-        logger.error("[gdapi] {} 返回了不完整的用户信息", endpoint)
-        return None
-    return user
-
-
 @dataclass
 class SearchPage:
-    """一次 getGJLevels21 请求的结果，带上响应里的分页信息。
+    """One getGJLevels21 result page together with its pagination footer."""
 
-    分页信息来自响应的第 4 段（`total:offset:pagesize`），
-    以前 search_levels 把这段直接丢掉了。
-    """
-
-    levels: list["GDLevel"] = field(default_factory=list)
+    levels: list[GDLevel] = field(default_factory=list)
     total: int = 0
     offset: int = 0
     page_size: int = GD_PAGE_SIZE
@@ -785,10 +480,7 @@ class SearchPage:
 
     @property
     def total_is_capped(self) -> bool:
-        """total 是不是封顶值。
-
-        是的话说明服务器没给真实条数，别拿它去算总页数或者显示「共 N 条」。
-        """
+        """True when Boomlings capped total at 9999 instead of a real count."""
         return self.total >= GD_TOTAL_CAP
 
     @property
@@ -796,345 +488,24 @@ class SearchPage:
         return not self.levels
 
 
-def search_levels_page(
-    query: str | None = None,
-    page: int = 0,
-    *,
-    diff: str | int | None = None,
-    demon_filter: int | None = None,
-    star: bool | None = None,
-    raise_on_request_error: bool = False,
-) -> SearchPage:
-    """和 search_levels 一样，但把分页信息一起返回。
-
-    没有结果（服务器返回 -1）时返回一个空的 SearchPage，不抛异常 ——
-    翻页翻过头和搜不到东西，服务器给的都是 -1。
-
-    ``raise_on_request_error=True`` 把「请求重试耗尽」抛成 GDAPIUnavailable，
-    让翻页会话能区分「服务器说这页是空的」和「这次没连上」。不区分的话，
-    一次短暂的网络故障会被缓存成最后一页，用户看到的提示是「已经到底了」。
-    """
-    return _search_levels(
-        query=query,
-        page=page,
-        diff=diff,
-        demon_filter=demon_filter,
-        star=star,
-        raise_on_request_error=raise_on_request_error,
-    )
-
-
-def _search_levels(
-    query: str | None = None,
-    page: int = 0,
-    *,
-    diff: str | int | None = None,
-    demon_filter: int | None = None,
-    star: bool | None = None,
-    raise_on_request_error: bool = False,
-) -> SearchPage:
-    """One getGJLevels21 request, including its pagination block."""
-    url = "http://www.boomlings.com/database/getGJLevels21.php"
-    headers = {"User-Agent": USER_AGENT}
-
-    data = {
-        "secret": "Wmfd2893gb7",
-        "gameVersion": 22,
-        "binaryVersion": 42,
-        "type": 0,
-        "page": page,
-        "gdw": 0,
-    }
-    if query is not None:
-        data["str"] = query
-    if star is not None:
-        data["star"] = "1" if star else "0"
-    if diff is not None:
-        data["diff"] = diff
-    if demon_filter is not None:
-        data["demonFilter"] = demon_filter
-
-    try:
-        resp = http_request(
-            "POST",
-            url,
-            data=data,
-            headers=headers,
-            timeout=GD_TIMEOUT,
-            policy=GD_RETRY_POLICY,
-            allow_retry=True,
-        )
-    except httpx.HTTPError as e:
-        logger.error(f"[gdapi] search request exhausted: {e}")
-        if raise_on_request_error:
-            raise GDAPIUnavailable(
-                "Geometry Dash level service is temporarily unavailable"
-            ) from e
-        return SearchPage(page=page)
-    text = resp.text.strip()
-    # -1 有两种意思：搜不到东西，或者页码翻过头了。这里都当成空页返回，
-    # 由调用方结合当前页码去区分。
-    if text == "-1":
-        return SearchPage(page=page)
-
-    # 分割响应：关卡#作者#歌曲#分页信息#hash
-    parts = text.split("#")
-    if len(parts) < 4:
-        raise ValueError(f"响应格式不正确: {text}")
-
-    levels_raw = parts[0]
-    creators_raw = parts[1] if len(parts) > 1 else ""
-    songs_raw = parts[2] if len(parts) > 2 else ""
-
-    # --- 分页信息：total:offset:pagesize ---
-    total, offset, page_size = 0, page * GD_PAGE_SIZE, GD_PAGE_SIZE
-    page_info = parts[3].split(":")
-    if len(page_info) >= 3:
-        try:
-            total, offset, page_size = (int(x) for x in page_info[:3])
-        except ValueError:
-            logger.warning(f"分页信息解析失败，按默认值处理: {parts[3]!r}")
-
-    # --- 关卡列表 ---
-    level_strs = [s for s in levels_raw.split("|") if s.strip()]
-    levels = [GDLevel.from_server_response(s) for s in level_strs]
-
-    # --- 创作者解析，使用 player_id 准确匹配 ---
-    creator_map: dict[int, str] = {}
-    if creators_raw:
-        for entry in creators_raw.split("|"):
-            if not entry.strip():
-                continue
-            parts_c = entry.split(":")
-            if len(parts_c) >= 2:
-                try:
-                    uid = int(parts_c[0])
-                    uname = parts_c[1]
-                    creator_map[uid] = uname
-                except ValueError:
-                    continue
-    for level in levels:
-        pid = level.player_id
-        if pid is not None and pid in creator_map:
-            level.creator_name = creator_map[pid]
-
-    # --- 歌曲解析 ---
-    song_entries = songs_raw.split("~:~") if songs_raw else []
-    song_dict: dict[int, dict] = {}
-    for s in song_entries:
-        if not s.strip():
-            continue
-        info = parse_song_object(s)
-        if info:
-            song_dict[info["id"]] = info
-
-    # 关联歌曲信息，优先 custom song，否则使用官方歌曲显示
-    for level in levels:
-        logger.debug(
-            "Level {} (ID:{}) official_song={} custom_song_id={}",
-            level.level_name,
-            level.level_id,
-            level.official_song,
-            level.custom_song_id,
-        )
-
-        if level.custom_song_id and level.custom_song_id in song_dict:
-            level.song_info = song_dict[level.custom_song_id]
-        else:
-            level.song_info = None
-            if level.custom_song_id:
-                logger.debug(
-                    "关卡 {} (ID:{}) 的 custom_song_id={} 未在歌曲列表中找到",
-                    level.level_name,
-                    level.level_id,
-                    level.custom_song_id,
-                )
-
-    return SearchPage(
-        levels=levels,
-        total=total,
-        offset=offset,
-        page_size=page_size or GD_PAGE_SIZE,
-        page=page,
-    )
-
-
-def get_user_info(
-    user_id: int
-) -> GDUser | None:
-    url = "http://www.boomlings.com/database/getGJUserInfo20.php"
-    headers = {"User-Agent": USER_AGENT}
-
-    data = {
-        "secret": "Wmfd2893gb7",
-        "targetAccountID": str(user_id)
-    }
-    try:
-        resp = http_request(
-            "POST",
-            url,
-            data=data,
-            headers=headers,
-            timeout=GD_TIMEOUT,
-            policy=GD_RETRY_POLICY,
-            allow_retry=True,
-        )
-    except httpx.HTTPError as e:
-        logger.error(f"[gdapi] get_user_info({user_id}) 请求失败: {e}")
-        return None
-    text = resp.text.strip()
-    logger.info(f"get_user_info({user_id}): {text}")
-    _raise_if_blocked(text, f"get_user_info({user_id})")
-    return _parse_user_response(text, endpoint=f"get_user_info({user_id})")
-
-def search_user(
-    name: str
-) -> GDUser | None:
-    url = "http://www.boomlings.com/database/getGJUsers20.php"
-    headers = {"User-Agent": USER_AGENT}
-
-    data = {
-        "secret": "Wmfd2893gb7",
-        "str": name
-    }
-    try:
-        resp = http_request(
-            "POST",
-            url,
-            data=data,
-            headers=headers,
-            timeout=GD_TIMEOUT,
-            policy=GD_RETRY_POLICY,
-            allow_retry=True,
-        )
-    except httpx.HTTPError as e:
-        logger.error(f"[gdapi] search_user({name}) 请求失败: {e}")
-        return None
-    text = resp.text.strip()
-    logger.info(f"search_user({name}): {text}")
-    _raise_if_blocked(text, f"search_user({name})")
-    return _parse_user_response(
-        text,
-        endpoint=f"search_user({name})",
-        require_account_id=True,
-    )
-
-def get_song_usage(
-    song_id: int
-) -> tuple[int,int,int,list[list[int]]|None] | None:
-    """Fetch the per-difficulty usage counts of one Newgrounds song.
-
-    Returns None when the request fails or the payload cannot be parsed: GD
-    answers "-1" for a song it has no usage data for, and a malformed body must
-    not take the caller down with it. On success the tuple is
-    (level_count, rated_count, downloads, grid), the grid being 5 rarities x
-    7 difficulties.
-    """
-    url = "http://www.boomlings.com/database/getGJSongUsage.php"
-    headers = {"User-Agent": USER_AGENT}
-
-    data = {
-        "secret": "Wmfd2893gb7",
-        "songID": song_id
-    }
-    try:
-        resp = http_request(
-            "POST",
-            url,
-            data=data,
-            headers=headers,
-            timeout=GD_TIMEOUT,
-            policy=GD_RETRY_POLICY,
-            allow_retry=True,
-        )
-    except httpx.HTTPError as e:
-        logger.error(f"[gdapi] get_song_usage({song_id}) 请求失败: {e}")
-        return None
-    text = resp.text.strip()
-    logger.info(f"get_song_usage({song_id}): {text}")
-    #schema: level,rated,download#usageinfo
-    main, _, usage_str = text.strip().partition('#')
-    try:
-        level_count_str, rated_count_str, downloads_str = main.split(',')
-        level_count = int(level_count_str)
-        rated_count = int(rated_count_str)
-        downloads = int(downloads_str)
-    except ValueError:
-        logger.warning("[gdapi] get_song_usage({}) 汇总段解析失败: {!r}", song_id, main)
-        return None
-
-    # 动态创建二维数组，初始值为 0
-    usage = [[0] * 7 for _ in range(5)]
-
-    if usage_str:
-        for part in usage_str.split('|'):
-            part = part.strip()
-            if not part:
-                continue
-
-            try:
-                i, j, value = map(int, part.split(':'))
-                usage[i][j] = value
-            except (ValueError, IndexError):
-                logger.warning("[gdapi] get_song_usage({}) 格子解析失败: {!r}", song_id, part)
-                return None
-
-    return level_count, rated_count, downloads, usage
-
-
-def get_song_info(
-    song_id: int
-) -> GDSongInfo | None:
-    url = "http://www.boomlings.com/database/getGJSongInfo.php"
-    headers = {"User-Agent": USER_AGENT}
-
-    data = {
-        "secret": "Wmfd2893gb7",
-        "songID": str(song_id)
-    }
-    try:
-        resp = http_request(
-            "POST",
-            url,
-            data=data,
-            headers=headers,
-            timeout=GD_TIMEOUT,
-            policy=GD_RETRY_POLICY,
-            allow_retry=True,
-        )
-    except httpx.HTTPError as e:
-        logger.error(f"[gdapi] get_song_info({song_id}) 请求失败: {e}")
-        return None
-    text = resp.text.strip()
-    logger.info(f"get_song_info({song_id}): {text}")
-    ret = GDSongInfo.from_server_response(text)
-    song_usage = get_song_usage(song_id)
-    if song_usage is not None:
-        ret.level_count, ret.rated_count, ret.downloads, ret.usage_detail = song_usage
-    return ret
-
-
-def search_levels_by_name(name: str, page: int = 0) -> list[GDLevel]:
-    """按名称搜索，返回 GDLevel 列表。"""
-    return _search_levels(query=name, page=page).levels
-
-
 OFFICIAL_LEVELS = {
-    1:GDLevel.from_server_response("1:1:2:Clubstep:3:VGhpcyBpcyB0aGUgZmlyc3Qgb2ZmaWNpYWwgZGVtb24gYW5kIG15IGZpcnN0IGRlbW9uIGFuZCBJIGhhdmUgdG8gY29uc3RydWN0IGEgZmFrZSBsZXZlbCBkYXRhIGZvciB0aGlzIHByb2dyYW0gdG8gcmVhZCB0byBwcmV2ZW50IGV2ZXJ5dGhpbmcgdG8gZ28gd3Jvbmc=:12:13:15:3:17:1:18:10:43:1:"),
-    2:GDLevel.from_server_response("1:2:2:Theory of everything 2:3:VGhpcyBpcyB0aGUgc2Vjb25kIGFuZCBtb3N0IGZvcmdldGFibGUgb2ZmaWNpYWwgZGVtb24gYW5kIEkgaGF2ZSB0byBjb25zdHJ1Y3QgYSBmYWtlIGxldmVsIGRhdGEgZm9yIHRoaXMgcHJvZ3JhbSB0byByZWFkIHRvIHByZXZlbnQgZXZlcnl0aGluZyB0byBnbyB3cm9uZw==:12:17:15:3:17:1:18:10:43:1:"),
-    3:GDLevel.from_server_response("1:3:2:Deadlocked:3:VGhpcyBpcyB0aGUgdGhpcmQgYW5kIGZpbmFsIG9mZmljaWFsIGRlbW9uIGFuZCBJIGhhdmUgdG8gY29uc3RydWN0IGEgZmFrZSBsZXZlbCBkYXRhIGZvciB0aGlzIHByb2dyYW0gdG8gcmVhZCB0byBwcmV2ZW50IGV2ZXJ5dGhpbmcgdG8gZ28gd3Jvbmc=:12:19:15:3:17:1:18:10:43:1:"),
+    1: GDLevel.from_server_response(
+        "1:1:2:Clubstep:3:VGhpcyBpcyB0aGUgZmlyc3Qgb2ZmaWNpYWwgZGVtb24gYW5kIG15IGZpcnN0IGRlbW9uIGFuZCBJIGhhdmUgdG8gY29uc3RydWN0IGEgZmFrZSBsZXZlbCBkYXRhIGZvciB0aGlzIHByb2dyYW0gdG8gcmVhZCB0byBwcmV2ZW50IGV2ZXJ5dGhpbmcgdG8gZ28gd3Jvbmc=:12:13:15:3:17:1:18:10:43:1:"
+    ),
+    2: GDLevel.from_server_response(
+        "1:2:2:Theory of everything 2:3:VGhpcyBpcyB0aGUgc2Vjb25kIGFuZCBtb3N0IGZvcmdldGFibGUgb2ZmaWNpYWwgZGVtb24gYW5kIEkgaGF2ZSB0byBjb25zdHJ1Y3QgYSBmYWtlIGxldmVsIGRhdGEgZm9yIHRoaXMgcHJvZ3JhbSB0byByZWFkIHRvIHByZXZlbnQgZXZlcnl0aGluZyB0byBnbyB3cm9uZw==:12:17:15:3:17:1:18:10:43:1:"
+    ),
+    3: GDLevel.from_server_response(
+        "1:3:2:Deadlocked:3:VGhpcyBpcyB0aGUgdGhpcmQgYW5kIGZpbmFsIG9mZmljaWFsIGRlbW9uIGFuZCBJIGhhdmUgdG8gY29uc3RydWN0IGEgZmFrZSBsZXZlbCBkYXRhIGZvciB0aGlzIHByb2dyYW0gdG8gcmVhZCB0byBwcmV2ZW50IGV2ZXJ5dGhpbmcgdG8gZ28gd3Jvbmc=:12:19:15:3:17:1:18:10:43:1:"
+    ),
 }
 
-# Official levels that GDDL does not carry. They have no GD level id of their
-# own, so they are addressed by a negative synthetic id: -4 is the fourth
-# official level this bot knows about (see also platbatch.ID_FIX, which maps
-# the platdiff cell "Main Level" onto it). The record is hand-built because
-# boomlings has no row for the level; length 5 is the platformer marker, so the
-# card renders the moon icon, and 7 stars is the "moons" count the chart lists.
+# Synthetic handle for The Secret Hollow (platformer official level, no GD id).
 OFFICIAL_LEVELS[-4] = GDLevel.from_server_response(
     "1:-4:2:The Secret Hollow:3:VGhlIGxhc3QgbGV2ZWwgb2YgdG93ZXIsIGZlYXR1cmVzIGEgbm90IHdlbGwgcmVjZWl2ZWQgYm9zc2ZpZ2h0IGF0IHRoZSBlbmQu:15:5:17:0:18:7:"
 )
 OFFICIAL_LEVELS[-4].creator_name = "RobTop"
+
 
 def _store_level_cache(level: GDLevel) -> None:
     """Persist a complete record so a later outage has something to render."""
@@ -1157,25 +528,13 @@ def _load_level_cache(level_id: int) -> GDLevel | None:
     return level
 
 
-def _level_from_gdbrowser(level_id: int) -> GDLevel | None:
+def _level_from_gdbrowser(level_id: int, *, reason: str = "") -> GDLevel | None:
     """Last-resort level record from the GDBrowser mirror."""
-    payload = gdbrowserapi.fetch_level_payload(level_id)
-    if payload is None:
-        return None
-    level = GDLevel.from_gdbrowser(payload)
-    if level.level_id != level_id:
-        # GDBrowser answered with a different level; treating it as a match
-        # would render someone else's card under the requested id.
-        logger.warning(
-            f"[gdapi] GDBrowser 返回的 id 不匹配: 期望 {level_id}, 实际 {level.level_id}"
-        )
-        return None
-    logger.info(f"[gdapi] level {level_id} 使用 GDBrowser 兜底")
-    return level
+    return gdbrowserapi.fetch_level(level_id, reason=reason)
 
 
 def get_level_by_id(level_id: int) -> GDLevel | None:
-    """通过关卡 ID 获取单个关卡对象。"""
+    """Fetch a single level by id: official table -> boomlings -> GDBrowser -> cache."""
     if level_id in OFFICIAL_LEVELS:
         return OFFICIAL_LEVELS[level_id]
     try:
@@ -1184,10 +543,9 @@ def get_level_by_id(level_id: int) -> GDLevel | None:
             raise_on_request_error=True,
         )
     except (GDAPIUnavailable, ValueError) as exc:
-        # A Cloudflare block page also lands here: it has no "#" separators,
-        # so the parser raises ValueError before any level is built.
-        logger.warning(f"[gdapi] level {level_id} 官方接口失败，尝试 GDBrowser: {exc}")
-        level = _level_from_gdbrowser(level_id)
+        # Cloudflare block pages also land here: they lack "#" separators and
+        # trigger ValueError before any level is parsed.
+        level = _level_from_gdbrowser(level_id, reason=f"boomlings 失败: {exc}")
         if level is None:
             level = _load_level_cache(level_id)
         else:
@@ -1199,29 +557,67 @@ def get_level_by_id(level_id: int) -> GDLevel | None:
         return level
     return None
 
-def _user_from_gdbrowser(user_name: str) -> GDUser | None:
-    payload = gdbrowserapi.fetch_profile_payload(user_name)
-    if payload is None:
-        return None
-    logger.info(f"[gdapi] user {user_name} 使用 GDBrowser 兜底")
-    return GDUser.from_gdbrowser(payload)
+
+def _user_from_gdbrowser(user_name: str, *, reason: str = "") -> GDUser | None:
+    return gdbrowserapi.fetch_user(user_name, reason=reason)
 
 
 def get_user_by_name(user_name: str) -> GDUser | None:
-    """通过用户名获取单个用户对象。
-
-    GDBrowser's profile endpoint returns everything the card needs in one
-    request, so it covers both boomlings calls when the official server is
-    unreachable. A 1005 block used to surface as an error to the caller; with
-    the fallback in place it just becomes a slower answer.
-    """
+    """Fetch a single user by name: boomlings (search + info) -> GDBrowser."""
     try:
         search_result = search_user(user_name)
     except GDAPIBlocked as exc:
-        logger.warning(f"[gdapi] search_user({user_name}) 被拦截，尝试 GDBrowser: {exc}")
-        return _user_from_gdbrowser(user_name)
-    if search_result is not None and search_result.account_id is not None:
+        return _user_from_gdbrowser(
+            user_name, reason=f"boomlings search_user 被拦截: {exc}"
+        )
+    if search_result is None or search_result.account_id is None:
+        return _user_from_gdbrowser(
+            user_name, reason="boomlings search_user 未返回有效用户"
+        )
+    try:
         info = get_user_info(search_result.account_id)
-        if info is not None:
-            return info
-    return _user_from_gdbrowser(user_name)
+    except GDAPIBlocked as exc:
+        return _user_from_gdbrowser(
+            user_name,
+            reason=f"boomlings get_user_info({search_result.account_id}) 被拦截: {exc}",
+        )
+    if info is not None:
+        return info
+    return _user_from_gdbrowser(
+        user_name,
+        reason=f"boomlings get_user_info({search_result.account_id}) 未返回结果",
+    )
+
+
+__all__ = [
+    "DEMON_STARS",
+    "GD_PAGE_SIZE",
+    "GD_RETRIES",
+    "GD_RETRY_BACKOFF",
+    "GD_RETRY_POLICY",
+    "GD_TIMEOUT",
+    "GD_TOTAL_CAP",
+    "LENGTH_PLAT",
+    "OFFICIAL_LEVELS",
+    "OFFICIAL_SONG_MAP",
+    "USER_AGENT",
+    "GDAPIBlocked",
+    "GDAPIUnavailable",
+    "GDLevel",
+    "GDSongInfo",
+    "GDUser",
+    "SearchPage",
+    "boomlings",
+    "cache",
+    "gdbrowserapi",
+    "get_level_by_id",
+    "get_song_info",
+    "get_song_usage",
+    "get_user_by_name",
+    "get_user_info",
+    "parse_server_key_value_pairs",
+    "parse_song_object",
+    "search_levels_by_name",
+    "search_levels_page",
+    "search_user",
+]
