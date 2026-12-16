@@ -1939,3 +1939,124 @@ class TestEnjoymentZero:
         rendered = await self._render(monkeypatch, gddl)
 
         assert "0/0(2p)" in rendered["line2"]
+
+
+class TestCardLayoutAndCaching:
+    """Verify card width constraints, local compositing, and asset caches."""
+
+    def test_card_stays_clear_of_thumbnail_even_with_long_text_and_four_icons(
+        self, tmp_path: Path
+    ) -> None:
+        wide_icon = tmp_path / "wide_icon.png"
+        Image.new("RGBA", (120, 40), (255, 0, 0, 255)).save(wide_icon)
+
+        data = draw.LevelRenderData(
+            title_text="P.Diff",
+            line1="13 - TERRIFYING EXTRA LONG TIER",
+            line2="Tier: 25.12/28.34(2p) Enjoyment: 9.99",
+            tier_icon_path=wide_icon,
+            skill_icons=[wide_icon, wide_icon, wide_icon],
+        )
+        canvas = _blank_canvas()
+        result = draw._draw_card(canvas, data)
+
+        # Pixels in the thumbnail region (left of thumb right edge + spacing)
+        # must remain untouched (fully transparent) after drawing the card.
+        panel = draw._panel_rect()
+        thumb_right = panel[0] + draw.PANEL_PAD + draw.THUMB_W
+        thumb_region = result.crop((0, 0, thumb_right, draw.CANVAS_H))
+        assert thumb_region.getbbox() is None
+
+        # And pixels inside the card region must actually be drawn.
+        card_region = result.crop((thumb_right, 0, panel[2], panel[3]))
+        assert card_region.getbbox() is not None
+
+    def test_fit_card_line_font_shrinks_only_when_text_exceeds_width(self) -> None:
+        canvas = _blank_canvas()
+        d = ImageDraw.Draw(canvas)
+        font_path = draw.RES_DIR / "PUSAB.TTF"
+
+        short_font = draw._fit_card_line_font(d, font_path, ("Tier: 20", "Enj: 8"), 300)
+        long_font = draw._fit_card_line_font(
+            d,
+            font_path,
+            ("Tier: 25.12/28.34(2p) VERY LONG", "Enj: 10.00/9.50(2p)"),
+            260,
+        )
+        assert short_font.size == draw.CARD_LINE_FONT_SIZE
+        assert draw.CARD_LINE_MIN_FONT_SIZE <= long_font.size < draw.CARD_LINE_FONT_SIZE
+
+    def test_icon_and_featured_fx_caches_avoid_reopening_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        icon_path = tmp_path / "cached_icon.png"
+        fx_path = tmp_path / "cached_fx.png"
+        Image.new("RGBA", (40, 40), (0, 200, 0, 255)).save(icon_path)
+        Image.new("RGBA", (100, 100), (255, 215, 0, 180)).save(fx_path)
+
+        draw._load_icon_at_height.cache_clear()
+        draw._load_scaled_rgba.cache_clear()
+        draw._load_static_rgba.cache_clear()
+
+        opened: list[Path] = []
+        real_open = Image.open
+
+        def _counting_open(fp: Any, *args: Any, **kwargs: Any) -> Any:
+            if isinstance(fp, Path):
+                opened.append(fp)
+            return real_open(fp, *args, **kwargs)
+
+        monkeypatch.setattr(draw.Image, "open", _counting_open)
+
+        card_data = draw.LevelRenderData(
+            tier_icon_path=icon_path,
+            skill_icons=[icon_path],
+            featured_fx_path=fx_path,
+            diff_icon_path=icon_path,
+        )
+        draw._draw_card(_blank_canvas(), card_data)
+        draw._draw_card(_blank_canvas(), card_data)
+        draw._draw_main_panel(_blank_canvas(), card_data)
+        draw._draw_main_panel(_blank_canvas(), card_data)
+
+        # Each asset is opened at most once per cache helper across repeated renders.
+        assert opened.count(fx_path) == 1
+        assert opened.count(icon_path) <= 2
+
+    def test_masks_and_thumbnail_shadow_are_cached(self) -> None:
+        size = (draw.CANVAS_W, draw.CANVAS_H)
+        m1 = draw._rounded_mask(size, draw._panel_rect(), draw.PANEL_RADIUS)
+        m2 = draw._rounded_mask(size, draw._panel_rect(), draw.PANEL_RADIUS)
+        assert m1 is m2
+
+        s1, pad1 = draw._thumbnail_shadow_tile()
+        s2, pad2 = draw._thumbnail_shadow_tile()
+        assert s1 is s2
+        assert pad1 == pad2
+
+    def test_derived_badge_shifts_down_when_title_and_badge_exceed_inner_width(
+        self,
+    ) -> None:
+        short_data = draw.LevelRenderData(
+            level_line="Short",
+            derived_suffix="(Deathless)",
+            derived_difficulty="13 - TERRIFYING",
+        )
+        # Choose a title wide enough that title_w + card_w > panel_inner_w (852)
+        # while the title itself stays clear of the far-right probe box.
+        long_data = draw.LevelRenderData(
+            level_line="Platformer Level Name",
+            derived_suffix="(Deathless)",
+            derived_difficulty="13 - TERRIFYING",
+        )
+        short_img = draw._draw_main_panel(_blank_canvas(), short_data)
+        long_img = draw._draw_main_panel(_blank_canvas(), long_data)
+
+        # Inspect the right edge where the derived badge sits: for the long title
+        # the badge shifts down by title_h, so the top strip above the title stays
+        # clear at the far right edge.
+        panel = draw._panel_rect()
+        top_y = panel[1] + draw.PANEL_PAD - 16
+        probe_box = (panel[2] - draw.PANEL_PAD - 20, top_y, panel[2] - draw.PANEL_PAD, top_y + 10)
+        assert short_img.crop(probe_box).getbbox() is not None
+        assert long_img.crop(probe_box).getbbox() is None
