@@ -3973,6 +3973,27 @@ class TestIconGlowColor:
         )
 
 
+class TestIconRenderCache:
+    """plist 解析和图集 PNG 解码走 lru_cache，且复用缓存图集不会互相污染。"""
+
+    def test_plist_and_atlas_are_cached_across_renders(self) -> None:
+        iconrender._load_plist.cache_clear()
+        iconrender._load_atlas_image.cache_clear()
+
+        first = iconrender.get_icon_from_cols("player", 1, 3, 12, False)
+        second = iconrender.get_icon_from_cols("player", 1, 3, 12, False)
+        recolored = iconrender.get_icon_from_cols("player", 1, 9, 15, True)
+
+        plist_info = iconrender._load_plist.cache_info()
+        atlas_info = iconrender._load_atlas_image.cache_info()
+        assert plist_info.misses == 1
+        assert plist_info.hits == 2
+        assert atlas_info.misses == 1
+        assert atlas_info.hits == 2
+        assert _same_image(first, second)
+        assert not _same_image(first, recolored)
+
+
 def sheet_size(rows: int) -> tuple[int, int]:
     """按 icons 的几何常量算出 rows 行时画布该有多大。"""
     return (

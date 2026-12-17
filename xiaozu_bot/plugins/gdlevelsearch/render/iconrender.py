@@ -17,6 +17,7 @@ import math
 import plistlib
 import re
 import zipfile
+from functools import lru_cache
 
 from PIL import Image, ImageColor
 
@@ -184,14 +185,20 @@ def _read_entry(name: str) -> bytes:
         raise FileNotFoundError(f"{name} is not in {ICONS_ZIP.name}") from None
 
 
-def _load_plist(plist_file):
+@lru_cache(maxsize=64)
+def _load_plist(plist_file: str):
     return plistlib.loads(_read_entry(plist_file))
+
+
+@lru_cache(maxsize=64)
+def _load_atlas_image(png_name: str) -> Image.Image:
+    return Image.open(io.BytesIO(_read_entry(png_name))).convert("RGBA")
 
 
 def _load_atlas(data):
     # textureFileName looks like "icons/player_01-uhd.png"; archive entries are flat.
     png_name = data["metadata"]["textureFileName"].removeprefix("icons/")
-    return Image.open(io.BytesIO(_read_entry(png_name))).convert("RGBA")
+    return _load_atlas_image(png_name)
 
 
 # ---------- 图层合成 ----------
