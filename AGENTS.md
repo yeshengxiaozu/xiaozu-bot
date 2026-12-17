@@ -8,7 +8,9 @@ OneBot V11 和 QQ 适配器，并从 `pyproject.toml` 加载 `xiaozu_bot/plugins
 主要目录：
 
 - `xiaozu_bot/plugins/`：机器人插件。`gdlevelsearch` 包含 Geometry Dash 数据源、
-  搜索、渲染和更新器；其他目录提供 AI、TTS、猜图、抓图、人品和娱乐命令。
+  搜索、渲染和更新器（GD 社区术语、官方关 ID 约定与各数据源定位见
+  `xiaozu_bot/plugins/gdlevelsearch/DOMAIN.md`）；其他目录提供 AI、TTS、猜图、
+  抓图、人品和娱乐命令。
 - `xiaozu_bot/utils/`：适配器兼容层和基于 JSON 的持久化存储。
 - `scripts/`：不依赖 QQ 连接的本地检查、GD 数据更新和旧 Redis 数据迁移脚本。
 - `tests/`：使用 NoneBot `~none` driver 的单元测试和测试替身。
