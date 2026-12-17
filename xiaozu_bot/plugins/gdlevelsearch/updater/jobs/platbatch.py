@@ -1,6 +1,11 @@
+"""合并 TPL、Pemon List、platdiff 三路榜单数据并生成 plat_combined.json。"""
+
+from __future__ import annotations
+
 import json
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,15 +27,15 @@ except ImportError:
 #   negative -- an official level, which has no GD level id of its own
 #   positive -- a real GD level id
 ID_FIX = {
-    #标记错误的id手动修复
+    # 标记错误的id手动修复
     "112363390": "112603907",
-    #无效关卡id统一处理为0，最后由 batch_process 丢掉
+    # 无效关卡id统一处理为0，最后由 batch_process 丢掉
     "104683046": "0",
     "127566338": "0",
     "Pending Removal": "0",
-    #还没出的占位行：id / creator / tags 三列都是 "---"
+    # 还没出的占位行：id / creator / tags 三列都是 "---"
     "---": "0",
-    #官方关：没有实体 id，用负数表示（-4 = 官方关第 4 关）。
+    # 官方关：没有实体 id，用负数表示（-4 = 官方关第 4 关）。
     # 卡片会直接用 plat 数据渲染，不会去 boomlings 查这个 id。
     "Main Level": "-4",
 }
@@ -54,9 +59,11 @@ def _id_number(value: object) -> int | None:
     number = int(text)
     return number if number != 0 else None
 
+
 @dataclass
 class PlatLevel:
     """平台难度关卡数据类"""
+
     name: str
     id: str | None = None
     tier: str | None = None
@@ -68,26 +75,50 @@ class PlatLevel:
     video: str | None = None
     weight: str | None = None
     section: str | None = None
-    # platdata_tier: Optional[str] = None 重复词条无须保存
     derived_from: str | None = None  # 如果是附属词条，指向主词条的名称
     derived_levels: list[str] = field(default_factory=list)  # 这个词条的所有附属词条
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            'name': self.name,
-            'id': self.id,
-            'tier': self.tier,
-            'tpl': self.tpl,
-            'pemonlist': self.pemonlist,
-            'creator': self.creator,
-            'tags': self.tags,
-            'enjoyment': self.enjoyment,
-            'video': self.video,
-            'weight': self.weight,
-            'section': self.section,
-            'derived_from': self.derived_from,
-            'derived_levels': self.derived_levels,
+            "name": self.name,
+            "id": self.id,
+            "tier": self.tier,
+            "tpl": self.tpl,
+            "pemonlist": self.pemonlist,
+            "creator": self.creator,
+            "tags": self.tags,
+            "enjoyment": self.enjoyment,
+            "video": self.video,
+            "weight": self.weight,
+            "section": self.section,
+            "derived_from": self.derived_from,
+            "derived_levels": self.derived_levels,
         }
+
+
+def _load_json_source(filename: str, default: Any) -> Any:
+    """从 staged/published 读取上游 JSON，缺失时记 warning 并回退到 default。"""
+    try:
+        with staged_or_published(filename).open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        logger.warning(f"[PLATBATCH] {filename} not found, skip")
+        return default
+
+
+def _normalize_id(raw_id: Any) -> str | None:
+    """把 None / 空串 / 纯空白统一归一化为 None，其余返回去空白后的字符串。"""
+    text = str(raw_id).strip() if raw_id is not None else ""
+    return text or None
+
+
+def _normalize_tags(raw_tags: Any) -> list[str]:
+    """把逗号分隔字符串或列表统一规整为非空标签列表。"""
+    if isinstance(raw_tags, str):
+        return [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
+    if isinstance(raw_tags, list):
+        return [str(tag).strip() for tag in raw_tags if str(tag).strip()]
+    return []
 
 
 def _index_by_id(raw: object, label: str) -> dict[str, dict]:
@@ -97,17 +128,84 @@ def _index_by_id(raw: object, label: str) -> dict[str, dict]:
         for item in raw.values():
             if not isinstance(item, dict):
                 continue
-            level_id = item.get("id")
             # An empty string is a missing id, not the key "". Indexing it
             # would make every id-less row overwrite the previous one.
-            key = str(level_id).strip() if level_id is not None else ""
+            key = _normalize_id(item.get("id"))
             if key:
                 by_id[key] = item
     logger.info(f"[PLATBATCH] loaded {len(by_id)} {label} levels")
     return by_id
 
 
-def extract_base_name(name: str) -> tuple:
+def _build_plat_level(
+    item: dict[str, Any],
+    tpl_by_id: dict[str, dict],
+    pemon_by_id: dict[str, dict],
+) -> tuple[PlatLevel, bool, bool] | None:
+    """从单条 platdiff 记录构建 PlatLevel 并按 ID 挂接 TPL / Pemon 排名。"""
+    name = str(item.get("name", "")).strip()
+    if not name:
+        return None
+
+    # platdiff's parser writes a missing cell as "", so an "absent" id can
+    # arrive as "", "   " or None. Normalizing all of them to None keeps
+    # id-less variants from colliding on the "" key.
+    level_id = _normalize_id(item.get("id"))
+    level = PlatLevel(
+        name=name,
+        id=level_id,
+        tier=item.get("tier"),
+        creator=item.get("creator"),
+        tags=_normalize_tags(item.get("tags")),
+        enjoyment=item.get("enjoyment"),
+        video=item.get("video"),
+    )
+
+    tpl_matched = False
+    pemon_matched = False
+    if level_id is not None:
+        tpl_item = tpl_by_id.get(level_id)
+        if tpl_item is not None:
+            if tpl_item.get("position") is not None:
+                level.tpl = str(tpl_item["position"])
+            tpl_matched = True
+
+        pemon_item = pemon_by_id.get(level_id)
+        if pemon_item is not None:
+            if pemon_item.get("position") is not None:
+                level.pemonlist = str(pemon_item["position"])
+            pemon_matched = True
+
+    return level, tpl_matched, pemon_matched
+
+
+def _store_no_id_level(merged_by_id: dict[str, PlatLevel], level: PlatLevel) -> None:
+    """把无 ID 词条写入临时槽位，避免多个无 ID 词条互相覆盖。"""
+    base_key = f"__no_id__:{level.name}"
+    key = base_key
+    suffix = 2
+    while key in merged_by_id:
+        key = f"{base_key}:{suffix}"
+        suffix += 1
+    merged_by_id[key] = level
+
+
+def _dedupe_by_name(levels: Iterable[PlatLevel]) -> dict[str, PlatLevel]:
+    """按关卡名收敛：同名冲突时绝不让无有效 ID 的行覆盖已有有效 ID 的行。"""
+    merged: dict[str, PlatLevel] = {}
+    for level in levels:
+        existing = merged.get(level.name)
+        if existing is not None:
+            logger.warning(
+                f"[PLATBATCH] duplicate level name: {level.name!r}, ID={level.id}"
+            )
+            if _id_number(existing.id) is not None and _id_number(level.id) is None:
+                continue
+        merged[level.name] = level
+    return merged
+
+
+def extract_base_name(name: str) -> tuple[str, str | None]:
     """
     提取基础名称和附属词条
     例如：
@@ -116,112 +214,37 @@ def extract_base_name(name: str) -> tuple:
     - "Normal Level" -> ("Normal Level", None)
     返回：(base_name, suffix)
     """
-    if '(' in name and ')' in name:
-        parts = name.rsplit('(', 1)
+    if "(" in name and ")" in name:
+        parts = name.rsplit("(", 1)
         if len(parts) == 2:
             base = parts[0].strip()
-            suffix = parts[1].rstrip(')').strip()
-            if base and suffix:  # 两部分都不能为空
+            suffix = parts[1].rstrip(")").strip()
+            if base and suffix:
                 return base, suffix
     return name, None
 
 
 def merge_plat_data() -> dict[str, PlatLevel]:
+    """合并来自 TPL、Pemon List、platdiff 的数据。
+
+    platdiff 是最终关卡全集；TPL / Pemon List 通过 level ID 为其补充榜单排名。
+    platdiff 中没有 id 的派生词条（如 "Null (Deathless)"）也会保留，后续由
+    process_derived_levels() 从主词条继承 ID。
     """
-    合并来自 TPL、Pemon List、platdiff 的数据。
-
-    platdiff 是最终关卡全集。
-    TPL / Pemon List 通过 level ID 为 platdiff 中的关卡
-    补充对应榜单排名。
-
-    数据来源：
-
-    tpl.json:
-        id       -> 匹配 level.id
-        name     -> 备用名称
-        position -> level.tpl
-
-    pemonlist.json:
-        id       -> 匹配 level.id
-        name     -> 备用名称
-        position -> level.pemonlist
-
-    platdiff.json:
-        id        -> level.id
-        name      -> level.name
-        tier      -> level.tier
-        creator   -> level.creator
-        tags      -> level.tags
-        enjoyment -> level.enjoyment
-        video     -> level.video
-
-    注意：
-        platdiff 中没有 id 的词条也必须保留。
-        例如 "Null (Deathless)" 这类派生词条可能没有自己的 ID，
-        后续由 process_derived_levels() 从主词条继承 ID。
-    """
-
-    # =========================================================
-    # 1. 加载 TPL
-    # =========================================================
-
-    logger.info("[PLATBATCH] loading tpl...")
-
-    try:
-        with staged_or_published("tpl.json").open(
-            "r",
-            encoding="utf-8",
-        ) as f:
-            tpl_raw = json.load(f)
-    except FileNotFoundError:
-        logger.warning("[PLATBATCH] tpl.json not found, skip")
-        tpl_raw = {}
-
-    # =========================================================
-    # 2. 加载 Pemon List
-    # =========================================================
-
-    logger.info("[PLATBATCH] loading pemonlist...")
-
-    try:
-        with staged_or_published("pemonlist.json").open(
-            "r",
-            encoding="utf-8",
-        ) as f:
-            pemonlist_raw = json.load(f)
-    except FileNotFoundError:
-        logger.warning("[PLATBATCH] pemonlist.json not found, skip")
-        pemonlist_raw = {}
-
-    # =========================================================
-    # 3. 加载 platdiff
-    # =========================================================
-
-    logger.info("[PLATBATCH] loading platdiff...")
-
-    try:
-        with staged_or_published("platdiff.json").open(
-            "r",
-            encoding="utf-8",
-        ) as f:
-            platdiff_raw = json.load(f).get("entries", [])
-    except FileNotFoundError:
-        logger.warning("[PLATBATCH] platdiff.json not found, skip")
-        platdiff_raw = []
-
-    # =========================================================
-    # 4. 建立 TPL ID 索引
-    # =========================================================
+    logger.info("[PLATBATCH] loading tpl, pemonlist and platdiff...")
+    tpl_raw = _load_json_source("tpl.json", {})
+    pemonlist_raw = _load_json_source("pemonlist.json", {})
+    platdiff_payload = _load_json_source("platdiff.json", {})
+    platdiff_raw = (
+        platdiff_payload.get("entries", [])
+        if isinstance(platdiff_payload, dict)
+        else []
+    )
 
     tpl_by_id = _index_by_id(tpl_raw, "TPL")
     pemon_by_id = _index_by_id(pemonlist_raw, "Pemon")
 
-    # =========================================================
-    # 6. 以 platdiff 为全集
-    # =========================================================
-
     merged_by_id: dict[str, PlatLevel] = {}
-
     tpl_matched = 0
     pemon_matched = 0
     no_id_count = 0
@@ -229,154 +252,28 @@ def merge_plat_data() -> dict[str, PlatLevel]:
     for item in platdiff_raw:
         if not isinstance(item, dict):
             continue
-
-        # platdiff's parser writes a missing cell as "", so an "absent" id can
-        # arrive as "", "   " or None. Only None used to count as absent, and
-        # every empty-id variant then landed on the same "" key below, where
-        # all but the last one were lost before they could inherit a real id.
-        raw_id = item.get("id")
-        level_id = str(raw_id).strip() if raw_id is not None else ""
-        level_id = level_id or None
-        name = str(item.get("name", "")).strip()
-
-        if not name:
+        built = _build_plat_level(item, tpl_by_id, pemon_by_id)
+        if built is None:
             continue
+        level, matched_tpl, matched_pemon = built
+        tpl_matched += int(matched_tpl)
+        pemon_matched += int(matched_pemon)
 
-        # -----------------------------------------------------
-        # 基础数据来自 platdiff
-        # -----------------------------------------------------
-
-        level = PlatLevel(
-            name=name,
-            id=level_id,
-        )
-
-        # Tier
-        level.tier = item.get("tier")
-
-        # Creator
-        level.creator = item.get("creator")
-
-        # Tags
-        if "tags" in item:
-            tags = item.get("tags")
-
-            if isinstance(tags, str):
-                tags = tags.strip()
-
-                if tags:
-                    level.tags = [
-                        tag.strip()
-                        for tag in tags.split(",")
-                        if tag.strip()
-                    ]
-                else:
-                    level.tags = []
-
-            elif isinstance(tags, list):
-                level.tags = [
-                    str(tag).strip()
-                    for tag in tags
-                    if str(tag).strip()
-                ]
-
-        # Enjoyment
-        level.enjoyment = item.get("enjoyment")
-
-        # Video
-        level.video = item.get("video")
-
-        # -----------------------------------------------------
-        # 有 ID：匹配 TPL / Pemon
-        # -----------------------------------------------------
-
-        if level_id is not None:
-            level_id = str(level_id)
-
-            # TPL
-            tpl_item = tpl_by_id.get(level_id)
-
-            if tpl_item is not None:
-                if tpl_item.get("position") is not None:
-                    level.tpl = str(tpl_item["position"])
-
-                tpl_matched += 1
-
-            # Pemon List
-            pemon_item = pemon_by_id.get(level_id)
-
-            if pemon_item is not None:
-                if pemon_item.get("position") is not None:
-                    level.pemonlist = str(
-                        pemon_item["position"]
-                    )
-
-                pemon_matched += 1
-
-            merged_by_id[level_id] = level
-
-        # -----------------------------------------------------
-        # 没有 ID：仍然保留
-        #
-        # 典型情况：
-        #     Null (Deathless)
-        #
-        # 后续 process_derived_levels() 会从主词条
-        # 继承 ID。
-        # -----------------------------------------------------
-
+        if level.id is not None:
+            merged_by_id[level.id] = level
         else:
             no_id_count += 1
+            _store_no_id_level(merged_by_id, level)
 
-            # ID 缺失时不能使用 None 作为唯一 key，
-            # 否则多个无 ID 词条会互相覆盖。
-            #
-            # 使用 name 构造一个内部临时 key。
-            temporary_key = f"__no_id__:{name}"
-
-            # 极端情况下同名无 ID 条目仍然避免覆盖
-            if temporary_key in merged_by_id:
-                suffix = 2
-
-                while f"{temporary_key}:{suffix}" in merged_by_id:
-                    suffix += 1
-
-                temporary_key = f"{temporary_key}:{suffix}"
-
-            merged_by_id[temporary_key] = level
-
-    logger.info(
-        f"[PLATBATCH] platdiff levels: {len(merged_by_id)}"
-    )
-
+    logger.info(f"[PLATBATCH] platdiff levels: {len(merged_by_id)}")
     logger.info(
         f"[PLATBATCH] TPL matched: {tpl_matched}, "
         f"Pemon matched: {pemon_matched}, "
         f"no-id entries: {no_id_count}"
     )
 
-    # =========================================================
-    # 7. 最终转换为 name -> PlatLevel
-    # =========================================================
+    return _dedupe_by_name(merged_by_id.values())
 
-    merged: dict[str, PlatLevel] = {}
-
-    for level in merged_by_id.values():
-        existing = merged.get(level.name)
-        if existing is not None:
-            logger.warning(
-                f"[PLATBATCH] duplicate level name: "
-                f"{level.name!r}, ID={level.id}"
-            )
-            # A duplicate row is usually the same level listed twice, once with
-            # its id filled in and once without. Never let the id-less copy hide
-            # the one that can actually be looked up; otherwise last one wins.
-            if _id_number(existing.id) is not None and _id_number(level.id) is None:
-                continue
-
-        merged[level.name] = level
-
-    return merged
 
 def load_level_name_index() -> dict[str, str]:
     """Map lowercased level name to a real GD id from the GDDL snapshot.
@@ -467,24 +364,18 @@ def process_derived_levels(merged: dict[str, PlatLevel]) -> dict[str, PlatLevel]
     3. 从主词条复制 id 到附属词条
     4. 在主词条中添加对附属词条的引用
     """
-    # 先识别所有的附属词条
-    derived_records: list[tuple] = []  # (derived_name, base_name)
-
     for name in list(merged.keys()):
         base_name, suffix = extract_base_name(name)
+        if not (suffix and base_name in merged):
+            continue
 
-        if suffix and base_name in merged:
-            # 这是一个附属词条，且找到了对应的主词条
-            derived_records.append((name, base_name))
-            merged[name].derived_from = base_name
-
-            # 从主词条复制 id
-            if merged[base_name].id:
-                merged[name].id = merged[base_name].id
-
-            # 在主词条中添加对附属词条的引用
-            if name not in merged[base_name].derived_levels:
-                merged[base_name].derived_levels.append(name)
+        base_level = merged[base_name]
+        derived_level = merged[name]
+        derived_level.derived_from = base_name
+        if base_level.id:
+            derived_level.id = base_level.id
+        if name not in base_level.derived_levels:
+            base_level.derived_levels.append(name)
 
     return merged
 
@@ -494,72 +385,60 @@ def clean_level_data(level: PlatLevel) -> None:
     清理数据中的无效值：
     1. TPL 和 Pemonlist 中的 "-" 转为 None
     2. 从 Tags 中移除占位符 "---"，但保持为列表（即使为空）
-    3. 确认关卡内容是否在ID_FIX中，若在其中则替换
+    3. 确认关卡内容是否在 ID_FIX 中，若在其中则替换
     """
-    # 清理 TPL
     if level.tpl == "-":
         level.tpl = None
-
-    # 清理 Pemonlist
     if level.pemonlist == "-":
         level.pemonlist = None
-
-    # 清理 Tags：移除占位符 "---"，但保持为列表类型（空列表也保留）
     if level.tags:
         level.tags = [tag for tag in level.tags if tag != "---"]
-
     if level.id in ID_FIX:
         level.id = ID_FIX[level.id]
 
 
-def batch_process():
-    """
-    主函数：合并数据并处理附属词条
-
-    The runner schedules this job only when all three upstreams wrote fresh
-    staging files. A partial input set must never be merged or published.
-    """
-
-    # 合并数据
-    merged = merge_plat_data()
-    logger.info(f"[PLATBATCH] merged: {len(merged)} levels")
-
-    # 处理附属词条
-    merged = process_derived_levels(merged)
-
-    # 主词条不在榜单里的派生词条（id 列写的是 See "X"），按名字去 GDDL 快照兜底
-    resolved = resolve_see_id_references(merged)
-
-    # 统计附属词条
-    derived_count = sum(1 for level in merged.values() if level.derived_from)
-    base_count = sum(1 for level in merged.values() if level.derived_levels)
-
-    logger.info(f"[PLATBATCH] linked {derived_count} levels to {base_count} base levels")
-    logger.info(f"[PLATBATCH] resolved {resolved} See-pointer ids")
-
-    # 清理数据
-    for level in merged.values():
-        clean_level_data(level)
-
-    # 只发布带可用 id 的条目：0（不存在）、空、以及仍然是指针或占位文本的
-    # 条目，在搜索和出图里都取不到任何东西，留着只会污染快照。
+def _filter_publishable(merged: dict[str, PlatLevel]) -> dict[str, PlatLevel]:
+    """只保留带可用 ID（非 0 整数）的条目，丢弃占位符与未解析指针。"""
     publishable: dict[str, PlatLevel] = {}
     for name, level in merged.items():
         if _id_number(level.id) is None:
             logger.warning(f"[PLATBATCH] drop {name}: unusable id {level.id!r}")
             continue
         publishable[name] = level
-    merged = publishable
+    return publishable
 
-    # 保存结果
+
+def batch_process() -> dict[str, PlatLevel]:
+    """主函数：合并数据、关联附属词条、清理并写出 staged/plat_combined.json。
+
+    The runner schedules this job only when all three upstreams wrote fresh
+    staging files. A partial input set must never be merged or published.
+    """
+    merged = merge_plat_data()
+    logger.info(f"[PLATBATCH] merged: {len(merged)} levels")
+
+    merged = process_derived_levels(merged)
+    resolved = resolve_see_id_references(merged)
+
+    derived_count = sum(1 for level in merged.values() if level.derived_from)
+    base_count = sum(1 for level in merged.values() if level.derived_levels)
+    logger.info(f"[PLATBATCH] linked {derived_count} levels to {base_count} base levels")
+    logger.info(f"[PLATBATCH] resolved {resolved} See-pointer ids")
+
+    for level in merged.values():
+        clean_level_data(level)
+
+    merged = _filter_publishable(merged)
+
     output_data = {
         "timestamp": time.time(),
-        "levels": [level.to_dict() for level in sorted(merged.values(), key=lambda x: x.name)]
+        "levels": [
+            level.to_dict()
+            for level in sorted(merged.values(), key=lambda x: x.name)
+        ],
     }
-
     output_path = staged("plat_combined.json")
     write_json_atomic(output_path, output_data, indent=4)
-
     logger.info(f"[PLATBATCH] saved to {output_path}")
 
     return merged
