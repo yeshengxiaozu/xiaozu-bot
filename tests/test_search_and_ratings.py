@@ -2697,3 +2697,88 @@ class TestFailureMessagesDoNotLeak:
         assert "upstream" not in text.lower()
         assert "secret" not in text.lower()
 
+
+# ==========================================================================
+# SessionStore 单元测试
+# ==========================================================================
+class TestSessionStore:
+    def test_publish_rejects_superseded_or_dropped_generation(self) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.commands.session import SessionStore
+
+        store: SessionStore[str] = SessionStore()
+        armed: list[str] = []
+
+        g1 = store.begin("k")
+        g2 = store.begin("k")
+
+        assert store.is_latest("k", g1) is False
+        assert store.is_latest("k", g2) is True
+        assert (
+            store.publish(
+                "k",
+                g1,
+                "old",
+                None,  # type: ignore[arg-type]
+                None,  # type: ignore[arg-type]
+                lambda *a: armed.append("old"),
+            )
+            is False
+        )
+        assert "k" not in store.sessions
+        assert armed == []
+
+        assert (
+            store.publish(
+                "k",
+                g2,
+                "new",
+                None,  # type: ignore[arg-type]
+                None,  # type: ignore[arg-type]
+                lambda *a: armed.append("new"),
+            )
+            is True
+        )
+        assert store.sessions["k"] == "new"
+        assert armed == ["new"]
+
+        store.drop("k")
+        assert store.is_latest("k", g2) is False
+        assert "k" not in store.sessions
+
+    async def test_arm_timeout_cancels_previous_and_expire_notifies(
+        self, fake_bot: Any, make_group_event: Any
+    ) -> None:
+        from tests.conftest import sent_texts
+        from xiaozu_bot.plugins.gdlevelsearch.commands.session import SessionStore
+
+        store: SessionStore[str] = SessionStore()
+        event = make_group_event("x")
+        g1 = store.begin("k")
+
+        async def clear_slow(bot: Any, ev: Any, key: str) -> None:
+            await store.expire(bot, ev, key, 30.0, "slow")
+
+        async def clear_fast(bot: Any, ev: Any, key: str) -> None:
+            await store.expire(bot, ev, key, 0.01, "fast")
+
+        store.publish(
+            "k",
+            g1,
+            "val",
+            fake_bot,
+            event,
+            lambda b, e, k: store.arm_timeout(b, e, k, clear_slow),
+        )
+        first_task = store.timeouts["k"]
+
+        second_task = store.arm_timeout(fake_bot, event, "k", clear_fast)
+        await asyncio.sleep(0)
+        assert first_task.cancelled()
+        assert store.timeouts["k"] is second_task
+
+        await asyncio.sleep(0.05)
+        assert "k" not in store.sessions
+        assert "k" not in store.timeouts
+        assert store.is_latest("k", g1) is False
+        assert sent_texts(fake_bot) == ["fast"]
+

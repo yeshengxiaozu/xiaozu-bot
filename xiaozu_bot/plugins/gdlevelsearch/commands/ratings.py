@@ -5,8 +5,6 @@
 """
 
 import asyncio
-import itertools
-from contextlib import suppress
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -27,6 +25,7 @@ from xiaozu_bot.utils.gd_args import (
 
 from ..api.gddlapi import GDDL_SUBMISSION_LIMIT, Gddl, Submission, SubmissionPage
 from ..services.search import _clear_all_sessions
+from .session import SessionStore
 
 SESSION_TIMEOUT = 120
 
@@ -316,39 +315,13 @@ def start_session(text: str) -> tuple[RatingsSession | None, str]:
 
 gdratings = on_command("gdratings")
 
-ratings_sessions: dict[str, RatingsSession] = {}
-ratings_timeouts: dict[str, asyncio.Task] = {}
-
-# Two *gdratings messages from the same session run concurrently (on_command
-# does not block events). A slow lookup used to publish over the newer session
-# when it returned, replacing the newer timeout task with one nobody could
-# cancel. Same scheme as commands/search.py: every claim on a slot gets a
-# generation, and only the newest claim may publish.
-_session_generations: dict[str, int] = {}
-_generation_seq = itertools.count(1)
-
-
-def _begin_session(session_id: str) -> int:
-    """Claim the next generation of session_id and return it."""
-    generation = next(_generation_seq)
-    _session_generations[session_id] = generation
-    return generation
-
-
-def _is_latest_session(session_id: str, generation: int) -> bool:
-    """True while generation is still the newest claim on the key."""
-    return _session_generations.get(session_id) == generation
+_sessions: SessionStore[RatingsSession] = SessionStore()
+ratings_sessions = _sessions.sessions
+ratings_timeouts = _sessions.timeouts
 
 
 def _drop_ratings(session_id: str) -> None:
-    # Supersede the slot before dropping it so a handler still in flight cannot
-    # republish a session the user already finished. Popping (not bumping) also
-    # keeps the registry from growing per key.
-    _session_generations.pop(session_id, None)
-    ratings_sessions.pop(session_id, None)
-    task = ratings_timeouts.pop(session_id, None)
-    if task:
-        task.cancel()
+    _sessions.drop(session_id)
 
 
 def has_ratings(event: Event) -> bool:
@@ -362,27 +335,13 @@ gdratingsselect = on_message(Rule(has_ratings), priority=1, block=False)
 
 
 async def clear_ratings(bot: Bot, event: Event, session_id: str) -> None:
-    await asyncio.sleep(SESSION_TIMEOUT)
-    # Only the task still registered for this slot may clear it. A newer
-    # session may own the slot by now; popping unconditionally used to delete
-    # the live session and send a stray timeout for the old one.
-    if ratings_timeouts.get(session_id) is not asyncio.current_task():
-        return
-    ratings_sessions.pop(session_id, None)
-    ratings_timeouts.pop(session_id, None)
-    _session_generations.pop(session_id, None)
-    with suppress(Exception):
-        await bot.send(event, "评分列表超时，已结束")
+    await _sessions.expire(
+        bot, event, session_id, SESSION_TIMEOUT, "评分列表超时，已结束"
+    )
 
 
 def _arm_ratings_timeout(bot: Bot, event: Event, session_id: str) -> None:
-    old = ratings_timeouts.pop(session_id, None)
-    if old:
-        old.cancel()
-    # Create first, publish second: clear_ratings only acts while it is the
-    # task stored here, so the slot never points at a cancelled predecessor.
-    task = asyncio.create_task(clear_ratings(bot, event, session_id))
-    ratings_timeouts[session_id] = task
+    _sessions.arm_timeout(bot, event, session_id, clear_ratings)
 
 
 @gdratings.handle()
@@ -394,7 +353,7 @@ async def handle_gdratings(
     _clear_all_sessions(event)
     # Claim a generation before the first await: a slower earlier handler that
     # returns later must not publish over this one.
-    generation = _begin_session(session_id)
+    generation = _sessions.begin(session_id)
 
     try:
         session, err = await asyncio.to_thread(
@@ -416,12 +375,11 @@ async def handle_gdratings(
     if session.total_pages <= 1:
         await gdratings.finish(session.render())
 
-    if not _is_latest_session(session_id, generation):
+    if not _sessions.publish(
+        session_id, generation, session, bot, event, _arm_ratings_timeout
+    ):
         logger.debug("[gdratings] 结果已被更新的查询取代，丢弃")
         await gdratings.finish()
-
-    ratings_sessions[session_id] = session
-    _arm_ratings_timeout(bot, event, session_id)
     await gdratings.finish(session.render())
 
 

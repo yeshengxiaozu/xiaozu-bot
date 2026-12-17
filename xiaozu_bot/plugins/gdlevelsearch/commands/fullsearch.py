@@ -5,8 +5,6 @@ scripts/try_search.py 要单独跑会话逻辑时，会先 init `~none` 驱动�
 """
 
 import asyncio
-import itertools
-from contextlib import suppress
 from dataclasses import dataclass, field
 
 from nonebot import logger, on_command, on_message
@@ -39,6 +37,7 @@ from ..api.gdapi import (
     search_levels_page,
 )
 from ..services.search import _clear_all_sessions, send_result
+from .session import SessionStore, parse_choice
 
 # 会话多久没人动就丢掉。原来 gdsearch 是 30 秒，翻页要慢慢看，放宽一点。
 SESSION_TIMEOUT = 120
@@ -279,51 +278,15 @@ gdfullsearch = on_command("gdfullsearch")
 # 按 session_id 存（群里是 group_xxx_yyy，私聊是 private_yyy）。
 # commands/search.py 的 search_cache 按"会话 + 用户"分键（get_user_context_id），
 # 两者都不会让同一个人在两个群里的搜索互相串台。
-fullsearch_sessions: dict[str, FullSearchSession] = {}
-fullsearch_timeouts: dict[str, asyncio.Task] = {}
+_sessions: SessionStore[FullSearchSession] = SessionStore()
+fullsearch_sessions = _sessions.sessions
+fullsearch_timeouts = _sessions.timeouts
 
-# Two *gdfullsearch messages from the same session run concurrently (on_command
-# does not block events). A slow search used to publish over the newer session
-# when it finally returned and, in doing so, replace the newer timeout task
-# with one nobody could cancel. Same scheme as commands/search.py: every claim
-# on a slot gets a generation, and only the newest claim may publish.
-_session_generations: dict[str, int] = {}
-_generation_seq = itertools.count(1)
-
-
-def _begin_session(session_id: str) -> int:
-    """Claim the next generation of session_id and return it."""
-    generation = next(_generation_seq)
-    _session_generations[session_id] = generation
-    return generation
-
-
-def _is_latest_session(session_id: str, generation: int) -> bool:
-    """True while generation is still the newest claim on the key."""
-    return _session_generations.get(session_id) == generation
-
-
-# See commands/search.py: isdigit() accepts "²" (int() raises) and full-width
-# digits (int() accepts those), so the index is checked explicitly.
-MAX_CHOICE_DIGITS = 6
-
-
-def _parse_choice(text: str) -> int | None:
-    """Index typed by the user, or None when it is not a plain ASCII number."""
-    if not (text.isascii() and text.isdigit() and len(text) <= MAX_CHOICE_DIGITS):
-        return None
-    return int(text)
+_parse_choice = parse_choice
 
 
 def _drop_fullsearch(session_id: str) -> None:
-    # Supersede the slot before dropping it so a handler still in flight cannot
-    # republish a session the user already finished. Popping (not bumping) also
-    # keeps the registry from growing per key.
-    _session_generations.pop(session_id, None)
-    fullsearch_sessions.pop(session_id, None)
-    task = fullsearch_timeouts.pop(session_id, None)
-    if task:
-        task.cancel()
+    _sessions.drop(session_id)
 
 
 def has_fullsearch(event: Event) -> bool:
@@ -337,27 +300,13 @@ gdfullsearchselect = on_message(Rule(has_fullsearch), priority=1, block=False)
 
 
 async def clear_fullsearch(bot: Bot, event: Event, session_id: str) -> None:
-    await asyncio.sleep(SESSION_TIMEOUT)
-    # Only the task still registered for this slot may clear it. A newer
-    # session may own the slot by now; popping unconditionally used to delete
-    # the live session and send a stray timeout for the old one.
-    if fullsearch_timeouts.get(session_id) is not asyncio.current_task():
-        return
-    fullsearch_sessions.pop(session_id, None)
-    fullsearch_timeouts.pop(session_id, None)
-    _session_generations.pop(session_id, None)
-    with suppress(Exception):
-        await bot.send(event, "搜索超时，已结束")
+    await _sessions.expire(
+        bot, event, session_id, SESSION_TIMEOUT, "搜索超时，已结束"
+    )
 
 
 def _arm_timeout(bot: Bot, event: Event, session_id: str) -> None:
-    old = fullsearch_timeouts.pop(session_id, None)
-    if old:
-        old.cancel()
-    # Create first, publish second: clear_fullsearch only acts while it is the
-    # task stored here, so the slot never points at a cancelled predecessor.
-    task = asyncio.create_task(clear_fullsearch(bot, event, session_id))
-    fullsearch_timeouts[session_id] = task
+    _sessions.arm_timeout(bot, event, session_id, clear_fullsearch)
 
 
 @gdfullsearch.handle()
@@ -369,7 +318,7 @@ async def handle_gdfullsearch(
     _clear_all_sessions(event)
     # Claim a generation before the first await: a slower earlier handler that
     # returns later must not publish over this one.
-    generation = _begin_session(session_id)
+    generation = _sessions.begin(session_id)
 
     try:
         # 请求和解析都是同步阻塞的，别堵在事件循环上
@@ -395,12 +344,11 @@ async def handle_gdfullsearch(
         await send_result(bot, event, int(only.level_id), only)
         await gdfullsearch.finish()
 
-    if not _is_latest_session(session_id, generation):
+    if not _sessions.publish(
+        session_id, generation, session, bot, event, _arm_timeout
+    ):
         logger.debug("[gdfullsearch] 结果已被更新的搜索取代，丢弃")
         await gdfullsearch.finish()
-
-    fullsearch_sessions[session_id] = session
-    _arm_timeout(bot, event, session_id)
     await gdfullsearch.finish(session.render())
 
 
