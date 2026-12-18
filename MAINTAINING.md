@@ -581,3 +581,15 @@ force push 要传 1.13 GiB，GitHub 每次都在 89% 处回 HTTP 408 掐断**；
 另外，`tests/test_gdsearch_manage.py` 这轮加了 `_isolated_data_dirs` autouse fixture：
 手动补 id 的路径会调 `getmetadata` + `publish()`，不隔离就会读写仓库里真实的榜单快照
 （还能把 `.staging` 里上一轮留下的中间产物提前发布）。
+
+---
+
+## 12. 2026-12-18 性能优化与故障边界
+
+这一轮针对图片 I/O、常驻内存与冗余请求做了收敛，几条非直觉的故障边界记在这里，改相关模块时别踩回去：
+
+- **`guess` 题图与答案图分离**：题目小裁图仍是 `{session}.png`（无损 PNG），揭晓答案的全尺寸画框图改为写出 `{session}_answer.jpg`（JPEG `quality=88`），答题猜中或认输发送后在 `finally` 中一并删除。开题裁图先在后台线程写入独立临时文件 `.{session}.{pid}.{uuid}.crop.png`，私聊替换活跃旧题时先将旧裁图复制为 `.prev`（保留原图不断档，启动清理时若发现活跃题缺失 `.png` 会优先从 `.prev` 恢复），再 `os.replace` 覆盖正式题图。`JsonRedis` 写入仍留在主线程，**不要**把 `r.incr` / `r.batch()` 丢进 `to_thread`（`_batch_depth` 是实例级状态，跨线程共享会串批次）。
+- **`say` 20 分钟空闲卸载与信号量互斥**：每次合成收尾调用 MLX `clear_cache()`；模型空闲满 `MODEL_IDLE_TTL`（1200s）后由事件循环定时器拉起卸载协程，必须先拿 `_TTS_SEMAPHORE` 再在后台线程置空 `_MODEL`、`gc.collect()` 并清缓存——这样超时后仍在后台跑的推理线程和排队中的请求都不会与卸载撞车。提前唤醒时需在释放槽位后按剩余时长重新调度。
+- **缩略图缓存校验与预缩放（`480x270`）**：`api/thumbnail.py` 对远端字节做完整 `Image.open(...).load()` 校验（`/medium` 返回坏字节会继续回退尝试原图 URL），超过卡片槽位 `480x270` 的图片预缩放到 `480x270` WebP（`quality=88`）再原子落盘。读缓存发现损坏时**只记日志并视为 miss，不直接 `unlink`**，避免并发慢读者误删另一请求刚重抓写好的有效文件；`api/cache.py` 用 `os.scandir` 快路径淘汰并在 `read_bytes(..., touch=True)` 上按 1 小时节流刷新 mtime。
+- **GDDL 非恶魔裁剪与 AREDL 空描述负缓存**：`render/draw.py::_should_skip_gddl` 仅对负 ID 及明确正星级非恶魔（`is_demon is False` 且 `0 < stars < 10`，排除 `1/2/3`）跳过 GDDL 远端请求，**不能**把 `stars == 0` 算进去（GDBrowser 缺字段降级或未评级关默认 `stars == 0`），且正 ID 始终保留本地 `gddl_store.get_by_id` 快照兜底。注意在测试 `_fetch_all_data` 时**不要**靠桩函数抛 `AssertionError` 验证“未调用”——`asyncio.gather(..., return_exceptions=True)` 加 `_optional_remote_result` 会吞掉 `Exception` 造成假绿，必须用调用计数断言。`aredlapi.py` 仅在 HTTP 200、`level_id` 为正整数且匹配、`two_player` 为匹配布尔值且显式含 `description` 字段时才缓存空串 `""`，缺 `level_id` 的异常响应按 `_DETAIL_ERROR` 处理以便下次重试。
+- **`iconrender` 懒加载与静态底图缓存**：`icons.zip` 改为首次渲染玩家图标时双检锁按需读入（模块属性 `ICON_ARCHIVE` 通过 `__getattr__` 兼容）；`draw.py::_base_background` 带 `lru_cache`，取出后必须 `.copy()` 再绘制。

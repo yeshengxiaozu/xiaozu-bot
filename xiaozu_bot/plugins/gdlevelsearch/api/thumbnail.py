@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 from dataclasses import dataclass
 
 from nonebot import logger
+from PIL import Image
 
 from ..api.http import RetryPolicy, async_request
 from ..constants import (
@@ -22,6 +24,9 @@ THUMB_RETRIES = HTTP_RETRY_ATTEMPTS
 THUMB_BACKOFF = 0.6
 THUMB_CACHE_KIND = "thumbnails"
 THUMB_CACHE_SUFFIX = ".webp"
+THUMB_CACHE_W = 480
+THUMB_CACHE_H = 270
+THUMB_WEBP_QUALITY = 88
 # levelthumbs serves one object at several sizes, and its failures are per size:
 # Cloudflare answers 530 with "error code: 1033" (origin tunnel down) for
 # /medium and the full-size URL while /small still returns the same screenshot.
@@ -90,8 +95,18 @@ def _is_server_error(status: int | None) -> bool:
     return status is not None and status >= HTTP_SERVER_ERROR
 
 
+def _is_decodable_image(content: bytes) -> bool:
+    """Return True when Pillow can fully decode the payload."""
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+        return True
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
 async def _fetch_thumbnail(thumbnail_id: str) -> bytes | None:
-    """Fetch a thumbnail, degrading to smaller variants when the size is broken.
+    """Fetch a thumbnail, degrading to other variants on HTTP error or bad bytes.
 
     Both the /medium and the full-size URL can answer 5xx while the object
     itself is fine (see ``THUMB_SMALL_VARIANT``). That fallback is deliberately
@@ -103,12 +118,21 @@ async def _fetch_thumbnail(thumbnail_id: str) -> bytes | None:
 
     medium = await _fetch_url(f"{base_url}/medium", headers)
     if medium.content is not None:
-        return medium.content
+        if await asyncio.to_thread(_is_decodable_image, medium.content):
+            return medium.content
+        logger.warning(
+            f"[thumbnail] unreadable /medium payload, retrying full size: {thumbnail_id}"
+        )
 
     logger.info(f"[thumbnail] retrying without /medium: {thumbnail_id}")
     full = await _fetch_url(base_url, headers)
     if full.content is not None:
-        return full.content
+        if await asyncio.to_thread(_is_decodable_image, full.content):
+            return full.content
+        logger.warning(
+            f"[thumbnail] unreadable full-size payload: {thumbnail_id}"
+        )
+        return None
 
     if _is_server_error(medium.status) and _is_server_error(full.status):
         logger.info(
@@ -116,10 +140,80 @@ async def _fetch_thumbnail(thumbnail_id: str) -> bytes | None:
             f"{thumbnail_id}"
         )
         small = await _fetch_url(f"{base_url}/{THUMB_SMALL_VARIANT}", headers)
-        return small.content
+        if small.content is not None and await asyncio.to_thread(
+            _is_decodable_image, small.content
+        ):
+            return small.content
+        return None
     return None
 
-async def fetch_thumbnail(level_id: int|str) -> bytes | None:
+
+def _read_cached_thumbnail(thumbnail_id: str) -> bytes | None:
+    """Read and validate a cached thumbnail, treating corrupt files as misses.
+
+    Avoid unlinking corrupt files here: without a per-key lock across read,
+    decode, and delete, a slow reader could unlink a fresh valid file already
+    written by a concurrent refetch. The refetch overwrites atomically via
+    ``os.replace``.
+    """
+    raw = cache.read_bytes(
+        THUMB_CACHE_KIND, thumbnail_id, THUMB_CACHE_SUFFIX, touch=True
+    )
+    if not raw:
+        return None
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        logger.warning(
+            f"[thumbnail] ignoring unreadable cached thumbnail {thumbnail_id}: {exc}"
+        )
+        return None
+    return raw
+
+
+def _prepare_and_cache_thumbnail(
+    thumbnail_id: str, content: bytes
+) -> bytes | None:
+    """Validate remote bytes, pre-scale oversized thumbnails, and persist."""
+    try:
+        with Image.open(io.BytesIO(content)) as image:
+            image.load()
+            needs_resize = (
+                image.width > THUMB_CACHE_W or image.height > THUMB_CACHE_H
+            )
+            rgba = image.convert("RGBA") if needs_resize else None
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        logger.warning(
+            f"[thumbnail] discarding unreadable remote thumbnail {thumbnail_id}: {exc}"
+        )
+        return None
+
+    prepared = content
+    if rgba is not None:
+        try:
+            resized = rgba.resize(
+                (THUMB_CACHE_W, THUMB_CACHE_H), Image.Resampling.LANCZOS
+            )
+            buffer = io.BytesIO()
+            resized.save(buffer, format="WEBP", quality=THUMB_WEBP_QUALITY)
+            prepared = buffer.getvalue()
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                f"[thumbnail] WebP transcode failed for {thumbnail_id}, "
+                f"using validated original bytes: {exc}"
+            )
+
+    cache.write_bytes(
+        THUMB_CACHE_KIND,
+        thumbnail_id,
+        THUMB_CACHE_SUFFIX,
+        prepared,
+    )
+    return prepared
+
+
+async def fetch_thumbnail(level_id: int | str) -> bytes | None:
     numeric = int(level_id)
     # Official levels are stored with negative ids and have no entry in the
     # thumbnail service, so skip the two doomed requests instead of paying a
@@ -132,23 +226,13 @@ async def fetch_thumbnail(level_id: int|str) -> bytes | None:
     # Thumbnails are effectively immutable: once a level has one it does not
     # change, so a cached copy is served without touching the network. This
     # also makes repeat searches independent of the egress node.
-    cached = await asyncio.to_thread(
-        cache.read_bytes, THUMB_CACHE_KIND, thumbnail_id, THUMB_CACHE_SUFFIX
-    )
-    if cached:
-        await asyncio.to_thread(
-            cache.touch, THUMB_CACHE_KIND, thumbnail_id, THUMB_CACHE_SUFFIX
-        )
+    cached = await asyncio.to_thread(_read_cached_thumbnail, thumbnail_id)
+    if cached is not None:
         return cached
 
     content = await _fetch_thumbnail(thumbnail_id)
     if content is None:
         return None
-    await asyncio.to_thread(
-        cache.write_bytes,
-        THUMB_CACHE_KIND,
-        thumbnail_id,
-        THUMB_CACHE_SUFFIX,
-        content,
+    return await asyncio.to_thread(
+        _prepare_and_cache_thumbnail, thumbnail_id, content
     )
-    return content

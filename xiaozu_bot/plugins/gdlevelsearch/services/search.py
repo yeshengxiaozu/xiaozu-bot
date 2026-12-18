@@ -410,7 +410,7 @@ async def send_result(
     buffer = BytesIO()
     # PNG encoding of a full-size card is another few hundred milliseconds of
     # pure CPU; keep it off the event loop too.
-    await asyncio.to_thread(image.save, buffer, format="PNG")
+    await asyncio.to_thread(image.save, buffer, format="PNG", compress_level=2)
     await send_image(bot, event, buffer)
 
 

@@ -12,7 +12,7 @@ from nonebot import logger
 
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
-from ..constants import HTTP_OK
+from ..constants import HTTP_NOT_FOUND, HTTP_OK
 from ..paths import DATA_DIR as WORK_FOLDER
 from .http import request as http_request
 
@@ -163,11 +163,23 @@ def _fetch_arepl() -> tuple[list[AREDLLevel], list[int]]:
 # the "_2p" suffix. The list feeds no longer carry ``description``, so that
 # field is only available from this endpoint.
 DETAIL_URL = "https://api.aredl.net/v2/api/{list_name}/levels/{level_id}{suffix}"
+_DETAIL_ERROR = object()
+_DETAIL_ABSENT = object()
 
 
-def _fetch_detail_description(
+def _probe_detail_description(
     level_id: int, list_name: str, two_player: bool
-) -> str | None:
+) -> str | object:
+    """Query one detail URL and distinguish confirmed empty from errors/404s.
+
+    Returns:
+    - non-empty ``str``: trimmed description text;
+    - ``""``: confirmed match for ``(level_id, two_player)`` with an explicit
+      null/empty ``description`` field;
+    - ``_DETAIL_ABSENT``: HTTP 404 or rank/UUID path collision;
+    - ``_DETAIL_ERROR``: transient network error, non-200/404, or unexpected
+      schema (callers must not negatively cache this).
+    """
     suffix = "_2p" if two_player else ""
     url = DETAIL_URL.format(
         list_name=list_name, level_id=level_id, suffix=suffix
@@ -181,23 +193,69 @@ def _fetch_detail_description(
         )
     except (httpx.HTTPError, ValueError) as e:
         logger.warning(f"[aredlapi] 详情请求失败 {url}: {e}")
-        return None
+        return _DETAIL_ERROR
+    if response.status_code == HTTP_NOT_FOUND:
+        return _DETAIL_ABSENT
     if response.status_code != HTTP_OK:
-        return None
+        return _DETAIL_ERROR
     try:
         data = response.json()
     except (ValueError, TypeError):
-        return None
+        return _DETAIL_ERROR
     if not isinstance(data, dict):
-        return None
+        return _DETAIL_ERROR
     # A small GD id can collide with a list rank or UUID path segment and
-    # resolve to a different level; only accept the row we asked for.
-    if data.get("level_id") != level_id:
-        return None
-    if bool(data.get("two_player")) != two_player:
-        return None
-    description = data.get("description")
-    return description if isinstance(description, str) and description.strip() else None
+    # resolve to a different level; only accept the row we asked for. Missing
+    # or malformed level_id indicates a broken payload rather than absence.
+    raw_level_id = data.get("level_id")
+    if (
+        isinstance(raw_level_id, bool)
+        or not isinstance(raw_level_id, int)
+        or raw_level_id <= 0
+    ):
+        return _DETAIL_ERROR
+    if raw_level_id != level_id:
+        return _DETAIL_ABSENT
+    raw_two_player = data.get("two_player")
+    if not isinstance(raw_two_player, bool) or raw_two_player != two_player:
+        return _DETAIL_ERROR
+    if "description" not in data:
+        return _DETAIL_ERROR
+    description = data["description"]
+    if description is None:
+        return ""
+    if isinstance(description, str):
+        return description.strip()
+    return _DETAIL_ERROR
+
+
+def _probe_list_description(
+    level_id: int, two_player: bool, list_name: str
+) -> str | object:
+    """Probe solo (and 2P when needed) for one list, keeping transient errors distinct."""
+    variants = (False, True) if two_player else (False,)
+    saw_error = False
+    saw_empty = False
+    for use_two_player in variants:
+        outcome = _probe_detail_description(level_id, list_name, use_two_player)
+        if isinstance(outcome, str) and outcome:
+            return outcome
+        if outcome == "":
+            saw_empty = True
+        elif outcome is _DETAIL_ERROR:
+            saw_error = True
+    if saw_error:
+        return _DETAIL_ERROR
+    if saw_empty:
+        return ""
+    return _DETAIL_ABSENT
+
+
+def _fetch_detail_description(
+    level_id: int, list_name: str, two_player: bool
+) -> str | None:
+    outcome = _probe_detail_description(level_id, list_name, two_player)
+    return outcome if isinstance(outcome, str) else None
 
 
 def fetch_description(
@@ -205,15 +263,11 @@ def fetch_description(
 ) -> str | None:
     """Fetch one level's description from the AREDL detail endpoint.
 
-    A 2P entry tries the solo detail first (same map, suffix-less path) and
-    falls back to the ``_2p`` variant, since a 2P-only level has no solo row.
+    Returns a non-empty string when present, ``""`` when upstream confirmed the
+    level has no description, and ``None`` on 404, ID collision, or errors.
     """
-    variants = (False, True) if two_player else (False,)
-    for use_two_player in variants:
-        description = _fetch_detail_description(level_id, list_name, use_two_player)
-        if description:
-            return description
-    return None
+    outcome = _probe_list_description(level_id, two_player, list_name)
+    return outcome if isinstance(outcome, str) else None
 
 
 def _load_cached_levels(path: Path) -> tuple[list[AREDLLevel], bool, bool]:
@@ -525,19 +579,27 @@ class Aredl:
     def getdescription(level_id: int, two_player: bool = False) -> str | None:
         """Fetch the description on demand from the detail endpoint.
 
-        The list feeds dropped ``description``; rendering asks for it only when
-        the in-memory entry has none yet, so repeated renders reuse the result
-        once the caller stores it on the entry.
+        Returns ``""`` only when all required detail probes succeeded and
+        confirmed the level has no description, so callers can cache ``""``
+        without turning transient failures into permanent blanks.
         """
         with _lock:
             list_name = _level_lists.get(level_id)
         # Ad-hoc entries built outside _publish (tests, partial caches) have
         # no list mapping; try AREDL first and AREPL after that.
         candidates = (list_name,) if list_name else ("aredl", "arepl")
+        saw_error = False
+        saw_empty = False
         for candidate in candidates:
-            description = fetch_description(level_id, two_player, candidate)
-            if description:
-                return description
+            outcome = _probe_list_description(level_id, two_player, candidate)
+            if isinstance(outcome, str) and outcome:
+                return outcome
+            if outcome == "":
+                saw_empty = True
+            elif outcome is _DETAIL_ERROR:
+                saw_error = True
+        if not saw_error and saw_empty:
+            return ""
         return None
 
 # 这里原本自己挂了一个 3 点的 scheduled_job，但它是坏的：赋值的是局部变量，

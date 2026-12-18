@@ -1,6 +1,9 @@
 import asyncio
+import os
 import random
 import shutil
+import uuid
+from contextlib import suppress
 from pathlib import Path
 
 from nonebot import logger, on_command
@@ -22,6 +25,7 @@ from xiaozu_bot.utils.adapter_compat import (
     send_private_for_event,
     send_with_keyboard,
 )
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.json_storage import JsonRedis, plugin_storage
 
 from .config import Config
@@ -40,6 +44,7 @@ TOTAL_RIGHT_KEY = "guess_total_right"
 NOTHING_ANSWER = "NOTHING"
 NOISE_THRESHOLD = 300
 MAX_CROP_RETRIES = 20
+ANSWER_JPEG_QUALITY = 88
 
 r = JsonRedis(plugin_storage(__file__))
 
@@ -350,19 +355,21 @@ def _crop_and_save(
 def _draw_answer_box(
     image_path: Path, position: str | None, out_path: Path
 ) -> None:
-    """在原图上把答案位置框出来存成文件。
+    """Draw the red answer rectangle on the full screenshot and save as JPEG.
 
-    打开的是全尺寸截图，decode + 画框 + 重新编码是几十到几百毫秒的纯 CPU，
-    和 `_crop_and_save` 一样必须丢线程池，否则整个 bot 会卡住。
+    Full-resolution screenshots (e.g. 2560x1440) take ~430 ms and ~3.7 MB as
+    default PNGs, whereas JPEG q=88 takes ~30 ms and ~325 KB. Must run on a
+    worker thread to keep the event loop responsive.
     """
     box = _parse_position(position)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(image_path) as image:
-        if box is not None:
-            ImageDraw.Draw(image).rectangle(
-                box, fill=None, outline="red", width=4
-            )
-        image.save(out_path)
+        rgb = image.convert("RGB")
+    if box is not None:
+        ImageDraw.Draw(rgb).rectangle(
+            box, fill=None, outline="red", width=4
+        )
+    rgb.save(out_path, format="JPEG", quality=ANSWER_JPEG_QUALITY)
 
 
 def _parse_position(position: str | None) -> list[tuple[int, int]] | None:
@@ -403,11 +410,21 @@ def _clear_session(session_id: str) -> None:
         r.hdel(ANSWER_POSITION_KEY, session_id)
 
 
-def _snapshot_picture(picture_path: Path) -> Path | None:
-    """Copy the current question picture aside before a new crop overwrites it.
+def _unlink_quietly(path: Path | None) -> None:
+    """Remove a temporary image file without masking caller exceptions."""
+    if path is None:
+        return
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
 
-    A failed send rolls the answer back, so the picture has to come back with
-    it; otherwise the session keeps the old answer next to the new picture.
+
+def _snapshot_picture(picture_path: Path) -> Path | None:
+    """Copy an active question's small crop before replacing it.
+
+    Keeping ``picture_path`` in place until ``os.replace(staged_crop, ...)``
+    avoids any crash window where the active question has an answer in storage
+    but no crop file on disk. Raises OSError on failure so the caller aborts
+    before overwriting the active question's answer or image.
     """
     if not picture_path.exists():
         return None
@@ -415,18 +432,20 @@ def _snapshot_picture(picture_path: Path) -> Path | None:
     try:
         shutil.copyfile(picture_path, backup)
     except OSError:
-        logger.exception("guess: 备份上一题的图片失败")
-        return None
+        _unlink_quietly(backup)
+        raise
     return backup
 
 
-def _restore_picture(picture_path: Path, backup: Path | None) -> None:
-    """Put the previous picture back, or drop the new one if there was none."""
+def _restore_picture(
+    picture_path: Path, backup: Path | None, *, keep_existing: bool = False
+) -> None:
+    """Restore the previous crop on rollback, or drop an unsent new crop."""
     try:
-        if backup is None:
+        if backup is not None:
+            os.replace(backup, picture_path)
+        elif not keep_existing:
             picture_path.unlink(missing_ok=True)
-        else:
-            backup.replace(picture_path)
     except OSError:
         logger.exception("guess: 恢复上一题的图片失败")
 
@@ -442,21 +461,38 @@ def _discard_picture_backup(backup: Path | None) -> None:
 
 
 def _cleanup_stale_backups() -> int:
-    """Delete orphan *.prev snapshots left behind by a run that died mid-start.
+    """Delete orphan *.prev, *_answer.jpg, and staged crop files on startup.
 
-    A .prev file only exists between the copy in _snapshot_picture and the
-    discard/restore of that same start, so once the process starts no
-    snapshot can belong to a question that is still in use. Every one of
-    them is an orphan. PICTURES_DIR is read through the module global on
-    purpose: tests repoint it and call this function directly.
+    A .prev or staged file only exists during an in-flight start, and an
+    *_answer.jpg file only exists during an in-flight reveal. At process
+    startup none of them can belong to a live handler. PICTURES_DIR is read
+    through the module global so tests can repoint it and call this directly.
     """
     removed = 0
+    if not PICTURES_DIR.exists():
+        return 0
     try:
-        orphans = list(PICTURES_DIR.glob("*.prev"))
+        orphans: list[Path] = []
+        for pattern in ("*.prev", "*_answer.jpg", ".*.crop.png"):
+            orphans.extend(PICTURES_DIR.glob(pattern))
     except OSError:
         logger.exception("guess: 扫描残留图片备份失败")
         return 0
     for path in orphans:
+        if path.name.endswith(".png.prev"):
+            target = path.with_name(path.name[: -len(".prev")])
+            active_answer = r.hget(ANSWER_KEY, target.stem)
+            if (
+                not target.exists()
+                and active_answer is not None
+                and active_answer != NOTHING_ANSWER
+            ):
+                try:
+                    os.replace(path, target)
+                    continue
+                except OSError:
+                    logger.exception("guess: 恢复残留题目图片失败")
+                    continue
         try:
             path.unlink()
             removed += 1
@@ -494,17 +530,30 @@ async def guessstart(
         ANSWER_ORI_KEY: r.hget(ANSWER_ORI_KEY, session_id),
     }
 
-    # 裁图 + 去噪判定是纯 CPU 活：一张 256x256 就是六万多像素，
-    # 每次都要过一遍直方图，最多还要重试 20 次。
-    # 放在事件循环里跑会让整个 bot 卡住，丢线程池。
+    # Render the new crop into a per-attempt staging file first: a crop failure
+    # or cancellation never touches an active question's picture on disk, and
+    # await_thread_completion keeps the worker inside the session lock.
     cropped_path = PICTURES_DIR / f"{session_id}.png"
-    # The new crop overwrites the previous question's picture. Keep a copy so a
-    # failed send can restore the pair (answer, picture) as a whole.
-    picture_backup = _snapshot_picture(cropped_path)
+    staged_crop = (
+        PICTURES_DIR / f".{session_id}.{os.getpid()}.{uuid.uuid4().hex}.crop.png"
+    )
+    has_active_previous = (
+        previous[ANSWER_KEY] is not None
+        and previous[ANSWER_KEY] != NOTHING_ANSWER
+    )
+    picture_backup: Path | None = None
+    picture_replaced = False
     try:
-        left, top, right, bottom = await asyncio.to_thread(
-            _crop_and_save, image_path, crop_width, crop_height, cropped_path
+        left, top, right, bottom = await await_thread_completion(
+            lambda: _crop_and_save(image_path, crop_width, crop_height, staged_crop)
         )
+        # Back up the previous crop only when replacing an active open question
+        # (private chat). Stale leftovers from finished rounds need no backup.
+        if has_active_previous:
+            picture_backup = _snapshot_picture(cropped_path)
+        os.replace(staged_crop, cropped_path)
+        picture_replaced = True
+
         # can_start() only blocks a new question in groups, so a private chat may
         # replace one. Drop the old registration before writing the new one so a
         # later failure can never mix fields of the two questions; the snapshot
@@ -532,8 +581,14 @@ async def guessstart(
         )
     except BaseException:
         _restore_guess_state(session_id, previous)
-        _restore_picture(cropped_path, picture_backup)
+        _restore_picture(
+            cropped_path,
+            picture_backup,
+            keep_existing=has_active_previous and not picture_replaced,
+        )
         raise
+    finally:
+        _unlink_quietly(staged_crop)
     _discard_picture_backup(picture_backup)
 
 
@@ -626,31 +681,32 @@ async def handle_guess_giveup(
         original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
         position = _safe_hget(ANSWER_POSITION_KEY, session_id)
         _clear_session(session_id)
-        if original_path is None:
-            logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
-            await send_with_keyboard(
+        cropped_path = PICTURES_DIR / f"{session_id}.png"
+        answer_path = PICTURES_DIR / f"{session_id}_answer.jpg"
+        try:
+            if original_path is None:
+                logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
+                await send_with_keyboard(
+                    bot,
+                    event,
+                    f"你放弃了！答案是：{answer}。",
+                    keyboard=PLAY_AGAIN_KEYBOARD,
+                )
+                await guess_giveup.finish()
+            await await_thread_completion(
+                lambda: _draw_answer_box(Path(original_path), position, answer_path)
+            )
+            await send_image(
                 bot,
                 event,
-                f"你放弃了！答案是：{answer}。",
+                answer_path,
+                before=f"你放弃了！答案是：{answer}。",
+                at_sender=True,
                 keyboard=PLAY_AGAIN_KEYBOARD,
             )
-            await guess_giveup.finish()
-        cropped_path = PICTURES_DIR / f"{session_id}.png"
-        await asyncio.to_thread(
-            _draw_answer_box,
-            Path(original_path),
-            position,
-            cropped_path,
-        )
-
-        await send_image(
-            bot,
-            event,
-            cropped_path,
-            before=f"你放弃了！答案是：{answer}。",
-            at_sender=True,
-            keyboard=PLAY_AGAIN_KEYBOARD,
-        )
+        finally:
+            _unlink_quietly(answer_path)
+            _unlink_quietly(cropped_path)
         await guess_giveup.finish()
     finally:
         _release_session_lock(session_id, lock)
@@ -712,25 +768,35 @@ async def handle_guess(
         position = _safe_hget(ANSWER_POSITION_KEY, session_id)
         _clear_session(session_id)
         cropped_path = PICTURES_DIR / f"{session_id}.png"
-        if original_path is None:
-            logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
-        else:
-            await asyncio.to_thread(
-                _draw_answer_box,
-                Path(original_path),
-                position,
-                cropped_path,
-            )
-
-        r.incr(TOTAL_RIGHT_KEY)
-        await send_image(
-            bot,
-            event,
-            cropped_path,
-            before=f"你猜对了！答案是：{answer}。",
-            at_sender=True,
-            keyboard=PLAY_AGAIN_KEYBOARD,
-        )
+        answer_path = PICTURES_DIR / f"{session_id}_answer.jpg"
+        try:
+            if original_path is None:
+                logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
+                r.incr(TOTAL_RIGHT_KEY)
+                await send_with_keyboard(
+                    bot,
+                    event,
+                    f"你猜对了！答案是：{answer}。",
+                    keyboard=PLAY_AGAIN_KEYBOARD,
+                )
+            else:
+                await await_thread_completion(
+                    lambda: _draw_answer_box(
+                        Path(original_path), position, answer_path
+                    )
+                )
+                r.incr(TOTAL_RIGHT_KEY)
+                await send_image(
+                    bot,
+                    event,
+                    answer_path,
+                    before=f"你猜对了！答案是：{answer}。",
+                    at_sender=True,
+                    keyboard=PLAY_AGAIN_KEYBOARD,
+                )
+        finally:
+            _unlink_quietly(answer_path)
+            _unlink_quietly(cropped_path)
         await guess.finish()
     finally:
         _release_session_lock(session_id, lock)

@@ -1,13 +1,15 @@
 import asyncio
+import gc
 import os
 import re
 import threading
+import time
 import uuid
 import wave
 from contextlib import suppress
 from pathlib import Path
 
-from nonebot import logger, on_command
+from nonebot import get_driver, logger, on_command
 from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
@@ -20,6 +22,7 @@ from xiaozu_bot.utils.adapter_compat import (
     react,
     send_audio,
 )
+from xiaozu_bot.utils.async_tools import await_thread_completion
 from xiaozu_bot.utils.config import PROHIBITED_GROUPS
 
 from .config import Config
@@ -50,7 +53,11 @@ _TTS_SEMAPHORE = asyncio.Semaphore(1)
 # 而那份迟到的 WAV 没有任何调用方拿到路径，也就没人删得掉。
 TTS_TIMEOUT = 120
 TTS_CHUNK_LENGTH = 200
+MODEL_IDLE_TTL = 20 * 60
 _TTS_BREAKS = re.compile(r"(?<=[。！？.!?；;，,\n ])")
+_last_used: float = 0.0
+_idle_timer: asyncio.TimerHandle | None = None
+_idle_unload_task: asyncio.Task[None] | None = None
 
 
 def split_text(text: str, max_length: int = TTS_CHUNK_LENGTH) -> list[str]:
@@ -71,18 +78,50 @@ def split_text(text: str, max_length: int = TTS_CHUNK_LENGTH) -> list[str]:
     return chunks
 
 
-def get_model():
-    global _MODEL
-    # 双检锁：第一次加载要走网络/磁盘，几秒钟，期间别的线程也会进来。
-    if _MODEL is None:
-        with _MODEL_LOCK:
-            if _MODEL is None:
-                from mlx_audio.tts.utils import load_model
+def _clock() -> float:
+    """High-resolution monotonic clock (avoids 15.6 ms tick steps on Windows)."""
+    return time.perf_counter()
 
-                _MODEL = load_model(
-                    "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
-                )
-    return _MODEL
+
+def _get_tts_semaphore() -> asyncio.Semaphore:
+    """Return the TTS semaphore, rebinding only if a previous test loop closed."""
+    global _TTS_SEMAPHORE
+    bound_loop = getattr(_TTS_SEMAPHORE, "_loop", None)
+    if (
+        bound_loop is not None
+        and bound_loop.is_closed()
+        and not _TTS_SEMAPHORE.locked()
+    ):
+        _TTS_SEMAPHORE = asyncio.Semaphore(1)
+    return _TTS_SEMAPHORE
+
+
+def _clear_mlx_cache() -> None:
+    """Return unused MLX / Metal buffers to unified memory when available."""
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return
+    clear = getattr(mx, "clear_cache", None) or getattr(
+        getattr(mx, "metal", None), "clear_cache", None
+    )
+    if callable(clear):
+        with suppress(Exception):
+            clear()
+
+
+def get_model():
+    global _MODEL, _last_used
+    # 双检锁：第一次加载要走网络/磁盘，几秒钟，期间别的线程也会进来。
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            from mlx_audio.tts.utils import load_model
+
+            _MODEL = load_model(
+                "mlx-community/Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16"
+            )
+        _last_used = _clock()
+        return _MODEL
 
 
 def _generated_path(
@@ -164,6 +203,7 @@ def sync_generate_audio(text: str, instruct: str | None, output_dir: str) -> str
             if part != final_path:
                 with suppress(OSError):
                     part.unlink()
+        _clear_mlx_cache()
 
 
 class _TTSJob:
@@ -206,34 +246,140 @@ class _TTSJob:
 
 def _run_tts_job(job: _TTSJob, text: str, instruct: str | None) -> None:
     """Run one blocking inference and always hand the result to the job."""
+    global _last_used
     try:
         path = sync_generate_audio(text, instruct, os.getcwd())
     except Exception as exc:  # reported to the awaiting coroutine
         job.finish(None, exc)
         return
+    finally:
+        with _MODEL_LOCK:
+            _last_used = _clock()
     job.finish(path, None)
 
 
-def _release_slot(task: "asyncio.Task[None]") -> None:
-    """Free the TTS slot only once the inference really ended.
+def _unload_model_sync() -> bool:
+    """Drop the cached TTS model and reclaim memory on a worker thread."""
+    global _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            return False
+        if _clock() - _last_used < MODEL_IDLE_TTL:
+            return False
+        _MODEL = None
+    gc.collect()
+    _clear_mlx_cache()
+    return True
 
-    Attached as a done callback, not released inline: after a timeout the
-    coroutine returns while the thread is still running, and letting the next
-    request in at that moment is exactly the overlap this semaphore prevents.
-    """
-    _TTS_SEMAPHORE.release()
-    if not task.cancelled() and task.exception() is not None:  # pragma: no cover
-        logger.error("say: 后台推理线程异常退出")
+
+def _schedule_idle_unload(delay: float | None = None) -> None:
+    """Arm or reset the event-loop timer that unloads an idle TTS model."""
+    global _idle_timer
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+        _idle_timer = None
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            return
+        remaining = MODEL_IDLE_TTL - (_clock() - _last_used)
+    raw_wait = remaining if delay is None else delay
+    with suppress(RuntimeError):
+        loop = asyncio.get_running_loop()
+        # Pad by loop clock resolution so Windows 15.6 ms timer quantization
+        # does not wake before _clock() reaches MODEL_IDLE_TTL.
+        resolution = getattr(loop, "_clock_resolution", 0.0) or 0.0
+        wait = max(0.0, raw_wait) + resolution
+        _idle_timer = loop.call_later(wait, _spawn_idle_unload)
+
+
+def _spawn_idle_unload() -> None:
+    """Timer callback: start the async unload task without blocking the loop."""
+    global _idle_timer, _idle_unload_task
+    _idle_timer = None
+    sem = _get_tts_semaphore()
+    if _MODEL is None or sem.locked():
+        return
+    if _idle_unload_task is not None and not _idle_unload_task.done():
+        return
+    _idle_unload_task = asyncio.create_task(_unload_if_idle())
+
+
+async def _unload_if_idle() -> None:
+    """Acquire the TTS slot, recheck idle expiry, and unload off-loop."""
+    global _idle_unload_task
+    sem = _get_tts_semaphore()
+    await sem.acquire()
+    reschedule: float | None = None
+    try:
+        with _MODEL_LOCK:
+            has_model = _MODEL is not None
+            remaining = MODEL_IDLE_TTL - (_clock() - _last_used)
+        if has_model:
+            if remaining > 0:
+                reschedule = remaining
+            else:
+                unloaded = await await_thread_completion(_unload_model_sync)
+                if unloaded:
+                    logger.info(
+                        "say: TTS 模型空闲超过 {} 秒，已卸载释放内存",
+                        MODEL_IDLE_TTL,
+                    )
+                else:
+                    with _MODEL_LOCK:
+                        if _MODEL is not None:
+                            reschedule = max(
+                                0.0, MODEL_IDLE_TTL - (_clock() - _last_used)
+                            )
+    finally:
+        if _idle_unload_task is asyncio.current_task():
+            _idle_unload_task = None
+        sem.release()
+    if reschedule is not None:
+        _schedule_idle_unload(reschedule)
+
+
+async def _cancel_idle_unload() -> None:
+    """Cancel any pending idle-unload timer or task when NoneBot stops."""
+    global _idle_timer, _idle_unload_task
+    if _idle_timer is not None:
+        _idle_timer.cancel()
+        _idle_timer = None
+    task = _idle_unload_task
+    _idle_unload_task = None
+    if task is not None and not task.done():
+        with suppress(RuntimeError):
+            if task.get_loop() is asyncio.get_running_loop():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+
+try:
+    get_driver().on_shutdown(_cancel_idle_unload)
+except ValueError:
+    pass
+
+
+def _make_slot_releaser(sem: asyncio.Semaphore):
+    def _release_slot(task: "asyncio.Task[None]") -> None:
+        """Free the TTS slot only once the inference really ended."""
+        sem.release()
+        _schedule_idle_unload()
+        if not task.cancelled() and task.exception() is not None:  # pragma: no cover
+            logger.error("say: 后台推理线程异常退出")
+
+    return _release_slot
 
 
 async def _synthesize(text: str, instruct: str | None) -> str:
     """Synthesize one reply, or raise ``TimeoutError`` after TTS_TIMEOUT."""
-    await _TTS_SEMAPHORE.acquire()
+    sem = _get_tts_semaphore()
+    await sem.acquire()
     job = _TTSJob()
     worker = asyncio.create_task(
         asyncio.to_thread(_run_tts_job, job, text, instruct)
     )
-    worker.add_done_callback(_release_slot)
+    worker.add_done_callback(_make_slot_releaser(sem))
 
     try:
         # shield: a timeout must not cancel the inference itself, only the wait.

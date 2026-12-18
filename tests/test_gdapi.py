@@ -2571,6 +2571,45 @@ class TestAredlDescriptionDetail:
         assert arepl_detail in stub_requests.urls
         assert AREDL_URL + "/300" not in stub_requests.urls
 
+    def test_confirmed_empty_description_returns_empty_string(
+        self, stub_requests: Any
+    ) -> None:
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 100, "two_player": False, "description": None},
+        )
+
+        assert aredlapi.fetch_description(100) == ""
+
+    def test_two_player_solo_empty_plus_2p_error_does_not_confirm_empty(
+        self, stub_requests: Any
+    ) -> None:
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 100, "two_player": False, "description": None},
+        )
+        stub_requests.get(self.TWO_PLAYER_URL, status_code=502, json_data={})
+
+        assert aredlapi.fetch_description(100, two_player=True) is None
+
+    def test_missing_schema_fields_are_not_treated_as_confirmed_empty(
+        self, stub_requests: Any
+    ) -> None:
+        stub_requests.get(self.SOLO_URL, json_data={"level_id": 100})
+
+        assert aredlapi.fetch_description(100) is None
+
+    def test_2p_empty_object_payload_does_not_poison_empty_cache(
+        self, stub_requests: Any
+    ) -> None:
+        stub_requests.get(
+            self.SOLO_URL,
+            json_data={"level_id": 100, "two_player": False, "description": None},
+        )
+        stub_requests.get(self.TWO_PLAYER_URL, json_data={})
+
+        assert aredlapi.fetch_description(100, two_player=True) is None
+
 
 class TestAredlPositionIndex:
     """position -> level 索引和最大排名：*aredlrank 用它们做边界判断。"""

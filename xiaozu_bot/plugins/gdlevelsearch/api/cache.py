@@ -22,6 +22,7 @@ import json
 import os
 import time
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ CACHE_ROOT = DATA_DIR / "cache"
 # Old entries are pruned lazily on write: cache growth is bounded without a
 # background job that would compete with the updater for I/O.
 CACHE_MAX_ENTRIES = 2000
+# Throttle mtime updates on cache hits to avoid metadata writes on hot keys.
+TOUCH_INTERVAL = 3600.0
 
 
 def _kind_dir(kind: str) -> Path:
@@ -47,30 +50,42 @@ def _paths_for(kind: str, key: str, suffix: str) -> tuple[Path, Path]:
 def _prune(directory: Path, keep: int | None = None) -> None:
     """Drop the least recently modified entries once the cap is exceeded."""
     limit = CACHE_MAX_ENTRIES if keep is None else keep
-    stamped: list[tuple[float, Path]] = []
+    file_entries: list[os.DirEntry[str]] = []
     try:
-        for entry in directory.iterdir():
-            # Skip in-flight atomic write temp files.
-            if entry.name.startswith("."):
-                continue
-            try:
-                if entry.is_file():
-                    stamped.append((entry.stat().st_mtime, entry))
-            except OSError:
-                continue
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                # Skip in-flight atomic write temp files.
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file():
+                        file_entries.append(entry)
+                except OSError:
+                    continue
     except OSError:
         return
-    stamped.sort(key=lambda item: item[0])
-    entries = [entry for _, entry in stamped]
-    overflow = len(entries) - limit
-    if overflow <= 0:
+    if len(file_entries) <= limit:
         return
-    for entry in entries[:overflow]:
+
+    stamped: list[tuple[float, Path]] = []
+    for entry in file_entries:
         try:
-            entry.unlink()
+            stamped.append((entry.stat().st_mtime, Path(entry.path)))
         except OSError:
             continue
-    logger.info(f"[cache] {directory.name}: 清理 {overflow} 个旧条目")
+    overflow = len(stamped) - limit
+    if overflow <= 0:
+        return
+    stamped.sort(key=lambda item: item[0])
+    removed = 0
+    for _, path in stamped[:overflow]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            continue
+    if removed:
+        logger.info(f"[cache] {directory.name}: 清理 {removed} 个旧条目")
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -87,12 +102,20 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 pass
 
 
-def read_bytes(kind: str, key: str, suffix: str) -> bytes | None:
+def read_bytes(
+    kind: str, key: str, suffix: str, *, touch: bool = False
+) -> bytes | None:
     path, _ = _paths_for(kind, key, suffix)
     try:
-        return path.read_bytes()
+        data = path.read_bytes()
     except OSError:
         return None
+    if touch:
+        with suppress(OSError):
+            now = time.time()
+            if now - path.stat().st_mtime >= TOUCH_INTERVAL:
+                os.utime(path, (now, now))
+    return data
 
 
 def write_bytes(kind: str, key: str, suffix: str, data: bytes) -> None:

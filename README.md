@@ -14,7 +14,7 @@
   pointercrate（rated+）几个榜单合一建索引，本地查不到就直连 GD 官方服务器兜底，结果渲染成
   一张图发出去；缓存落盘、每天自动更新。
 - **AI 聊天（`ai`）**：接本地 OpenAI 兼容接口（默认 `http://127.0.0.1:1234`），多轮上下文。
-- **语音（`say`）**：`mlx_audio` 合成语音，只支持 Apple Silicon。
+- **语音（`say`）**：`mlx_audio` 合成语音，只支持 Apple Silicon；模型按需加载，空闲 20 分钟自动卸载回收内存。
 - **猜图（`guess`）**、**抓图（`zhua`）**、**每日人品（`jrrp`）**、**杂项（`joy`）**、
   **帮助（`xiaozubot_help`）**。
 - `roulette` 只剩 `*map`（随机来张地图）和 `*random`（从给的选项里挑一个）；
@@ -86,8 +86,8 @@ python bot.py
 ## 目录
 
 - 插件：`xiaozu_bot/plugins`
-- GD 关卡缓存：`xiaozu_bot/plugins/gdlevelsearch/data`
-- 猜图题库 / 抓图图库：`guess/data`、`zhua/data`（需自备，已 gitignore）
+- GD 关卡缓存：`xiaozu_bot/plugins/gdlevelsearch/data`（缩略图缓存位于 `data/cache/thumbnails`，落盘前校验并预缩放到 `480x270` `.webp`）
+- 猜图题库 / 抓图图库：`guess/data`、`zhua/data`（需自备，已 gitignore）；猜图运行时裁图与临时 JPEG 揭晓图位于 `guess/pictures`（答题/认输后即删）
 - 临时音频：当前工作目录（`say` 发完即删）
 
 ## 开发 / 贡献

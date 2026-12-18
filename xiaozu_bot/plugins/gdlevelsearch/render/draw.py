@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import TypeVar
 
@@ -18,7 +19,7 @@ from nonebot import logger
 from PIL import Image, ImageDraw, ImageFont
 
 from ..api.aredlapi import Aredl, AREDLLevel  # noqa: F401
-from ..api.gdapi import GDLevel, get_level_by_id
+from ..api.gdapi import DEMON_STARS, GDLevel, get_level_by_id
 from ..api.gddl_store import get_by_id
 from ..api.gddlapi import Gddl, GDDLLevel, GDDLSearchEntry
 from ..api.listsapi import Lists
@@ -126,7 +127,18 @@ def reload_nong_index() -> None:
     except (OSError, ValueError, TypeError):
         logger.warning(f"NONG index not available: {NONG_PATH}")
         return
-    nong_index = data
+    # Keep only the two fields read by _resolve_song_lines so thousands of
+    # download URLs do not stay resident in memory.
+    nong_index = {
+        key: {
+            field: value
+            for field, value in entry.items()
+            if field in ("name", "artist")
+        }
+        if isinstance(entry, dict)
+        else entry
+        for key, entry in data.items()
+    }
 
 
 def reload() -> None:
@@ -186,14 +198,16 @@ def _fit_card_line_font(
     return font
 
 
-def _draw_background(data: LevelRenderData) -> Image.Image:
+@lru_cache(maxsize=4)
+def _base_background(left_bg_path: Path) -> Image.Image:
+    """Build and cache the static background template; callers must copy it."""
     size = (CANVAS_W, CANVAS_H)
     base = create_vertical_gradient(size, (255, 180, 220), (255, 240, 250)).convert("RGBA")
 
     panel_mask = _rounded_mask(size, _panel_rect(), PANEL_RADIUS)
     sidebar_mask = _rounded_mask(size, _sidebar_rect(), PANEL_RADIUS)
 
-    left_bg = _load_scaled_rgba(data.left_bg_path, size)
+    left_bg = _load_scaled_rgba(left_bg_path, size)
     if left_bg is not None:
         left_bg_masked = Image.composite(
             left_bg, Image.new("RGBA", size, (0, 0, 0, 0)), panel_mask
@@ -204,6 +218,10 @@ def _draw_background(data: LevelRenderData) -> Image.Image:
     # allocating and blending two full-canvas RGBA layers.
     base.paste((255, 255, 255, 255), (0, 0), sidebar_mask)
     return base
+
+
+def _draw_background(data: LevelRenderData) -> Image.Image:
+    return _base_background(data.left_bg_path).copy()
 
 
 def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
@@ -386,8 +404,11 @@ def _draw_thumbnail(img: Image.Image, data: LevelRenderData) -> Image.Image:
     if data.thumb_bytes:
         try:
             with Image.open(io.BytesIO(data.thumb_bytes)) as opened:
-                thumb_img = opened.convert("RGBA").resize(
-                    (thumb_w, thumb_h), Image.Resampling.LANCZOS
+                rgba = opened.convert("RGBA")
+                thumb_img = (
+                    rgba
+                    if rgba.size == (thumb_w, thumb_h)
+                    else rgba.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
                 )
         except Exception:
             logger.warning("缩略图拿到了但解不开，退回占位图")
@@ -571,6 +592,29 @@ async def _immediate(value: T) -> T:
     return value
 
 
+def _should_skip_gddl(level_id: int, gdlevel: GDLevel | None) -> bool:
+    """Return True when remote GDDL calls cannot match this level.
+
+    GDDL only indexes Demon levels (including synthetic IDs 1, 2, 3 for the
+    three official Classic Demons). Require a positively rated non-Demon
+    (``is_demon is False`` and ``0 < stars < DEMON_STARS``) so unrated levels
+    and partial GDBrowser fallback payloads (where missing ``stars`` defaults
+    to ``0``) still query GDDL normally.
+    """
+    if level_id < 0:
+        return True
+    if gdlevel is None or level_id in (1, 2, 3):
+        return False
+    is_demon = getattr(gdlevel, "is_demon", None)
+    stars = getattr(gdlevel, "stars", None)
+    return (
+        is_demon is False
+        and isinstance(stars, int)
+        and not isinstance(stars, bool)
+        and 0 < stars < DEMON_STARS
+    )
+
+
 async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> FetchedData:
     """Fetch everything one card needs in parallel.
 
@@ -581,13 +625,15 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     aredl_solo_info, aredl_two_player_info = (
         Aredl.getrankpair(level_id) if aredl_info is not None else (None, None)
     )
+    # An empty string marks a confirmed empty upstream description; only None
+    # means it has not been fetched yet.
     aredl_description_source = (
         asyncio.to_thread(
             Aredl.getdescription,
             level_id,
             bool(getattr(aredl_info, "two_player", False)),
         )
-        if aredl_info is not None and not getattr(aredl_info, "description", None)
+        if aredl_info is not None and getattr(aredl_info, "description", None) is None
         else _immediate(None)
     )
     gd_source = (
@@ -595,11 +641,22 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
         if gdlevel is not None
         else asyncio.to_thread(get_level_by_id, level_id)
     )
+    skip_gddl = _should_skip_gddl(level_id, gdlevel)
+    gddl_level_source = (
+        _immediate(None)
+        if skip_gddl
+        else asyncio.to_thread(Gddl.getlevelbyid, level_id, False)
+    )
+    gddl_tags_source = (
+        _immediate([])
+        if skip_gddl
+        else asyncio.to_thread(Gddl.getleveltags, level_id)
+    )
     gdlevel_result, gddl_info, gddl_tags, thumb_bytes, aredl_description = (
         await asyncio.gather(
             gd_source,
-            asyncio.to_thread(Gddl.getlevelbyid, level_id, False),
-            asyncio.to_thread(Gddl.getleveltags, level_id),
+            gddl_level_source,
+            gddl_tags_source,
             fetch_thumbnail(level_id),
             aredl_description_source,
             return_exceptions=True,
@@ -612,12 +669,19 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     aredl_description = _optional_remote_result(
         aredl_description, "AREDL description"
     )
-    if aredl_description and aredl_info is not None:
+    if (
+        aredl_description is not None
+        and aredl_info is not None
+        and (
+            aredl_description
+            or getattr(aredl_info, "description", None) is None
+        )
+    ):
         aredl_info.description = aredl_description
 
     nlw_info = Nlw.getlevelbyid(level_id)
     plat_info = Platapi.getlevelbyid(level_id)
-    if gddl_info is None:
+    if gddl_info is None and level_id > 0:
         cached_info = get_by_id(level_id)
         if cached_info is not None:
             gddl_info = GDDLSearchEntry(cached_info)
