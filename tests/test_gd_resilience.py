@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import io
+import os
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
 from xiaozu_bot.plugins.gdlevelsearch.api import cache, gdapi, gdbrowserapi
 from xiaozu_bot.plugins.gdlevelsearch.api import thumbnail as thumb
@@ -53,50 +57,145 @@ class TestCache:
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(cache, "CACHE_MAX_ENTRIES", 2)
-        for key in ("a", "b", "c"):
-            cache.write_bytes("thumbnails", key, ".webp", b"x")
+        cache.write_bytes("thumbnails", "a", ".webp", b"x")
+        os.utime(cache_root / "thumbnails" / "a.webp", (1000.0, 1000.0))
+        cache.write_bytes("thumbnails", "b", ".webp", b"x")
+        os.utime(cache_root / "thumbnails" / "b.webp", (2000.0, 2000.0))
+        cache.write_bytes("thumbnails", "c", ".webp", b"x")
 
         remaining = {p.name for p in (cache_root / "thumbnails").iterdir()}
-        assert len(remaining) == 2
-        assert "a.webp" not in remaining
+        assert remaining == {"b.webp", "c.webp"}
+
+    def test_read_bytes_touch_throttles_and_tolerates_utime_error(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache.write_bytes("thumbnails", "hit", ".webp", b"payload")
+        path = cache_root / "thumbnails" / "hit.webp"
+        now = time.time()
+        recent = now - 10.0
+        stale = now - cache.TOUCH_INTERVAL - 10.0
+
+        os.utime(path, (recent, recent))
+        assert cache.read_bytes("thumbnails", "hit", ".webp", touch=True) == b"payload"
+        assert abs(path.stat().st_mtime - recent) < 2.0
+
+        os.utime(path, (stale, stale))
+        assert cache.read_bytes("thumbnails", "hit", ".webp", touch=True) == b"payload"
+        assert path.stat().st_mtime > stale + 100.0
+
+        os.utime(path, (stale, stale))
+
+        def broken_utime(*_args: Any, **_kwargs: Any) -> None:
+            raise PermissionError("read-only filesystem")
+
+        monkeypatch.setattr(cache.os, "utime", broken_utime)
+        assert cache.read_bytes("thumbnails", "hit", ".webp", touch=True) == b"payload"
+
+
+def _make_image_bytes(
+    size: tuple[int, int] = (16, 16), fmt: str = "PNG"
+) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, (30, 120, 210)).save(buf, format=fmt)
+    return buf.getvalue()
 
 
 class TestThumbnailCache:
     async def test_successful_fetch_fills_cache(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        raw = _make_image_bytes((32, 18))
+
         async def fake_fetch(_tid: str) -> bytes | None:
-            return b"webp-bytes"
+            return raw
 
         monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
 
-        assert await thumb.fetch_thumbnail(114502561) == b"webp-bytes"
-        assert cache.read_bytes("thumbnails", "114502561", ".webp") == b"webp-bytes"
+        assert await thumb.fetch_thumbnail(114502561) == raw
+        assert cache.read_bytes("thumbnails", "114502561", ".webp") == raw
 
-    async def test_cache_hit_skips_network(
+    async def test_oversized_remote_thumbnail_is_downscaled_in_cache(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """缩略图不会变，命中缓存就不该再发请求。"""
-        cache.write_bytes("thumbnails", "114502561", ".webp", b"cached")
+        large = _make_image_bytes((960, 540))
 
-        async def fail(_tid: str) -> bytes | None:
-            raise AssertionError("命中缓存不该发请求")
+        async def fake_fetch(_tid: str) -> bytes | None:
+            return large
 
-        monkeypatch.setattr(thumb, "_fetch_thumbnail", fail)
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
 
-        assert await thumb.fetch_thumbnail(114502561) == b"cached"
+        stored = await thumb.fetch_thumbnail(114502561)
+        assert stored is not None
+        with Image.open(io.BytesIO(stored)) as im:
+            assert im.size == (thumb.THUMB_CACHE_W, thumb.THUMB_CACHE_H)
 
-    async def test_failed_fetch_uses_cached_image(
+    async def test_truncated_remote_bytes_are_rejected_and_not_cached(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        cache.write_bytes("thumbnails", "114502561", ".webp", b"cached")
+        truncated = _make_image_bytes((64, 64))[:20]
+
+        async def fake_fetch(_tid: str) -> bytes | None:
+            return truncated
+
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
+
+        assert await thumb.fetch_thumbnail(114502561) is None
+        assert cache.read_bytes("thumbnails", "114502561", ".webp") is None
+
+    async def test_corrupt_cached_file_is_evicted_and_refetched(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache.write_bytes("thumbnails", "114502561", ".webp", b"not-an-image")
+        fresh = _make_image_bytes((24, 24))
+
+        async def fake_fetch(_tid: str) -> bytes | None:
+            return fresh
+
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
+
+        assert await thumb.fetch_thumbnail(114502561) == fresh
+        assert cache.read_bytes("thumbnails", "114502561", ".webp") == fresh
+
+    async def test_corrupt_cached_file_is_not_unlinked_before_refetch(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cache.write_bytes("thumbnails", "114502561", ".webp", b"not-an-image")
+        path = cache_root / "thumbnails" / "114502561.webp"
 
         async def fake_fetch(_tid: str) -> bytes | None:
             return None
 
         monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
 
-        assert await thumb.fetch_thumbnail(114502561) == b"cached"
+        assert await thumb.fetch_thumbnail(114502561) is None
+        assert path.exists()
+
+    async def test_cache_hit_skips_network(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """缩略图不会变，命中缓存就不该再发请求。"""
+        cached = _make_image_bytes((16, 16))
+        cache.write_bytes("thumbnails", "114502561", ".webp", cached)
+
+        async def fail(_tid: str) -> bytes | None:
+            raise AssertionError("命中缓存不该发请求")
+
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fail)
+
+        assert await thumb.fetch_thumbnail(114502561) == cached
+
+    async def test_failed_fetch_uses_cached_image(
+        self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cached = _make_image_bytes((16, 16))
+        cache.write_bytes("thumbnails", "114502561", ".webp", cached)
+
+        async def fake_fetch(_tid: str) -> bytes | None:
+            return None
+
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
+
+        assert await thumb.fetch_thumbnail(114502561) == cached
 
     async def test_miss_without_cache_returns_none(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch

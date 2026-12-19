@@ -717,6 +717,17 @@ class TestFetchThumbnail:
             pytest.approx(1.2),
         ]
 
+    async def test_corrupt_medium_payload_falls_back_to_full_size(
+        self, stub_httpx: Any, no_sleep: list[float]
+    ) -> None:
+        payload = png_bytes()
+        stub_httpx.get(THUMB_URL, httpx.Response(200, content=b"not-an-image"))
+        stub_httpx.get(THUMB_BASE_URL, httpx.Response(200, content=payload))
+
+        assert await _fetch_thumbnail("128") == payload
+        assert stub_httpx.urls == [THUMB_URL, THUMB_BASE_URL]
+        assert no_sleep == []
+
 
 # ========================================================================
 # create_image_from_gdlevel remote-failure isolation
@@ -1417,7 +1428,46 @@ class TestAredlDescriptionOnRender:
         fetched = await draw._fetch_all_data(123)
 
         assert fetched.aredl_info is entry
+        assert entry.description is None
         assert "AREDL Description" not in draw._build_render_data(fetched).detail_text
+
+    async def test_confirmed_empty_description_is_negatively_cached(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=83, description=None)
+        self._pipeline_stubs(monkeypatch, entry)
+        calls: list[int] = []
+
+        def empty_description(level_id: int, _two_player: bool) -> str:
+            calls.append(level_id)
+            return ""
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", empty_description)
+
+        first = await draw._fetch_all_data(123)
+        second = await draw._fetch_all_data(123)
+
+        assert calls == [123]
+        assert entry.description == ""
+        assert "AREDL Description" not in draw._build_render_data(first).detail_text
+        assert "AREDL Description" not in draw._build_render_data(second).detail_text
+
+    async def test_late_empty_description_does_not_overwrite_populated_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = _aredl_level(position=83, description=None)
+        self._pipeline_stubs(monkeypatch, entry)
+
+        def race_description(_level_id: int, _two_player: bool) -> str:
+            # Simulate a concurrent render filling description before this returns "".
+            entry.description = "concurrent description"
+            return ""
+
+        monkeypatch.setattr(draw.Aredl, "getdescription", race_description)
+
+        await draw._fetch_all_data(123)
+
+        assert entry.description == "concurrent description"
 
 
 # ==========================================================================
@@ -1581,6 +1631,88 @@ class TestLevelPassthrough:
 
         assert asked == [123]
 
+    async def test_negative_id_and_confirmed_non_demon_skip_gddl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        level_calls: list[int] = []
+        tag_calls: list[int] = []
+        store_calls: list[int] = []
+
+        monkeypatch.setattr(draw, "get_level_by_id", lambda _id: None)
+        monkeypatch.setattr(
+            draw.Gddl,
+            "getlevelbyid",
+            lambda lid, *_a: (level_calls.append(lid), None)[1],
+        )
+        monkeypatch.setattr(
+            draw.Gddl, "getleveltags", lambda lid: (tag_calls.append(lid), [])[1]
+        )
+        monkeypatch.setattr(
+            draw, "get_by_id", lambda lid: (store_calls.append(lid), None)[1]
+        )
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
+
+        official_plat = await draw._fetch_all_data(-4)
+        assert official_plat.gddl_info is None
+        assert level_calls == []
+        assert tag_calls == []
+        assert store_calls == []
+
+        non_demon = _gd_with_song(is_demon=False, stars=7)
+        non_demon_fetched = await draw._fetch_all_data(99999, non_demon)
+        assert non_demon_fetched.gddl_info is None
+        assert level_calls == []
+        assert tag_calls == []
+        assert store_calls == [99999]
+
+    async def test_official_demon_and_partial_record_still_query_gddl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        queried: list[int] = []
+        monkeypatch.setattr(
+            draw.Gddl, "getlevelbyid", lambda lid, *_a: (queried.append(lid), None)[1]
+        )
+        monkeypatch.setattr(draw.Gddl, "getleveltags", lambda _id: [])
+        monkeypatch.setattr(
+            draw,
+            "get_by_id",
+            lambda lid: (
+                {
+                    "id": 10565740,
+                    "name": "Bloodbath",
+                    "rating": 24.0,
+                    "enjoyment": 8.5,
+                    "difficulty": "Extreme",
+                    "rarity": "Rated",
+                    "publisherName": "Riot",
+                    "songName": "At the Speed of Light",
+                }
+                if lid == 10565740
+                else None
+            ),
+        )
+        monkeypatch.setattr(draw, "fetch_thumbnail", lambda *_args: _none())
+        monkeypatch.setattr(draw.Aredl, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Nlw, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
+        monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
+
+        official_demon = _gd_with_song(level_id=1, is_demon=True, stars=10)
+        partial = GDLevel()
+        partial.level_id = 45678
+        gdb_partial = GDLevel.from_gdbrowser({"id": 10565740, "name": "Bloodbath"})
+        await draw._fetch_all_data(1, official_demon)
+        await draw._fetch_all_data(45678, partial)
+        gdb_fetched = await draw._fetch_all_data(10565740, gdb_partial)
+
+        assert queried == [1, 45678, 10565740]
+        assert gdb_fetched.gddl_info is not None
+        assert gdb_fetched.gddl_info.Rating == 24.0
+
 
 class TestNongIndexReload:
     """NONG 歌名索引每天被 updater 重写，bot 不能一直用启动时那份。"""
@@ -1595,9 +1727,12 @@ class TestNongIndexReload:
         draw.reload_nong_index()
         assert draw.nong_index == {"1": {"name": "old"}}
 
-        path.write_text('{"1": {"name": "new"}}', encoding="utf-8")
+        path.write_text(
+            '{"1": {"name": "new", "artist": "art", "url": "https://cdn/1.mp3"}}',
+            encoding="utf-8",
+        )
         draw.reload_nong_index()
-        assert draw.nong_index == {"1": {"name": "new"}}
+        assert draw.nong_index == {"1": {"name": "new", "artist": "art"}}
 
     def test_wrong_shape_keeps_the_previous_index(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1640,6 +1775,15 @@ class TestLayoutFallbacks:
         img = draw._draw_background(data)
 
         assert img.size == (draw.CANVAS_W, draw.CANVAS_H)
+
+    def test_cached_background_returns_isolated_copy(self) -> None:
+        data = draw.LevelRenderData()
+        first = draw._draw_background(data)
+        original_pixel = first.getpixel((10, 10))
+        first.putpixel((10, 10), (1, 2, 3, 255))
+
+        second = draw._draw_background(data)
+        assert second.getpixel((10, 10)) == original_pixel
 
     def test_card_without_icon_still_draws(self, tmp_path: Path) -> None:
         """图标打开失败时跳过它，不能把整张图带崩。"""

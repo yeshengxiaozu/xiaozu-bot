@@ -16,6 +16,7 @@ import io
 import math
 import plistlib
 import re
+import threading
 import zipfile
 from functools import lru_cache
 
@@ -131,6 +132,8 @@ def tint_image(img, color):
     """
     img = img.convert("RGBA")
     target_r, target_g, target_b = ImageColor.getrgb(color)
+    if (target_r, target_g, target_b) == (255, 255, 255):
+        return img
     r, g, b, a = img.split()
     r_lut = [v * target_r // 255 for v in range(256)]
     g_lut = [v * target_g // 255 for v in range(256)]
@@ -162,25 +165,35 @@ def crop_frame(atlas, frame):
 
 
 def _read_archive() -> dict[str, bytes]:
-    """Decompress the icon atlas zip into memory.
-
-    It holds 1207 plists plus 1207 atlases (~11 MB raw). Re-opening the zip for
-    every plist and every atlas lookup was the slow path, and the archive never
-    changes while the bot runs, so it is read once here, at import time
-    (plugin load == bot startup).
-    """
+    """Decompress the icon atlas zip into memory (1207 plists + 1207 atlases)."""
     with zipfile.ZipFile(ICONS_ZIP) as zf:
         return {name: zf.read(name) for name in zf.namelist()}
 
 
-#: ICONS_ZIP entry name -> raw bytes, filled once at startup.
-ICON_ARCHIVE: dict[str, bytes] = _read_archive()
+_archive: dict[str, bytes] | None = None
+_archive_lock = threading.Lock()
+
+
+def _get_archive() -> dict[str, bytes]:
+    """Lazily load the icon archive on first render instead of bot startup."""
+    global _archive
+    if _archive is None:
+        with _archive_lock:
+            if _archive is None:
+                _archive = _read_archive()
+    return _archive
+
+
+def __getattr__(name: str) -> object:
+    if name == "ICON_ARCHIVE":
+        return _get_archive()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _read_entry(name: str) -> bytes:
     """Read one archive entry; a missing name reports like a missing file."""
     try:
-        return ICON_ARCHIVE[name]
+        return _get_archive()[name]
     except KeyError:
         raise FileNotFoundError(f"{name} is not in {ICONS_ZIP.name}") from None
 

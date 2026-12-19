@@ -50,8 +50,8 @@
 | --- | --- | --- | --- |
 | **Boomlings** | GD 官方游戏服务器协议 | 拉取实时关卡、用户与曲目信息 | `api/boomlings.py` + `api/gdapi.py`；作为首选实时源。 |
 | **GDBrowser** | `gdbrowser.com` 社区镜像 | Boomlings 被 WAF 拦截或不可用时的降级兜底 | `api/gdbrowserapi.py`；`gdapi.get_level_by_id()` 链路为 `OFFICIAL_LEVELS → Boomlings → GDBrowser → 本地磁盘缓存`。 |
-| **GDDL** | *Geometry Dash Demon Ladder* (`gdladder.com`) | 全 Demon 社区众包天梯；提供 **`Tier 1–39`**、**`Enj`**（好玩度）、`Solo/2P` 拆分、`Tags` 与提交评分 | `api/gddlapi.py` + `api/gddl_store.py` + `updater/jobs/gddl.py`；在线优先，失败时名称/搜索回退到 `data/gddl_levels.json` 快照（07:00 独立刷新）。 |
-| **Levelthumbs** | `levelthumbs.prevter.me` | 社区维护的关卡封面缩略图服务 | `api/thumbnail.py`；按 `/medium → 原图 → /small` 降级并落本地 `.webp` 缓存；`1/2/3` 映射为 `14/18/20`，负 ID 直接返回 `None`。 |
+| **GDDL** | *Geometry Dash Demon Ladder* (`gdladder.com`) | 全 Demon 社区众包天梯；提供 **`Tier 1–39`**、**`Enj`**（好玩度）、`Solo/2P` 拆分、`Tags` 与提交评分 | `api/gddlapi.py` + `api/gddl_store.py` + `updater/jobs/gddl.py`；在线优先，失败时回退到 `data/gddl_levels.json` 快照（07:00 独立刷新）。渲染侧对官方负 ID 及已确认正星级非恶魔（`0 < stars < 10` 且排除 `1/2/3`）跳过 GDDL 远端请求，保留正 ID 本地快照兜底。 |
+| **Levelthumbs** | `levelthumbs.prevter.me` | 社区维护的关卡封面缩略图服务 | `api/thumbnail.py`；按 `/medium → 原图 → /small` 降级（含坏字节回退），完整解码校验并预缩放到 `480x270` 后落本地 `.webp` 缓存；`1/2/3` 映射为 `14/18/20`，负 ID 直接返回 `None`。 |
 
 ### Classic 线性排行与表格流
 

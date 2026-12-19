@@ -3993,6 +3993,44 @@ class TestIconRenderCache:
         assert _same_image(first, second)
         assert not _same_image(first, recolored)
 
+    def test_lazy_archive_loads_once_and_retries_after_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(iconrender, "_archive", None)
+        real_read = iconrender._read_archive
+        calls = 0
+
+        def flaky_read() -> dict[str, bytes]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise OSError("transient disk hiccup")
+            return real_read()
+
+        monkeypatch.setattr(iconrender, "_read_archive", flaky_read)
+        iconrender._load_plist.cache_clear()
+        iconrender._load_atlas_image.cache_clear()
+
+        with pytest.raises(OSError):
+            iconrender.get_icon_from_cols("player", 1, 3, 12, False)
+        assert iconrender._archive is None
+
+        rendered = iconrender.get_icon_from_cols("player", 1, 3, 12, False)
+        again = iconrender.get_icon_from_cols("player", 2, 3, 12, False)
+        assert rendered is not None and again is not None
+        assert calls == 2
+
+    def test_white_tint_preserves_rgba_pixels(self) -> None:
+        src = Image.new("RGBA", (2, 1))
+        src.putdata([(12, 34, 56, 200), (255, 0, 128, 90)])
+
+        tinted = iconrender.tint_image(src, "#FFFFFF")
+
+        assert [tinted.getpixel((0, 0)), tinted.getpixel((1, 0))] == [
+            (12, 34, 56, 200),
+            (255, 0, 128, 90),
+        ]
+
 
 def sheet_size(rows: int) -> tuple[int, int]:
     """按 icons 的几何常量算出 rows 行时画布该有多大。"""

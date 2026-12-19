@@ -957,8 +957,14 @@ def fake_mlx_audio(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, name, module)
 
     monkeypatch.setattr(say, "_MODEL", None)  # 别让上一个用例缓存的模型漏过来
+    if say._idle_timer is not None:
+        say._idle_timer.cancel()
+        monkeypatch.setattr(say, "_idle_timer", None)
     monkeypatch.setattr(os, "getcwd", lambda: str(tmp_path))
-    return log
+    yield log
+    if say._idle_timer is not None:
+        say._idle_timer.cancel()
+        say._idle_timer = None
 
 
 @pytest.fixture
@@ -1197,6 +1203,108 @@ class TestSay:
 
         assert order == ["一", "二"]
         assert not say._TTS_SEMAPHORE.locked()
+
+    async def test_idle_model_unloads_after_ttl_and_reloads_on_demand(
+        self, fake_bot, make_group_event, fake_mlx_audio, monkeypatch
+    ):
+        cleared: list[str] = []
+        fake_mx_core = types.ModuleType("mlx.core")
+        fake_mx_core.clear_cache = lambda: cleared.append("clear")
+        fake_mx = types.ModuleType("mlx")
+        fake_mx.core = fake_mx_core
+        monkeypatch.setitem(sys.modules, "mlx", fake_mx)
+        monkeypatch.setitem(sys.modules, "mlx.core", fake_mx_core)
+        monkeypatch.setattr(say, "MODEL_IDLE_TTL", 0.04)
+
+        await run_handler(say.say, fake_bot, make_group_event(), arg="第一句")
+        assert say._MODEL is not None
+        assert len(fake_mlx_audio["load_model"]) == 1
+
+        for _ in range(100):
+            if say._MODEL is None and say._idle_unload_task is None:
+                break
+            await asyncio.sleep(0.01)
+        assert say._MODEL is None
+        assert say._idle_unload_task is None
+        assert len(cleared) >= 2
+
+        await run_handler(say.say, fake_bot, make_group_event(), arg="第二句")
+        assert say._MODEL is not None
+        assert len(fake_mlx_audio["load_model"]) == 2
+
+    async def test_idle_unload_waits_for_timed_out_and_queued_inferences(
+        self, fake_bot, make_group_event, fake_mlx_audio, monkeypatch, tmp_path
+    ):
+        started1, release1 = threading.Event(), threading.Event()
+        _, slow1 = self._slow_audio(tmp_path, started1, release1, name="s1.wav")
+        real_sync = say.sync_generate_audio
+        calls = 0
+
+        def staged_generate(text: str, instruct: Any, out_dir: Any) -> str:
+            nonlocal calls
+            calls += 1
+            say.get_model()
+            if calls == 1:
+                return slow1(text, instruct, out_dir)
+            return real_sync(text, instruct, out_dir)
+
+        monkeypatch.setattr(say, "sync_generate_audio", staged_generate)
+        monkeypatch.setattr(say, "TTS_TIMEOUT", 0.03)
+        monkeypatch.setattr(say, "MODEL_IDLE_TTL", 0.05)
+
+        assert await run_handler(say.say, fake_bot, make_group_event(), arg="超时句") is True
+        assert started1.wait(2)
+
+        monkeypatch.setattr(say, "TTS_TIMEOUT", 5.0)
+        queued = asyncio.create_task(
+            run_handler(say.say, fake_bot, make_group_event(), arg="排队句")
+        )
+        await asyncio.sleep(0.08)
+        # Model must stay alive while the timed-out worker still owns the slot.
+        assert say._MODEL is not None
+
+        release1.set()
+        assert await asyncio.wait_for(queued, timeout=5) is True
+        assert len(fake_mlx_audio["load_model"]) == 1
+
+        for _ in range(100):
+            if say._MODEL is None and say._idle_unload_task is None:
+                break
+            await asyncio.sleep(0.01)
+        assert say._MODEL is None
+        assert say._idle_unload_task is None
+        assert not say._TTS_SEMAPHORE.locked()
+
+    async def test_early_idle_check_reschedules_for_remaining_ttl(
+        self, monkeypatch
+    ):
+        now = 1000.0
+        scheduled_delays: list[float] = []
+        monkeypatch.setattr(say, "_clock", lambda: now)
+        monkeypatch.setattr(say, "MODEL_IDLE_TTL", 1200.0)
+        monkeypatch.setattr(say, "_MODEL", "<cached-model>")
+        monkeypatch.setattr(say, "_last_used", 1000.0)
+
+        real_schedule = say._schedule_idle_unload
+
+        def spy_schedule(delay: float | None = None) -> None:
+            scheduled_delays.append(-1.0 if delay is None else delay)
+            real_schedule(delay)
+
+        monkeypatch.setattr(say, "_schedule_idle_unload", spy_schedule)
+
+        now = 2199.0
+        await say._unload_if_idle()
+
+        assert say._MODEL == "<cached-model>"
+        assert scheduled_delays == [pytest.approx(1.0)]
+        assert say._idle_timer is not None
+
+        say._idle_timer.cancel()
+        say._idle_timer = None
+        now = 2201.0
+        await say._unload_if_idle()
+        assert say._MODEL is None
 
 
 class TestTTSJob:
@@ -2278,17 +2386,55 @@ class TestGuessPictureBackups:
         monkeypatch.setattr(guess, "PICTURES_DIR", tmp_path)
         orphan = tmp_path / "g1.png.prev"
         orphan.write_bytes(b"backup")
+        orphan_answer = tmp_path / "g1_answer.jpg"
+        orphan_answer.write_bytes(b"answer")
+        orphan_crop = tmp_path / ".g1.123.abc.crop.png"
+        orphan_crop.write_bytes(b"staged")
         question = tmp_path / "g1.png"
         question.write_bytes(b"question")
 
-        assert guess._cleanup_stale_backups() == 1
+        assert guess._cleanup_stale_backups() == 3
         assert not orphan.exists()
-        assert question.exists(), "清理只该动 .prev，不能把题图删了"
+        assert not orphan_answer.exists()
+        assert not orphan_crop.exists()
+        assert question.exists(), "清理只该动临时文件，不能把题图删了"
+
+    def test_draw_answer_box_converts_rgba_to_jpeg(self, tmp_path):
+        src = tmp_path / "rgba.png"
+        Image.new("RGBA", (120, 80), (10, 20, 30, 128)).save(src)
+        out = tmp_path / "ans.jpg"
+
+        guess._draw_answer_box(src, "10 10 50 50", out)
+
+        with Image.open(out) as im:
+            assert im.format == "JPEG"
+            assert im.size == (120, 80)
 
     def test_missing_directory_is_not_an_error(self, tmp_path, monkeypatch):
         """目录还没建（干净检出）时清理是空操作，不能把 import 打挂"""
         monkeypatch.setattr(guess, "PICTURES_DIR", tmp_path / "nope")
         assert guess._cleanup_stale_backups() == 0
+
+    def test_snapshot_picture_keeps_original_in_place_and_cleanup_restores_missing_crop(
+        self, tmp_path, patch_storage, monkeypatch
+    ):
+        store = patch_storage(guess)
+        monkeypatch.setattr(guess, "PICTURES_DIR", tmp_path)
+
+        active = tmp_path / "10002.png"
+        active.write_bytes(b"active-crop")
+        backup = guess._snapshot_picture(active)
+        assert backup is not None
+        assert active.exists() and active.read_bytes() == b"active-crop"
+        assert backup.exists() and backup.read_bytes() == b"active-crop"
+
+        # Simulate an interrupted replacement where only .prev survived for an active round.
+        active.unlink()
+        store.hset(guess.ANSWER_KEY, "10002", "旧题 Old")
+
+        assert guess._cleanup_stale_backups() == 0
+        assert active.exists() and active.read_bytes() == b"active-crop"
+        assert not backup.exists()
 
 
 # ==========================================================================
@@ -2750,6 +2896,25 @@ class TestGuessStart:
         assert picture.read_bytes() == old_bytes
         assert list(picture.parent.glob("*.prev")) == []
 
+    async def test_backup_failure_aborts_replacement_and_preserves_old_picture(
+        self, guess_env, fake_bot, make_private_event, monkeypatch
+    ):
+        event = make_private_event()
+        store, session, picture, old_bytes = await open_private_guess(
+            guess_env, fake_bot, event, monkeypatch
+        )
+
+        def broken_snapshot(_path: Path) -> Path | None:
+            raise OSError("backup failed")
+
+        monkeypatch.setattr(guess, "_snapshot_picture", broken_snapshot)
+        with pytest.raises(OSError):
+            await run_handler(guess.guess_start_ultra, fake_bot, event)
+
+        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        assert picture.exists()
+        assert picture.read_bytes() == old_bytes
+
 
 class TestGuessAnswer:
     """*guess <答案>"""
@@ -2765,6 +2930,8 @@ class TestGuessAnswer:
         session = "g" + str(DEFAULT_GROUP_ID)
         answer = "假图 Fake Level"
         original = half_and_half(tmp_path / "original.png")
+        pictures_dir.mkdir(parents=True, exist_ok=True)
+        (pictures_dir / f"{session}.png").write_bytes(b"question crop")
         store.hset(guess.ANSWER_KEY, session, answer)
         store.hset(guess.ANSWER_ORI_KEY, session, str(original))
         store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
@@ -2823,12 +2990,15 @@ class TestGuessAnswer:
             )
             is True
         )
-        assert "假图 Fake Level" in sent_texts(fake_bot)[0]
-        # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
+        message = sent_messages(fake_bot)[0]
+        assert "假图 Fake Level" in message.extract_plain_text()
+        assert image_files(message)[0].endswith(f"{session}_answer.jpg")
+        # 结束时字段是真的被删掉，题图与临时答案图一并清理，不留大文件残留
         assert store.hget(guess.ANSWER_KEY, session) is None
         assert store.get(guess.TOTAL_TRIES_KEY) == 1
         assert store.get(guess.TOTAL_RIGHT_KEY) == 1
-        assert (pictures_dir / f"{session}.png").exists()
+        assert not (pictures_dir / f"{session}_answer.jpg").exists()
+        assert not (pictures_dir / f"{session}.png").exists()
 
     async def test_alias_is_accepted(self, started, fake_bot, make_group_event):
         store, session, _ = started
@@ -2883,6 +3053,8 @@ class TestGuessGiveUp:
         store, _, pictures_dir = guess_env
         session = "g" + str(DEFAULT_GROUP_ID)
         original = half_and_half(tmp_path / "original.png")
+        pictures_dir.mkdir(parents=True, exist_ok=True)
+        (pictures_dir / f"{session}.png").write_bytes(b"question crop")
         store.hset(guess.ANSWER_KEY, session, "假图 Fake Level")
         store.hset(guess.ANSWER_ORI_KEY, session, str(original))
         store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
@@ -2895,8 +3067,9 @@ class TestGuessGiveUp:
         )
         message = sent_messages(fake_bot)[0]
         assert "假图 Fake Level" in message.extract_plain_text()
-        assert image_files(message)[0].endswith(f"{session}.png")
-        assert (pictures_dir / f"{session}.png").exists()
+        assert image_files(message)[0].endswith(f"{session}_answer.jpg")
+        assert not (pictures_dir / f"{session}_answer.jpg").exists()
+        assert not (pictures_dir / f"{session}.png").exists()
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
         assert store.hget(guess.ANSWER_KEY, session) is None
 

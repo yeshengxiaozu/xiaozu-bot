@@ -159,6 +159,7 @@ class FakeGddl:
         self.calls: list[dict[str, Any]] = []
         self.name_queries: list[str] = []
         self.id_queries: list[int] = []
+        self.id_with_tags: list[bool] = []
 
     def getsubmissions(
         self,
@@ -176,8 +177,9 @@ class FakeGddl:
         self.name_queries.append(name)
         return list(self.by_name)
 
-    def getlevelbyid(self, level_id: Any) -> Any:
+    def getlevelbyid(self, level_id: Any, with_tags: bool = True) -> Any:
         self.id_queries.append(level_id)
+        self.id_with_tags.append(with_tags)
         return self.by_id
 
 
@@ -532,9 +534,21 @@ class TestResolveLevel:
 
         assert (level_id, name, err) == (10565740, "Bloodbath", "")
         assert fake.id_queries == [10565740]
+        assert fake.id_with_tags == [False]
         # 名字那边也要查一次：纯数字可能同时是另一个关卡的名字，不查就
         # 没法发现"用户想查的其实是那个叫 10565740 的关卡"。
         assert fake.name_queries == ["10565740"]
+
+    def test_explicit_id_prefix_also_disables_tags_fetch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake = FakeGddl(by_id=_gddl_detail(10565740, "Bloodbath"))
+        monkeypatch.setattr(ratings, "Gddl", fake)
+
+        level_id, name, err = ratings.resolve_level("id:10565740")
+
+        assert (level_id, name, err) == (10565740, "Bloodbath", "")
+        assert fake.id_with_tags == [False]
 
     def test_id_lookup_failure_still_returns_the_id(
         self, monkeypatch: pytest.MonkeyPatch

@@ -155,25 +155,39 @@ def search_levels(
     direction = (sort_direction or "asc").lower()
     if not result:
         return None
-    if sort.lower() == "random":
-        random.shuffle(result)
-    elif sort.lower() == "id":
-        result.sort(key=lambda level: int(level.get("id", 0)), reverse=direction == "desc")
-    else:
-        return None
-
     page = max(0, int(page))
     limit = max(1, int(limit))
     start = page * limit
+    total = len(result)
+    if sort.lower() == "random":
+        if start == 0 and limit < total:
+            page_rows = random.sample(result, limit)
+        else:
+            random.shuffle(result)
+            page_rows = result[start : start + limit]
+    elif sort.lower() == "id":
+        result.sort(
+            key=lambda level: int(level.get("id", 0)),
+            reverse=direction == "desc",
+        )
+        page_rows = result[start : start + limit]
+    else:
+        return None
+
     return {
-        "total": len(result),
+        "total": total,
         "limit": limit,
         "page": page,
-        "data": result[start : start + limit],
+        "data": page_rows,
     }
 
 
-def _rebuild_indexes(new_levels: list[dict[str, Any]], stamp: str | None) -> None:
+def _rebuild_indexes(
+    new_levels: list[dict[str, Any]],
+    stamp: str | None,
+    *,
+    normalized: bool = False,
+) -> None:
     """Replace all lookup indexes from one validated snapshot.
 
     The new tables are built completely before the shared names are touched;
@@ -188,7 +202,7 @@ def _rebuild_indexes(new_levels: list[dict[str, Any]], stamp: str | None) -> Non
     for level in new_levels:
         # Accept both the v3 snapshot rows and raw v4 rows (levelId + UUID id)
         # so an older or newer file on disk always loads into one shape.
-        row = normalize_snapshot_row(level)
+        row = level if normalized else normalize_snapshot_row(level)
         if row is None:
             continue
         level_id = row["id"]
@@ -227,7 +241,9 @@ def reload(path: Path | None = None) -> None:
             usable_levels.append(row)
     if not usable_levels:
         return
-    _rebuild_indexes(usable_levels, payload.get("fetchedAt"))
+    _rebuild_indexes(
+        usable_levels, payload.get("fetchedAt"), normalized=True
+    )
     with _lock:
         count, stamp = len(levels), fetched_at
     logger.info(f"[gddl_store] loaded {count} levels ({stamp})")

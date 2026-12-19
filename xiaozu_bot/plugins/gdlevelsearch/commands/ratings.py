@@ -163,13 +163,13 @@ def resolve_level(target: str) -> tuple[int | None, str | None, str]:
         level_id = _positive_int(target[3:].strip())
         if level_id is None:
             return None, None, "请在 id: 后面写一个正整数，例如 id:123456"
-        level = Gddl.getlevelbyid(level_id)
+        level = Gddl.getlevelbyid(level_id, with_tags=False)
         return level_id, level.Name if level else None, ""
 
     named: list | None = None
     numeric_id = _positive_int(target)
     if numeric_id is not None:
-        level = Gddl.getlevelbyid(numeric_id)
+        level = Gddl.getlevelbyid(numeric_id, with_tags=False)
         named = Gddl.getlevelsbyname(target)
         by_name = _match_by_name(named or [], target)
         choices: dict[int, object] = {int(lv.ID): lv for lv in by_name}
