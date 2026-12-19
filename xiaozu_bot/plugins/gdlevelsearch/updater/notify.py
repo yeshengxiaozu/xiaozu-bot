@@ -31,6 +31,37 @@ def _error_key(err: Exception) -> str:
     return f"{type(err).__name__}:{err!s}"
 
 
+async def _send_to_any_admin(
+    bot,
+    admins: list[str],
+    msg: str,
+    *,
+    success_label: str,
+    failure_fallback: str,
+) -> bool:
+    """Try each configured admin in turn; succeed once any recipient accepts it."""
+    qq = isinstance(bot, QQBot)
+    failures: list[str] = []
+    for admin in admins:
+        try:
+            await send_private(bot, _private_target(admin, qq=qq), msg)
+        except Exception as exc:
+            # SUPERUSERS may mix IDs across adapters (e.g. OneBot QQ number and
+            # QQ official openid); only log an error if every recipient fails.
+            failures.append(f"{admin}: {type(exc).__name__}: {exc}")
+            logger.debug(
+                f"[NOTIFY] send to {admin} failed ({type(exc).__name__}: {exc}); "
+                "trying next admin"
+            )
+            continue
+        logger.info(f"[NOTIFY] {success_label} sent to {admin}")
+        return True
+
+    detail = "; ".join(failures)
+    logger.error(f"[NOTIFY] 所有 SUPERUSERS 发送失败 ({detail})，{failure_fallback}")
+    return False
+
+
 async def report_error(title: str, err: Exception, context: dict | None = None):
     """
     统一错误上报函数
@@ -101,17 +132,13 @@ async def report_error(title: str, err: Exception, context: dict | None = None):
         logger.error(f"[NOTIFY] 没有配置 SUPERUSERS，错误报告只能写进日志：\n{msg}")
         return
 
-    for admin in admins:
-        try:
-            await send_private(
-                bot, _private_target(admin, qq=isinstance(bot, QQBot)), msg
-            )
-        except Exception:
-            # ⚠️ 防止"连通知系统也炸"：这个人发不出去就换下一个，最后写日志
-            logger.exception(f"[NOTIFY] 发给 {admin} 失败，错误报告写进日志：\n{msg}")
-            continue
-        logger.info(f"[NOTIFY] error sent to {admin}")
-        return
+    await _send_to_any_admin(
+        bot,
+        admins,
+        msg,
+        success_label="error",
+        failure_fallback=f"错误报告只能写进日志：\n{msg}",
+    )
 
 # ---------------------------------------------------------------------------
 # GD API 403 (usually a blocked egress node)
@@ -159,17 +186,13 @@ async def _send_forbidden_alert(request: str) -> bool:
         logger.error(f"[NOTIFY] 没有配置 SUPERUSERS，GD API 403 只能写进日志：{request}")
         return False
 
-    for admin in admins:
-        try:
-            await send_private(
-                bot, _private_target(admin, qq=isinstance(bot, QQBot)), msg
-            )
-        except Exception:
-            logger.exception(f"[NOTIFY] 发给 {admin} 失败，GD API 403 通知写进日志")
-            continue
-        logger.info(f"[NOTIFY] GD API 403 alert sent to {admin}")
-        return True
-    return False
+    return await _send_to_any_admin(
+        bot,
+        admins,
+        msg,
+        success_label="GD API 403 alert",
+        failure_fallback=f"GD API 403 通知只能写进日志：{request}",
+    )
 
 
 async def watch_gd_forbidden() -> None:

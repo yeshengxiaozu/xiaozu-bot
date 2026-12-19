@@ -4497,6 +4497,62 @@ class TestNotify:
 
         assert fresh.get_nowait() == "second"
 
+    async def test_多管理员任一成功即算成功_不打_error(
+        self, notify_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            notify_env.config,
+            "superusers",
+            {"3251605531", "F64625024CCE65B4A389808F50896488"},
+        )
+        attempts: list[str] = []
+        sent: list[str] = []
+        errors: list[str] = []
+
+        async def flaky_send(bot: Any, target: str, msg: str) -> None:
+            attempts.append(target)
+            # Fail the first recipient of each notification so the loop must
+            # fall back to the second admin regardless of set iteration order.
+            if len(attempts) % 2 == 1:
+                raise RuntimeError("invalid openid for qq adapter")
+            sent.append(target)
+
+        monkeypatch.setattr(notify, "send_private", flaky_send)
+        monkeypatch.setattr(notify.logger, "error", errors.append)
+        monkeypatch.setattr(notify.logger, "exception", errors.append)
+
+        await notify.report_error("数据更新失败", ValueError("boom"))
+        ok = await notify._send_forbidden_alert("POST boomlings")
+
+        assert ok is True
+        assert len(attempts) == 4
+        assert len(sent) == 2
+        assert errors == []
+
+    async def test_所有管理员都失败才记_error(
+        self, notify_env: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admins = {"3251605531", "F64625024CCE65B4A389808F50896488"}
+        monkeypatch.setattr(notify_env.config, "superusers", admins)
+        attempted: list[str] = []
+        errors: list[str] = []
+
+        async def always_fail(bot: Any, target: str, msg: str) -> None:
+            attempted.append(target)
+            raise RuntimeError("unreachable")
+
+        monkeypatch.setattr(notify, "send_private", always_fail)
+        monkeypatch.setattr(notify.logger, "error", errors.append)
+
+        await notify.report_error("数据更新失败", ValueError("boom"))
+        ok = await notify._send_forbidden_alert("POST boomlings")
+
+        assert ok is False
+        assert len(attempted) == 4
+        assert set(attempted) == admins
+        assert len(errors) == 2
+        assert all("所有 SUPERUSERS 发送失败" in msg for msg in errors)
+
 
 # ==========================================================================
 # updater/__init__.py —— 每日任务入口
