@@ -16,6 +16,7 @@ from nonebot.internal.adapter import Bot, Event
 
 from xiaozu_bot.utils.adapter_compat import get_user_context_id, send_image
 
+from ..api import gddlapi
 from ..api.gdapi import GDLevel, get_level_by_id, search_levels_by_name
 from ..api.gddlapi import Gddl, GDDLSearchEntry
 from ..api.http import request as http_request
@@ -29,6 +30,7 @@ from ..constants import (
     SOURCE_LOOKUP_TIMEOUT,
 )
 from ..render.draw import create_image_from_gdlevel
+from .performance import measure
 
 # Kill switch for the official GD server in *name* search. While it is off,
 # neither the fuzzy name endpoint nor the per-result difficulty lookup calls
@@ -255,6 +257,9 @@ def _lookup_sources(name: str) -> dict[str, object | None]:
     for source, future in futures.items():
         if source not in values and future.done():
             values[source] = _collect_result(future, source, name)
+    # The network worker may still be queued when the shared deadline expires.
+    if values.get("gddl") is None:
+        values["gddl"] = gddlapi.Gddl.snapshot_by_name(name)
     return values
 
 
@@ -264,6 +269,23 @@ def _gd_difficulty(level: GDLevel) -> str | None:
         return level.difficulty_label()
     except (IndexError, KeyError, TypeError, ValueError):
         return None
+
+
+def unique_local_id(name: str) -> int | None:
+    """Predict only. Online search still decides what to send."""
+    try:
+        entries = gddlapi.Gddl.snapshot_by_name(name) or []
+        ids = {_coerce_level_id(row.ID) for row in entries}
+        others = [
+            *Nlw.getlevelbyname(name), *Ratedplus.getlevelbyname(name),
+            Platapi.getlevelbyname(name), UnratedLevels.getlevelbyname(name),
+        ]
+        ids.update(_coerce_level_id(row.id) for row in others if row is not None)
+    except Exception as exc:
+        logger.debug(f"[gdsearch] local prediction skipped: {type(exc).__name__}")
+        return None
+    ids.discard(None)
+    return ids.pop() if len(ids) == 1 else None
 
 
 def search_by_name(name: str) -> SearchResults:
@@ -406,12 +428,12 @@ async def send_result(
     ``gdlevel`` is forwarded to the renderer so callers that already hold the
     official record do not pay for a second boomlings request.
     """
-    image = await create_image_from_gdlevel(level_id, gdlevel)
+    image = await measure("card", create_image_from_gdlevel(level_id, gdlevel))
     buffer = BytesIO()
     # PNG encoding of a full-size card is another few hundred milliseconds of
     # pure CPU; keep it off the event loop too.
-    await asyncio.to_thread(image.save, buffer, format="PNG", compress_level=2)
-    await send_image(bot, event, buffer)
+    await measure("png", asyncio.to_thread(image.save, buffer, format="PNG", compress_level=2))
+    await measure("send", send_image(bot, event, buffer))
 
 
 def _clear_all_sessions(event: Event) -> None:

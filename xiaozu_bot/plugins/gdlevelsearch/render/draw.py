@@ -30,6 +30,8 @@ from ..api.ratedplusapi import Ratedplus
 from ..api.thumbnail import fetch_thumbnail
 from ..api.unratedlevels import UnratedLevels
 from ..paths import PLUGIN_DIR, RES_DIR  # noqa: F401
+from ..services import prefetch
+from ..services.performance import measure
 from .theme import (  # noqa: F401
     CANVAS_H,
     CANVAS_W,
@@ -615,6 +617,23 @@ def _should_skip_gddl(level_id: int, gdlevel: GDLevel | None) -> bool:
     )
 
 
+async def _official_source(level_id: int):
+    level = await prefetch.official(level_id)
+    if level is not None:
+        return level
+    return await asyncio.to_thread(get_level_by_id, level_id)
+
+
+THUMBNAIL_BUDGET = 3.0
+
+
+async def _thumbnail_source(level_id: int):
+    try:
+        return await asyncio.wait_for(fetch_thumbnail(level_id), timeout=THUMBNAIL_BUDGET)
+    except asyncio.TimeoutError:
+        return None
+
+
 async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> FetchedData:
     """Fetch everything one card needs in parallel.
 
@@ -639,7 +658,7 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     gd_source = (
         _immediate(gdlevel)
         if gdlevel is not None
-        else asyncio.to_thread(get_level_by_id, level_id)
+        else _official_source(level_id)
     )
     skip_gddl = _should_skip_gddl(level_id, gdlevel)
     gddl_level_source = (
@@ -654,11 +673,11 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     )
     gdlevel_result, gddl_info, gddl_tags, thumb_bytes, aredl_description = (
         await asyncio.gather(
-            gd_source,
-            gddl_level_source,
-            gddl_tags_source,
-            fetch_thumbnail(level_id),
-            aredl_description_source,
+            measure("gd_wait", gd_source),
+            measure("gddl", gddl_level_source),
+            measure("tags", gddl_tags_source),
+            measure("thumb", _thumbnail_source(level_id)),
+            measure("aredl", aredl_description_source),
             return_exceptions=True,
         )
     )
@@ -718,6 +737,6 @@ async def create_image_from_gdlevel(
 ) -> Image.Image:
     """Render one level card on a worker thread so the event loop stays free."""
     fetched = await _fetch_all_data(level_id, gdlevel)
-    return await asyncio.to_thread(
+    return await measure("draw", asyncio.to_thread(
         create_level_image, _build_render_data(fetched)
-    )
+    ))

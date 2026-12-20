@@ -10,6 +10,8 @@ from nonebot.rule import Rule
 from xiaozu_bot.utils.adapter_compat import get_user_context_id
 
 from ..api.gdapi import GDAPIUnavailable
+from ..services import prefetch
+from ..services.performance import measure, tracked
 from ..services.search import (
     SearchResults,
     _clear_all_sessions,
@@ -17,6 +19,7 @@ from ..services.search import (
     getlevelinfo,
     search_by_name,
     send_result,
+    unique_local_id,
 )
 from .session import SessionStore, parse_choice
 
@@ -155,15 +158,25 @@ async def _handle_name_only(
 ) -> None:
     """The plain name path, used when the input cannot be an ID."""
     # 名称搜索（要打 GDDL，别堵事件循环）
-    results = await asyncio.to_thread(search_by_name, name)
-    if not results.sources_available:
-        await gdsearch.finish(SOURCES_UNAVAILABLE_MESSAGE)
-    if not results:
-        await gdsearch.finish(f"没有找到名为 '{name}' 的demon关卡")
-    await _show_name_results(bot, event, session_key, generation, name, results)
+    pending = prefetch.start(await asyncio.to_thread(unique_local_id, name))
+    token = prefetch.current.set(pending)
+    try:
+        results = await measure("name", asyncio.to_thread(search_by_name, name))
+        if not _sessions.is_latest(session_key, generation):
+            await gdsearch.finish()
+        if not results.sources_available:
+            await gdsearch.finish(SOURCES_UNAVAILABLE_MESSAGE)
+        if not results:
+            await gdsearch.finish(f"没有找到名为 '{name}' 的demon关卡")
+        await _show_name_results(bot, event, session_key, generation, name, results)
+    finally:
+        prefetch.current.reset(token)
+        if pending:
+            pending[1].cancel()
 
 
 @gdsearch.handle()
+@tracked
 async def handle_gdsearch(
     bot: Bot, event: Event, arg: Message = CommandArg()
 ) -> None:
@@ -190,8 +203,8 @@ async def handle_gdsearch(
     # 就显示谁，两边都有就都显示。ID 有结果时先出图（那是最精确的答案），
     # 名称命中随其后，同样直接出图或进选择器，不额外加说明文字。
     id_level, results = await asyncio.gather(
-        _lookup_level_by_id(level_id),
-        asyncio.to_thread(search_by_name, name),
+        measure("id", _lookup_level_by_id(level_id)),
+        measure("name", asyncio.to_thread(search_by_name, name)),
     )
 
     if id_level is not _ID_LOOKUP_UNAVAILABLE and id_level is not None:
@@ -217,6 +230,7 @@ async def handle_gdsearch(
 
 
 @gdsearchselect.handle()
+@tracked
 async def handle_choice(bot: Bot, event: Event) -> None:
     """处理用户对gdsearch返回多结果的回复"""
     session_key = get_user_context_id(event)
