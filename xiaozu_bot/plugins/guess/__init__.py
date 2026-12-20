@@ -26,27 +26,22 @@ from xiaozu_bot.utils.adapter_compat import (
     send_with_keyboard,
 )
 from xiaozu_bot.utils.async_tools import await_thread_completion
-from xiaozu_bot.utils.json_storage import JsonRedis, plugin_storage
+from xiaozu_bot.utils.json_storage import plugin_storage
 
 from .config import Config
 from .data import maps
+from .storage import GuessState
 
 # 相对本文件，不是相对当前工作目录 —— 换个地方启动 bot 也能找到题库
 _PLUGIN_DIR = Path(__file__).resolve().parent
 DATA_DIR = _PLUGIN_DIR / "data"
 PICTURES_DIR = _PLUGIN_DIR / "pictures"
-COOLDOWN_PREFIX = "guess_cooldown_"
-ANSWER_KEY = "guess_answer"
-ANSWER_POSITION_KEY = "guess_answer_position"
-ANSWER_ORI_KEY = "guess_ori"
-TOTAL_TRIES_KEY = "guess_total_tries"
-TOTAL_RIGHT_KEY = "guess_total_right"
 NOTHING_ANSWER = "NOTHING"
 NOISE_THRESHOLD = 300
 MAX_CROP_RETRIES = 20
 ANSWER_JPEG_QUALITY = 88
 
-r = JsonRedis(plugin_storage(__file__))
+r = GuessState(plugin_storage(__file__))
 
 __plugin_meta__ = PluginMetadata(
     name="guess",
@@ -256,7 +251,7 @@ def get_variance(image) -> tuple[float, float, float]:
     return (red, green, blue)
 
 
-# 只认这些后缀：目录里混进 storage.json / 缩略图之类的非图片文件时，
+# 只认这些后缀：目录里混进 state.json / 缩略图之类的非图片文件时，
 # 随机抽中它送进 Image.open 会抛 UnidentifiedImageError，整条出题路径就废了。
 _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"})
 
@@ -317,7 +312,7 @@ async def can_start(
     # (see guessstart / handle_guess_giveup). Starting is no longer throttled:
     # rate limiting happens on the official API side.
     session_id = getid(event)
-    answer = r.hget(ANSWER_KEY, session_id)
+    answer = r.session(session_id).get("answer")
     if answer is not None and answer != NOTHING_ANSWER and is_group_event(event):
         await matcher.finish(OPEN_QUESTION_MESSAGE, at_sender=True)
 
@@ -392,22 +387,8 @@ def _parse_position(position: str | None) -> list[tuple[int, int]] | None:
     return [(left, top), (right, bottom)]
 
 
-def _safe_hget(name: str, key: str) -> str | None:
-    """hget 拿到 None 时统一当「没这个字段」，别让调用方对 None 解引用。"""
-    value = r.hget(name, key)
-    return value if isinstance(value, str) else None
-
-
 def _clear_session(session_id: str) -> None:
-    """结束/放弃时把三个字段真正删掉。
-
-    之前只是把答案改成 NOTHING，字段永远留着，于是每个玩过的群都会永久
-    占一条记录，storage.json 只增不减。
-    """
-    with r.batch():
-        r.hdel(ANSWER_KEY, session_id)
-        r.hdel(ANSWER_ORI_KEY, session_id)
-        r.hdel(ANSWER_POSITION_KEY, session_id)
+    r.clear(session_id)
 
 
 def _unlink_quietly(path: Path | None) -> None:
@@ -481,7 +462,7 @@ def _cleanup_stale_backups() -> int:
     for path in orphans:
         if path.name.endswith(".png.prev"):
             target = path.with_name(path.name[: -len(".prev")])
-            active_answer = r.hget(ANSWER_KEY, target.stem)
+            active_answer = r.session(target.stem).get("answer")
             if (
                 not target.exists()
                 and active_answer is not None
@@ -521,14 +502,7 @@ async def guessstart(
     # nobody saw, plus a 45s cooldown that blocks the next *guess_start.
     # Private chats allow replacing an open question, so the old answer may be
     # a real one and is restored rather than dropped.
-    cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
-    previous = {
-        "cooldown": r.get(cooldown_key),
-        "cooldown_ttl": r.ttl(cooldown_key),
-        ANSWER_KEY: r.hget(ANSWER_KEY, session_id),
-        ANSWER_POSITION_KEY: r.hget(ANSWER_POSITION_KEY, session_id),
-        ANSWER_ORI_KEY: r.hget(ANSWER_ORI_KEY, session_id),
-    }
+    previous = r.snapshot(session_id)
 
     # Render the new crop into a per-attempt staging file first: a crop failure
     # or cancellation never touches an active question's picture on disk, and
@@ -538,8 +512,8 @@ async def guessstart(
         PICTURES_DIR / f".{session_id}.{os.getpid()}.{uuid.uuid4().hex}.crop.png"
     )
     has_active_previous = (
-        previous[ANSWER_KEY] is not None
-        and previous[ANSWER_KEY] != NOTHING_ANSWER
+        previous[0].get("answer") is not None
+        and previous[0].get("answer") != NOTHING_ANSWER
     )
     picture_backup: Path | None = None
     picture_replaced = False
@@ -554,22 +528,7 @@ async def guessstart(
         os.replace(staged_crop, cropped_path)
         picture_replaced = True
 
-        # can_start() only blocks a new question in groups, so a private chat may
-        # replace one. Drop the old registration before writing the new one so a
-        # later failure can never mix fields of the two questions; the snapshot
-        # above restores it when the picture does not go out.
-        if previous[ANSWER_KEY] is not None:
-            _clear_session(session_id)
-        # One snapshot write for the cooldown and the three hash fields.
-        with r.batch():
-            r.set(cooldown_key, answer, ex=45)
-            r.hset(ANSWER_KEY, session_id, answer)
-            r.hset(
-                ANSWER_POSITION_KEY,
-                session_id,
-                f"{left} {top} {right} {bottom}",
-            )
-            r.hset(ANSWER_ORI_KEY, session_id, str(image_path))
+        r.start(session_id, answer, f"{left} {top} {right} {bottom}", str(image_path))
 
         await send_image(
             bot,
@@ -592,25 +551,9 @@ async def guessstart(
     _discard_picture_backup(picture_backup)
 
 
-def _restore_guess_state(session_id: str, previous: dict) -> None:
-    """把开题前的答案/冷却放回去（send_image 失败时用）。"""
+def _restore_guess_state(session_id: str, previous: tuple) -> None:
     try:
-        with r.batch():
-            for name in (ANSWER_KEY, ANSWER_POSITION_KEY, ANSWER_ORI_KEY):
-                value = previous.get(name)
-                if isinstance(value, str):
-                    r.hset(name, session_id, value)
-                else:
-                    r.hdel(name, session_id)
-            cooldown_key = f"{COOLDOWN_PREFIX}{session_id}"
-            ttl = previous.get("cooldown_ttl")
-            value = previous.get("cooldown")
-            if isinstance(value, str) and isinstance(ttl, int) and ttl > 0:
-                r.set(cooldown_key, value, ex=ttl)
-            elif isinstance(value, str) and ttl == -1:
-                r.set(cooldown_key, value)
-            else:
-                r.delete(cooldown_key)
+        r.restore(session_id, previous)
     except Exception:
         logger.exception("guess: 恢复开题前的状态失败")
 
@@ -658,14 +601,14 @@ async def handle_guess_giveup(
     # the redraw/send below.
     lock = await _lock_session(session_id)
     try:
-        if r.ttl(f"{COOLDOWN_PREFIX}{session_id}") > 0:
+        if r.ttl(session_id) > 0:
             if is_qq(bot):
                 await bot.send(event, "不急嘛……让其他人再猜猜？")
             else:
                 await react(bot, event, "424")
             await guess_giveup.finish()
 
-        answer = r.hget(ANSWER_KEY, session_id)
+        answer = r.session(session_id).get("answer")
         if answer is None or answer == NOTHING_ANSWER:
             if is_qq(bot):
                 await send_with_keyboard(
@@ -678,8 +621,8 @@ async def handle_guess_giveup(
                 await react(bot, event, "10068")
             await guess_giveup.finish()
 
-        original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
-        position = _safe_hget(ANSWER_POSITION_KEY, session_id)
+        original_path = r.session(session_id).get("image_path")
+        position = r.session(session_id).get("position")
         _clear_session(session_id)
         cropped_path = PICTURES_DIR / f"{session_id}.png"
         answer_path = PICTURES_DIR / f"{session_id}_answer.jpg"
@@ -725,7 +668,7 @@ async def handle_guess(
     # pair its new question with the old answer.
     lock = await _lock_session(session_id)
     try:
-        answer = r.hget(ANSWER_KEY, session_id)
+        answer = r.session(session_id).get("answer")
         if answer is None or answer == NOTHING_ANSWER:
             if is_qq(bot):
                 await send_with_keyboard(
@@ -741,7 +684,7 @@ async def handle_guess(
         if guess_input in accepted.get(answer, set()):
             guess_input = answer
 
-        r.incr(TOTAL_TRIES_KEY)
+        r.increment("total_tries")
 
         if guess_input != answer:
             await react(bot, event, "424")
@@ -764,15 +707,15 @@ async def handle_guess(
             )
             await guess.finish()
 
-        original_path = _safe_hget(ANSWER_ORI_KEY, session_id)
-        position = _safe_hget(ANSWER_POSITION_KEY, session_id)
+        original_path = r.session(session_id).get("image_path")
+        position = r.session(session_id).get("position")
         _clear_session(session_id)
         cropped_path = PICTURES_DIR / f"{session_id}.png"
         answer_path = PICTURES_DIR / f"{session_id}_answer.jpg"
         try:
             if original_path is None:
                 logger.warning("guess: 会话 {} 缺原图路径，跳过画框", session_id)
-                r.incr(TOTAL_RIGHT_KEY)
+                r.increment("total_right")
                 await send_with_keyboard(
                     bot,
                     event,
@@ -785,7 +728,7 @@ async def handle_guess(
                         Path(original_path), position, answer_path
                     )
                 )
-                r.incr(TOTAL_RIGHT_KEY)
+                r.increment("total_right")
                 await send_image(
                     bot,
                     event,
@@ -806,8 +749,8 @@ async def handle_guess(
 async def handle_guess_count() -> None:
     # 第一次用的时候这两个键还不存在，直接把 None 打进句子里就成了
     # 「全服总共进行了None次猜测」。
-    t1 = r.get(TOTAL_TRIES_KEY) or 0
-    t2 = r.get(TOTAL_RIGHT_KEY) or 0
+    t1 = r.count("total_tries") or 0
+    t2 = r.count("total_right") or 0
     await guess_count.finish(f"全服总共进行了{t1}次猜测，猜对了{t2}道题。")
 
 
@@ -841,7 +784,7 @@ async def handle_guess_removecooldown(
     event: Event,
 ) -> None:
     session_id = getid(event)
-    r.set(f"{COOLDOWN_PREFIX}{session_id}", "removed", ex=1)
+    r.remove_cooldown(session_id)
     await guess_removecooldown.finish("已经移除你（或你所在群）的生成题目cd！")
 
 
@@ -850,6 +793,6 @@ async def handle_guess_cheat(
     bot: Bot, event: Event
 ) -> None:
     session_id = getid(event)
-    answer = r.hget(ANSWER_KEY, session_id)
+    answer = r.session(session_id).get("answer")
     await send_private_for_event(bot, event, str(session_id) + str(answer))
     await guess_cheat.finish()

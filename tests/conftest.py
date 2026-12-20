@@ -113,8 +113,6 @@ from nonebot.adapters.onebot.v11 import (  # noqa: E402
 )
 from nonebot.adapters.onebot.v11.event import Sender  # noqa: E402
 
-from xiaozu_bot.utils.json_storage import JsonRedis  # noqa: E402
-
 
 # --------------------------------------------------------------------------
 # 断网守卫
@@ -592,66 +590,23 @@ def stub_httpx(monkeypatch: pytest.MonkeyPatch, no_network: None) -> HttpxRouter
 
 
 # --------------------------------------------------------------------------
-# JsonRedis 存储
-# --------------------------------------------------------------------------
-@pytest.fixture
-def json_redis(tmp_path: Path) -> JsonRedis:
-    """一个干净的 JsonRedis，落在 tmp_path/storage.json，绝不碰仓库工作区。"""
-    return JsonRedis(tmp_path / "storage.json")
-
-
-@pytest.fixture
-def make_json_redis(tmp_path: Path) -> Callable[..., JsonRedis]:
-    """工厂：要几个独立的 JsonRedis 就造几个。
-
-    r1 = make_json_redis("a.json")
-    r2 = make_json_redis("b.json", initial={"k": "v"})
-    """
-    counter = {"n": 0}
-
-    def _make(
-        name: str | None = None,
-        *,
-        initial: dict[str, Any] | None = None,
-    ) -> JsonRedis:
-        if name is None:
-            counter["n"] += 1
-            name = f"storage_{counter['n']}.json"
-        redis = JsonRedis(tmp_path / name)
-        for key, value in (initial or {}).items():
-            redis.set(key, value)
-        return redis
-
-    return _make
-
-
 @pytest.fixture
 def patch_storage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Callable[..., JsonRedis]:
-    """把插件模块级的那个 `r = JsonRedis(plugin_storage(__file__))` 换成临时实例。
+) -> Callable[..., Any]:
+    """Load the real plugin model from an isolated JSON fixture."""
 
-    插件是在 import 期就把 JsonRedis 建好绑在模块上的，测试必须替换掉，
-    不然会读写 xiaozu_bot/plugins/<x>/data/storage.json。
-
-        from xiaozu_bot.plugins import jrrp
-        def test_jrrp(patch_storage):
-            r = patch_storage(jrrp, initial={"jrrp_12345": "66"})
-            ...
-    """
-
-    def _patch(
-        module: Any,
-        *,
-        initial: dict[str, Any] | None = None,
-        attr: str = "r",
-    ) -> JsonRedis:
-        filename = f"{module.__name__.replace('.', '_')}_{attr}.json"
-        redis = JsonRedis(tmp_path / filename)
-        for key, value in (initial or {}).items():
-            redis.set(key, value)
-        monkeypatch.setattr(module, attr, redis)
-        return redis
+    def _patch(module: Any, *, initial=None, attr: str = "r"):
+        path = tmp_path / module.__name__ / "state.json"
+        model = type(getattr(module, attr))
+        if initial is not None:
+            path.parent.mkdir(exist_ok=True)
+            payload = model(path).empty()
+            payload.update(initial)
+            path.write_text(_json.dumps(payload), encoding="utf-8")
+        state = model(path)
+        monkeypatch.setattr(module, attr, state)
+        return state
 
     return _patch
 

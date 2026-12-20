@@ -124,25 +124,12 @@ class TestJrrp:
 
     @pytest.fixture
     def store(self, patch_storage):
-        """把 jrrp.r 换成临时文件上的 JsonRedis"""
+        """Use an isolated luck document."""
         return patch_storage(jrrp)
 
     @pytest.fixture(autouse=True)
     def frozen_clock(self, monkeypatch):
-        """把 jrrp 看到的时钟钉死在中午，不许读真实挂钟。
-
-        源码第 50 行按 `(23-h)*3600 + (59-m)*60 + (59-s)` 算过期秒数，
-        真跑在本地时间 23:59:59 那一秒算出来就是 ex=0；JsonRedis 把
-        `now >= _exp` 当成已过期，于是 set 完立刻就读不回来了
-        （见下面 test_result_at_the_last_second_of_the_day_is_lost）。
-        不钉时钟的话，凡是断言「结果存下来了」的用例每天都有一秒钟是红的。
-
-        需要别的时刻的用例（测过期秒数那两组）在自己函数体里再 setattr
-        一次覆盖掉即可 —— monkeypatch 后设的生效，teardown 时逆序还原。
-
-        jrrp 现在是 `from datetime import datetime`，模块里的 `datetime`
-        就是那个**类**本身，所以桩只要提供 `.now()`。
-        """
+        """Freeze the clock away from the date boundary."""
         moment = real_datetime(2026, 7, 27, 12, 0, 0)
         monkeypatch.setattr(
             jrrp,
@@ -189,13 +176,13 @@ class TestJrrp:
         """摇完要把结果按 jrrp_<qq> 存起来"""
         monkeypatch.setattr(random, "randint", lambda a, b: 42)
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp"))
-        assert store.get(f"jrrp_{DEFAULT_USER_ID}") == "42"
+        assert store.lookup(str(DEFAULT_USER_ID)) == "42"
 
     async def test_second_call_returns_cached_value(
         self, store, fake_bot, make_group_event, monkeypatch
     ):
         """当天第二次问，直接把存下来的值念回去，而且不再摇新的"""
-        store.set(f"jrrp_{DEFAULT_USER_ID}", "66")
+        store.put(str(DEFAULT_USER_ID), "66")
 
         def boom(*_a, **_k):
             raise AssertionError("已经有缓存了就不该再摇")
@@ -207,7 +194,7 @@ class TestJrrp:
 
     async def test_cached_reply_ats_the_sender(self, store, fake_bot, make_group_event):
         """缓存分支带 at_sender=True，群里会 @ 提问的人"""
-        store.set(f"jrrp_{DEFAULT_USER_ID}", "66")
+        store.put(str(DEFAULT_USER_ID), "66")
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp"))
         assert MessageSegment.at(DEFAULT_USER_ID) in sent_messages(fake_bot)[0]
 
@@ -223,12 +210,12 @@ class TestJrrp:
         self, store, fake_bot, make_group_event, monkeypatch
     ):
         """缓存的键只带 QQ 号，不带群号，所以换个人就重新摇"""
-        store.set(f"jrrp_{DEFAULT_USER_ID}", "66")
+        store.put(str(DEFAULT_USER_ID), "66")
         monkeypatch.setattr(random, "randint", lambda a, b: 7)
 
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp", user_id=999))
         assert "7" in only_text(fake_bot)
-        assert store.get("jrrp_999") == "7"
+        assert store.lookup("999") == "7"
 
     async def test_true_sentinel_is_treated_as_no_cache(
         self, store, fake_bot, make_group_event, monkeypatch
@@ -237,12 +224,12 @@ class TestJrrp:
 
         源码里那句 `!= "True"` 是给早年存布尔值的旧数据兜底的。
         """
-        store.set(f"jrrp_{DEFAULT_USER_ID}", "True")
+        store.put(str(DEFAULT_USER_ID), "True")
         monkeypatch.setattr(random, "randint", lambda a, b: 55)
 
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp"))
         assert "55" in only_text(fake_bot)
-        assert store.get(f"jrrp_{DEFAULT_USER_ID}") == "55"
+        assert store.lookup(str(DEFAULT_USER_ID)) == "55"
 
     # ---- 过期时间算的是“到今天 23:59:59 还有几秒” ----------------------
     @pytest.mark.parametrize(
@@ -274,16 +261,16 @@ class TestJrrp:
         monkeypatch.setattr(random, "randint", lambda a, b: 42)
 
         recorded: list[tuple[str, Any, int | None]] = []
-        real_set = store.set
+        real_set = store.put
 
         def spy(key, value, ex=None):
-            recorded.append((key, value, ex))
-            real_set(key, value, ex=ex)
+            recorded.append((str(key), value, ex))
+            real_set(key, value, ex)
 
-        monkeypatch.setattr(store, "set", spy)
+        monkeypatch.setattr(store, "put", spy)
 
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp"))
-        assert recorded == [(f"jrrp_{DEFAULT_USER_ID}", "42", expected_ex)]
+        assert recorded == [(str(DEFAULT_USER_ID), "42", expected_ex)]
 
     async def test_result_at_the_last_second_of_the_day_survives(
         self, store, fake_bot, make_group_event, monkeypatch
@@ -301,7 +288,7 @@ class TestJrrp:
         monkeypatch.setattr(random, "randint", lambda a, b: 42)
 
         await run_handler(jrrp.jrrp, fake_bot, make_group_event("*jrrp"))
-        assert store.get(f"jrrp_{DEFAULT_USER_ID}") == "42"
+        assert store.lookup(str(DEFAULT_USER_ID)) == "42"
 
 
 # ==========================================================================
@@ -755,18 +742,18 @@ class TestZhuaCommand:
         first_name = zhua._available_files()[0]
         assert first_name.rsplit(".", 1)[0] in message.extract_plain_text()
         assert image_files(message)[0].endswith(first_name)
-        assert store.get(f"zhua_cd_{DEFAULT_USER_ID}") == "waiting"
+        assert store.lookup(str(DEFAULT_USER_ID)) == "waiting"
 
     async def test_cooldown_ttl_is_600(
         self, store, fake_bot, make_group_event, monkeypatch, fake_library
     ):
         monkeypatch.setattr(random, "choice", lambda seq: seq[0])
         await run_handler(zhua.zhua, fake_bot, make_group_event())
-        assert 0 < store.ttl(f"zhua_cd_{DEFAULT_USER_ID}") <= 600
+        assert 0 < store.ttl(str(DEFAULT_USER_ID)) <= 600
 
     async def test_cooldown_message(self, store, fake_bot, make_group_event):
         """冷却里再抓就报还剩几秒；ttl 返回 -1 表示这个键没设过期时间"""
-        store.set(f"zhua_cd_{DEFAULT_USER_ID}", "waiting")  # 没有 ex → ttl == -1
+        store.put(str(DEFAULT_USER_ID), "waiting")  # 没有 ex → ttl == -1
         assert await run_handler(zhua.zhua, fake_bot, make_group_event()) is True
         message = sent_messages(fake_bot)[0]
         assert "-1" in message.extract_plain_text()
@@ -775,7 +762,7 @@ class TestZhuaCommand:
     async def test_cooldown_message_reports_remaining_seconds(
         self, store, fake_bot, make_group_event
     ):
-        store.set(f"zhua_cd_{DEFAULT_USER_ID}", "waiting", ex=600)
+        store.put(str(DEFAULT_USER_ID), "waiting", seconds=600)
         await run_handler(zhua.zhua, fake_bot, make_group_event())
         # 报的是「还剩几秒」这个数，句子怎么写不管
         numbers = re.findall(r"\d+", only_text(fake_bot))
@@ -785,7 +772,7 @@ class TestZhuaCommand:
     async def test_cooldown_is_per_user(
         self, store, fake_bot, make_group_event, monkeypatch, fake_library
     ):
-        store.set(f"zhua_cd_{DEFAULT_USER_ID}", "waiting", ex=600)
+        store.put(str(DEFAULT_USER_ID), "waiting", seconds=600)
         monkeypatch.setattr(random, "choice", lambda seq: seq[0])
         await run_handler(zhua.zhua, fake_bot, make_group_event(user_id=999))
         # 换个人就照常发图，而不是那条冷却提示
@@ -2313,11 +2300,16 @@ async def open_private_guess(
     monkeypatch.setattr(random, "randint", lambda a, b: 0)
 
     session = guess.getid(event)
-    store.set(f"{guess.COOLDOWN_PREFIX}{session}", "OLD", ex=30)
+    store.put(session, "OLD", seconds=30)
     assert await run_handler(guess.guess_start_ultra, fake_bot, event) is True
 
     picture = pictures_dir / f"{session}.png"
     return store, session, picture, picture.read_bytes()
+
+
+def _seed_field(store, session, field, value):
+    with store.change() as data:
+        data["sessions"].setdefault(session, {})[field] = value
 
 
 class TestGuessCropAndSave:
@@ -2430,7 +2422,7 @@ class TestGuessPictureBackups:
 
         # Simulate an interrupted replacement where only .prev survived for an active round.
         active.unlink()
-        store.hset(guess.ANSWER_KEY, "10002", "旧题 Old")
+        _seed_field(store, "10002", "answer", "旧题 Old")
 
         assert guess._cleanup_stale_backups() == 0
         assert active.exists() and active.read_bytes() == b"active-crop"
@@ -2472,14 +2464,10 @@ class TestGuessCanStart:
     async def test_cooldown_does_not_block_starting_a_new_one(
         self, guess_env, fake_bot, make_group_event
     ):
-        """45 秒键现在只用来挡「刚出题就认输」，不再挡出新题
-
-        COOLDOWN_PREFIX 之所以还活着，是因为 handle_guess_giveup 那条分支在用它。
-        哪天有人把这个判断加回 can_start，这条会最先红。
-        """
+        """Cooldown only blocks giving up."""
         store, _, _ = guess_env
         session = "g" + str(DEFAULT_GROUP_ID)
-        store.set(f"{guess.COOLDOWN_PREFIX}{session}", "x", ex=45)
+        store.put(session, "x", seconds=45)
         event = make_group_event(message_id=13)
 
         finished = await run_coro(
@@ -2494,7 +2482,7 @@ class TestGuessCanStart:
         self, guess_env, fake_bot, make_group_event
     ):
         store, _, _ = guess_env
-        store.hset(guess.ANSWER_KEY, "g" + str(DEFAULT_GROUP_ID), "假图 Fake Level")
+        _seed_field(store, "g" + str(DEFAULT_GROUP_ID), "answer", "假图 Fake Level")
         event = make_group_event()
 
         finished = await run_coro(
@@ -2505,7 +2493,7 @@ class TestGuessCanStart:
         assert only_text(fake_bot)
         # 挡住了就不该把旧题的答案冲掉
         assert (
-            store.hget(guess.ANSWER_KEY, "g" + str(DEFAULT_GROUP_ID))
+            store.session("g" + str(DEFAULT_GROUP_ID)).get("answer")
             == "假图 Fake Level"
         )
 
@@ -2513,7 +2501,7 @@ class TestGuessCanStart:
         self, guess_env, fake_bot, make_group_event
     ):
         store, _, _ = guess_env
-        store.hset(guess.ANSWER_KEY, "g" + str(DEFAULT_GROUP_ID), guess.NOTHING_ANSWER)
+        _seed_field(store, "g" + str(DEFAULT_GROUP_ID), "answer", guess.NOTHING_ANSWER)
         event = make_group_event()
 
         finished = await run_coro(
@@ -2530,7 +2518,7 @@ class TestGuessCanStart:
         （旧题的答案会被新题直接覆盖掉，看着不像有意为之。）
         """
         store, _, _ = guess_env
-        store.hset(guess.ANSWER_KEY, str(DEFAULT_USER_ID), "假图 Fake Level")
+        _seed_field(store, str(DEFAULT_USER_ID), "answer", "假图 Fake Level")
         event = make_private_event()
 
         finished = await run_coro(
@@ -2567,9 +2555,9 @@ class TestGuessStart:
 
         await run_handler(guess.guess_start_ultra, fake_bot, make_group_event())
 
-        assert store.hget(guess.ANSWER_KEY, session) == "假图 Fake Level"
-        assert store.hget(guess.ANSWER_POSITION_KEY, session) == "10 10 74 74"
-        assert store.hget(guess.ANSWER_ORI_KEY, session) == str(
+        assert store.session(session).get("answer") == "假图 Fake Level"
+        assert store.session(session).get("position") == "10 10 74 74"
+        assert store.session(session).get("image_path") == str(
             data_dir / "Fake" / "Level" / "shot.png"
         )
 
@@ -2583,7 +2571,7 @@ class TestGuessStart:
         session = "g" + str(DEFAULT_GROUP_ID)
 
         await run_handler(guess.guess_start_ultra, fake_bot, make_group_event())
-        assert 0 < store.ttl(f"{guess.COOLDOWN_PREFIX}{session}") <= 45
+        assert 0 < store.ttl(session) <= 45
 
     async def test_two_starts_in_a_row_are_allowed(
         self, guess_env, fake_bot, make_private_event, monkeypatch
@@ -2605,7 +2593,7 @@ class TestGuessStart:
         )
 
         # 冷却键还在写（给认输用），但不再拦出新题
-        assert store.ttl(f"{guess.COOLDOWN_PREFIX}{session}") > 0
+        assert store.ttl(session) > 0
         assert len(sent_texts(fake_bot)) == 2
 
     async def test_sends_the_crop_with_a_prompt(
@@ -2632,7 +2620,7 @@ class TestGuessStart:
 
         await run_handler(guess.guess_start_ultra, fake_bot, make_private_event())
         assert (pictures_dir / f"{DEFAULT_USER_ID}.png").exists()
-        assert store.hget(guess.ANSWER_KEY, str(DEFAULT_USER_ID)) == "假图 Fake Level"
+        assert store.session(str(DEFAULT_USER_ID)).get("answer") == "假图 Fake Level"
 
     async def test_two_concurrent_starts_in_one_group_are_serialized(
         self, guess_env, fake_bot, make_group_event, monkeypatch
@@ -2802,11 +2790,11 @@ class TestGuessStart:
         # 私聊允许直接换题，所以这里存在"上一题还在"的情况
         event = make_private_event()
         session_id = guess.getid(event)
-        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
-        store.set(cooldown_key, "OLD", ex=30)
-        store.hset(guess.ANSWER_KEY, session_id, "旧答案")
-        store.hset(guess.ANSWER_POSITION_KEY, session_id, "1 2 3 4")
-        store.hset(guess.ANSWER_ORI_KEY, session_id, "old.png")
+        cooldown_key = session_id
+        store.put(cooldown_key, "OLD", seconds=30)
+        _seed_field(store, session_id, "answer", "旧答案")
+        _seed_field(store, session_id, "position", "1 2 3 4")
+        _seed_field(store, session_id, "image_path", "old.png")
 
         async def broken_send(*args, **kwargs):
             raise RuntimeError("适配器挂了")
@@ -2816,9 +2804,9 @@ class TestGuessStart:
         with pytest.raises(RuntimeError):
             await run_handler(guess.guess_start_ultra, fake_bot, event)
 
-        assert store.hget(guess.ANSWER_KEY, session_id) == "旧答案"
-        assert store.hget(guess.ANSWER_POSITION_KEY, session_id) == "1 2 3 4"
-        assert store.get(cooldown_key) == "OLD"
+        assert store.session(session_id).get("answer") == "旧答案"
+        assert store.session(session_id).get("position") == "1 2 3 4"
+        assert store.lookup(cooldown_key) == "OLD"
         assert store.ttl(cooldown_key) > 0
 
     async def test_send_failure_without_a_previous_question_clears_the_keys(
@@ -2831,7 +2819,7 @@ class TestGuessStart:
 
         event = make_group_event()
         session_id = guess.getid(event)
-        cooldown_key = f"{guess.COOLDOWN_PREFIX}{session_id}"
+        cooldown_key = session_id
 
         async def broken_send(*args, **kwargs):
             raise RuntimeError("适配器挂了")
@@ -2841,8 +2829,8 @@ class TestGuessStart:
         with pytest.raises(RuntimeError):
             await run_handler(guess.guess_start_ultra, fake_bot, event)
 
-        assert store.hget(guess.ANSWER_KEY, session_id) is None
-        assert store.exists(cooldown_key) is False
+        assert store.session(session_id).get("answer") is None
+        assert store.lookup(cooldown_key) is None
         assert not (pictures_dir / f"{session_id}.png").exists()
 
     async def test_send_failure_keeps_the_picture_in_sync_with_the_answer(
@@ -2858,9 +2846,9 @@ class TestGuessStart:
         store, session, picture, old_bytes = await open_private_guess(
             guess_env, fake_bot, event, monkeypatch
         )
-        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
-        position = store.hget(guess.ANSWER_POSITION_KEY, session)
-        original = store.hget(guess.ANSWER_ORI_KEY, session)
+        assert store.session(session).get("answer") == "旧题 Old"
+        position = store.session(session).get("position")
+        original = store.session(session).get("image_path")
         assert list(picture.parent.glob("*.prev")) == [], "发成功之后不该留备份"
 
         async def broken_send(*_args, **_kwargs):
@@ -2870,9 +2858,9 @@ class TestGuessStart:
         with pytest.raises(RuntimeError):
             await run_handler(guess.guess_start_ultra, fake_bot, event)
 
-        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
-        assert store.hget(guess.ANSWER_POSITION_KEY, session) == position
-        assert store.hget(guess.ANSWER_ORI_KEY, session) == original
+        assert store.session(session).get("answer") == "旧题 Old"
+        assert store.session(session).get("position") == position
+        assert store.session(session).get("image_path") == original
         assert picture.read_bytes() == old_bytes, "图必须和恢复后的答案还是同一题"
         assert list(picture.parent.glob("*.prev")) == []
 
@@ -2892,7 +2880,7 @@ class TestGuessStart:
         with pytest.raises(OSError):
             await run_handler(guess.guess_start_ultra, fake_bot, event)
 
-        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        assert store.session(session).get("answer") == "旧题 Old"
         assert picture.read_bytes() == old_bytes
         assert list(picture.parent.glob("*.prev")) == []
 
@@ -2911,7 +2899,7 @@ class TestGuessStart:
         with pytest.raises(OSError):
             await run_handler(guess.guess_start_ultra, fake_bot, event)
 
-        assert store.hget(guess.ANSWER_KEY, session) == "旧题 Old"
+        assert store.session(session).get("answer") == "旧题 Old"
         assert picture.exists()
         assert picture.read_bytes() == old_bytes
 
@@ -2932,9 +2920,9 @@ class TestGuessAnswer:
         original = half_and_half(tmp_path / "original.png")
         pictures_dir.mkdir(parents=True, exist_ok=True)
         (pictures_dir / f"{session}.png").write_bytes(b"question crop")
-        store.hset(guess.ANSWER_KEY, session, answer)
-        store.hset(guess.ANSWER_ORI_KEY, session, str(original))
-        store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
+        _seed_field(store, session, "answer", answer)
+        _seed_field(store, session, "image_path", str(original))
+        _seed_field(store, session, "position", "10 10 74 74")
         monkeypatch.setitem(
             guess.accepted, answer, {guess.formalize(answer), guess.formalize("假图")}
         )
@@ -2945,13 +2933,13 @@ class TestGuessAnswer:
         event = make_group_event(message_id=21)
         assert await run_handler(guess.guess, fake_bot, event, arg="假图") is True
         assert emoji_likes(fake_bot) == [(21, "10068")]
-        assert store.get(guess.TOTAL_TRIES_KEY) is None
+        assert store.count("total_tries") is None
 
     async def test_finished_question_is_not_guessable(
         self, guess_env, fake_bot, make_group_event
     ):
         store, _, _ = guess_env
-        store.hset(guess.ANSWER_KEY, "g" + str(DEFAULT_GROUP_ID), guess.NOTHING_ANSWER)
+        _seed_field(store, "g" + str(DEFAULT_GROUP_ID), "answer", guess.NOTHING_ANSWER)
         event = make_group_event(message_id=22)
         await run_handler(guess.guess, fake_bot, event, arg="假图")
         assert emoji_likes(fake_bot) == [(22, "10068")]
@@ -2965,9 +2953,9 @@ class TestGuessAnswer:
 
         assert await run_handler(guess.guess, fake_bot, event, arg="别的图") is True
         assert emoji_likes(fake_bot) == [(23, "424")]
-        assert store.get(guess.TOTAL_TRIES_KEY) == 1
-        assert store.get(guess.TOTAL_RIGHT_KEY) is None
-        assert store.hget(guess.ANSWER_KEY, session) == "假图 Fake Level"
+        assert store.count("total_tries") == 1
+        assert store.count("total_right") is None
+        assert store.session(session).get("answer") == "假图 Fake Level"
 
     async def test_wrong_guess_sometimes_resends_the_crop(
         self, started, fake_bot, make_group_event, monkeypatch
@@ -2994,9 +2982,9 @@ class TestGuessAnswer:
         assert "假图 Fake Level" in message.extract_plain_text()
         assert image_files(message)[0].endswith(f"{session}_answer.jpg")
         # 结束时字段是真的被删掉，题图与临时答案图一并清理，不留大文件残留
-        assert store.hget(guess.ANSWER_KEY, session) is None
-        assert store.get(guess.TOTAL_TRIES_KEY) == 1
-        assert store.get(guess.TOTAL_RIGHT_KEY) == 1
+        assert store.session(session).get("answer") is None
+        assert store.count("total_tries") == 1
+        assert store.count("total_right") == 1
         assert not (pictures_dir / f"{session}_answer.jpg").exists()
         assert not (pictures_dir / f"{session}.png").exists()
 
@@ -3005,7 +2993,7 @@ class TestGuessAnswer:
         await run_handler(guess.guess, fake_bot, make_group_event(), arg="假图")
         assert "假图 Fake Level" in sent_texts(fake_bot)[0]
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
-        assert store.hget(guess.ANSWER_KEY, session) is None
+        assert store.session(session).get("answer") is None
 
     async def test_answer_is_normalized_before_comparing(
         self, started, fake_bot, make_group_event
@@ -3016,7 +3004,7 @@ class TestGuessAnswer:
             guess.guess, fake_bot, make_group_event(), arg="  假图 FAKE-LEVEL!  "
         )
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
-        assert store.hget(guess.ANSWER_KEY, session) is None
+        assert store.session(session).get("answer") is None
 
     async def test_uppercase_alias_from_the_real_bank_is_accepted(
         self, guess_env, fake_bot, make_group_event, tmp_path
@@ -3026,25 +3014,25 @@ class TestGuessAnswer:
         answer = "潜在的一切 Potential for Anything"
         session = "g" + str(DEFAULT_GROUP_ID)
         original = half_and_half(tmp_path / "pfa.png")
-        store.hset(guess.ANSWER_KEY, session, answer)
-        store.hset(guess.ANSWER_ORI_KEY, session, str(original))
-        store.hset(guess.ANSWER_POSITION_KEY, session, "0 0 10 10")
+        _seed_field(store, session, "answer", answer)
+        _seed_field(store, session, "image_path", str(original))
+        _seed_field(store, session, "position", "0 0 10 10")
 
         await run_handler(guess.guess, fake_bot, make_group_event(), arg="VVVVVV")
         assert answer in sent_texts(fake_bot)[0]
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
-        assert store.hget(guess.ANSWER_KEY, session) is None
+        assert store.session(session).get("answer") is None
 
     async def test_guessing_is_allowed_during_the_cooldown(
         self, started, fake_bot, make_group_event
     ):
         """45 秒 cd 只挡出新题，不挡回答"""
         store, session, _ = started
-        store.set(f"{guess.COOLDOWN_PREFIX}{session}", "x", ex=45)
+        store.put(session, "x", seconds=45)
         await run_handler(guess.guess, fake_bot, make_group_event(), arg="假图")
         assert "假图 Fake Level" in sent_texts(fake_bot)[0]
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
-        assert store.hget(guess.ANSWER_KEY, session) is None
+        assert store.session(session).get("answer") is None
 
 
 class TestGuessGiveUp:
@@ -3055,9 +3043,9 @@ class TestGuessGiveUp:
         original = half_and_half(tmp_path / "original.png")
         pictures_dir.mkdir(parents=True, exist_ok=True)
         (pictures_dir / f"{session}.png").write_bytes(b"question crop")
-        store.hset(guess.ANSWER_KEY, session, "假图 Fake Level")
-        store.hset(guess.ANSWER_ORI_KEY, session, str(original))
-        store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
+        _seed_field(store, session, "answer", "假图 Fake Level")
+        _seed_field(store, session, "image_path", str(original))
+        _seed_field(store, session, "position", "10 10 74 74")
         return store, session, pictures_dir
 
     async def test_reveals_the_answer(self, started, fake_bot, make_group_event):
@@ -3071,14 +3059,14 @@ class TestGuessGiveUp:
         assert not (pictures_dir / f"{session}_answer.jpg").exists()
         assert not (pictures_dir / f"{session}.png").exists()
         # 结束时字段是真的被删掉，不再留一条值为 NOTHING 的僵尸记录
-        assert store.hget(guess.ANSWER_KEY, session) is None
+        assert store.session(session).get("answer") is None
 
     async def test_giveup_does_not_count_as_a_try(
         self, started, fake_bot, make_group_event
     ):
         store, _, _ = started
         await run_handler(guess.guess_giveup, fake_bot, make_group_event())
-        assert store.get(guess.TOTAL_TRIES_KEY) is None
+        assert store.count("total_tries") is None
 
     async def test_no_open_question(self, guess_env, fake_bot, make_group_event):
         event = make_group_event(message_id=31)
@@ -3088,12 +3076,12 @@ class TestGuessGiveUp:
     async def test_cooldown_blocks_giving_up(self, started, fake_bot, make_group_event):
         """出题后 45 秒内连认输都不让 —— cd 是共用同一个键判的"""
         store, session, _ = started
-        store.set(f"{guess.COOLDOWN_PREFIX}{session}", "x", ex=45)
+        store.put(session, "x", seconds=45)
         event = make_group_event(message_id=32)
 
         assert await run_handler(guess.guess_giveup, fake_bot, event) is True
         assert emoji_likes(fake_bot) == [(32, "424")]
-        assert store.hget(guess.ANSWER_KEY, session) == "假图 Fake Level"
+        assert store.session(session).get("answer") == "假图 Fake Level"
 
 
 class TestGuessConcurrency:
@@ -3116,9 +3104,9 @@ class TestGuessConcurrency:
         old_original = half_and_half(tmp_path / "old-original.png")
         pictures_dir.mkdir(parents=True, exist_ok=True)
         (pictures_dir / f"{session}.png").write_bytes(b"old question picture")
-        store.hset(guess.ANSWER_KEY, session, "旧题 Old")
-        store.hset(guess.ANSWER_ORI_KEY, session, str(old_original))
-        store.hset(guess.ANSWER_POSITION_KEY, session, "10 10 74 74")
+        _seed_field(store, session, "answer", "旧题 Old")
+        _seed_field(store, session, "image_path", str(old_original))
+        _seed_field(store, session, "position", "10 10 74 74")
 
         # 下一道题：裁出来是 64x64 纯红，旧题原图是 200x200，两者一眼能分。
         new_source = two_tone(data_dir / "New" / "shot.png", (255, 0, 0), (0, 255, 0))
@@ -3178,7 +3166,7 @@ class TestGuessConcurrency:
         assert "旧题 Old" in giveup_caption
 
         # 最后收敛到新题：答案、题图、备份目录三者一致。
-        assert store.hget(guess.ANSWER_KEY, session) == "新题 New"
+        assert store.session(session).get("answer") == "新题 New"
         assert image_size(pictures_dir / f"{session}.png") == (64, 64)
         assert list(pictures_dir.glob("*.prev")) == []
         assert guess._session_locks == {}
@@ -3204,8 +3192,8 @@ class TestGuessMisc:
         self, guess_env, fake_bot, make_group_event
     ):
         store, _, _ = guess_env
-        store.set(guess.TOTAL_TRIES_KEY, 17)
-        store.set(guess.TOTAL_RIGHT_KEY, 5)
+        with store.change() as data:
+            data["statistics"].update(total_tries=17, total_right=5)
         await run_handler(guess.guess_count, fake_bot, make_group_event())
         # 报的是这两个数，句子怎么组织不管
         assert re.findall(r"\d+", only_text(fake_bot)) == ["17", "5"]
@@ -3213,7 +3201,7 @@ class TestGuessMisc:
     async def test_remove_cooldown(self, guess_env, fake_bot, make_group_event):
         store, _, _ = guess_env
         session = "g" + str(DEFAULT_GROUP_ID)
-        store.set(f"{guess.COOLDOWN_PREFIX}{session}", "x", ex=45)
+        store.put(session, "x", seconds=45)
 
         assert (
             await run_handler(guess.guess_removecooldown, fake_bot, make_group_event())
@@ -3221,14 +3209,14 @@ class TestGuessMisc:
         )
         assert only_text(fake_bot)
         # 实现是把 cd 改成 1 秒而不是删掉，ttl 会立刻落到 0（判定用的是 > 0）
-        assert store.ttl(f"{guess.COOLDOWN_PREFIX}{session}") <= 0
+        assert store.ttl(session) <= 0
 
     async def test_cheat_sends_a_private_message(
         self, guess_env, fake_bot, make_group_event
     ):
         store, _, _ = guess_env
         session = "g" + str(DEFAULT_GROUP_ID)
-        store.hset(guess.ANSWER_KEY, session, "假图 Fake Level")
+        _seed_field(store, session, "answer", "假图 Fake Level")
 
         assert (
             await run_handler(guess.guess_cheat, fake_bot, make_group_event()) is True

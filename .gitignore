@@ -275,9 +275,7 @@ xiaozu_bot/plugins/gdlevelsearch/data/*.tmp
 xiaozu_bot/plugins/gdlevelsearch/data/.staging/
 
 # 所有插件的 data/ 一律不进仓库。
-# 这里面是运行时数据（人品、游戏局面、题库、关卡缓存……），而且每个插件在
-# **模块级**就 `r = JsonRedis(plugin_storage(__file__))`，也就是说光 import
-# 就会把 data/storage.json 连目录一起建出来。
+# Plugin snapshots and migrated state are runtime data.
 #
 # 以前这里是一个插件一行（zhua/ jrrp/ roulette/ game/ ...）。别再那样写：
 # 那样每加一个新插件，CI 的「干净检出守卫」都会在它第一次 push 时红一次，

@@ -59,12 +59,6 @@ dev = [
 tts = [
     "mlx-audio",
 ]
-# 所有插件都改用 JsonRedis 了，bot 本身不再需要 redis。
-# 只有 scripts/migrate_redis_to_json.py 要拿它把老数据搬出来，搬完就可以卸了。
-migrate = [
-    "redis>=5.0.0",
-]
-
 # PEP 735 规定 dependency-groups 是**顶层**表，不是 [project] 的子表。
 # 之前写成 [project.dependency-groups]，setuptools 校验 [project] 时会直接报
 # 「`project` must not contain {'dependency-groups'} properties」，
@@ -285,7 +279,7 @@ ignore = [
     "TRY301",  # raise-within-try
     "PTH105", "PTH107", "PTH109", "PTH118", "PTH123",
               # os.replace / os.remove / os.getcwd / os.path.join / open —— 这几个都是
-              # **刻意**用 os 层的：paths.publish() 和 JsonRedis._save() 靠 os.replace
+              # **刻意**用 os 层的：paths.publish() 和 write_json_atomic() 靠 os.replace
               # 的原子性保证「不会读到写一半的文件」，注释里写得很清楚。
               # Path.replace 底层是同一个系统调用，但把这些改掉只是换个写法、
               # 没有任何收益，反而会让那几段注释对不上代码。

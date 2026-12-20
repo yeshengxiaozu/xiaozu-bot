@@ -3042,16 +3042,6 @@ class TestDailyDemonPure:
     ) -> None:
         assert dailydemon.today_seed(day) == expected
 
-    def test_key_format(self) -> None:
-        assert (
-            dailydemon._key(FIXED_DAY)
-            == "dailydemon_2026-07-26"
-        )
-        assert (
-            dailydemon._key(date(2026, 1, 2))
-            == "dailydemon_2026-01-02"
-        )
-
     def test_today_passthrough(self) -> None:
         assert dailydemon._today(FIXED_DAY) is FIXED_DAY
 
@@ -3086,7 +3076,7 @@ class TestDailyDemonStorage:
     ) -> None:
         patch_storage(
             dailydemon,
-            initial={dailydemon.RECENT_KEY: stored},
+            initial={"recent_level_ids": stored},
         )
         assert dailydemon.get_recent() == []
 
@@ -3097,7 +3087,7 @@ class TestDailyDemonStorage:
         patch_storage(
             dailydemon,
             initial={
-                dailydemon.RECENT_KEY: [
+                "recent_level_ids": [
                     1,
                     "2",
                     "-3",
@@ -3121,7 +3111,7 @@ class TestDailyDemonStorage:
         r = patch_storage(dailydemon)
         dailydemon.remember(10)
         dailydemon.remember(20)
-        assert r.get(dailydemon.RECENT_KEY) == [10, 20]
+        assert r.recent() == [10, 20]
 
     def test_remember_moves_existing_to_the_end(
         self,
@@ -3130,11 +3120,11 @@ class TestDailyDemonStorage:
         r = patch_storage(
             dailydemon,
             initial={
-                dailydemon.RECENT_KEY: [1, 2, 3]
+                "recent_level_ids": [1, 2, 3]
             },
         )
         dailydemon.remember(2)
-        assert r.get(dailydemon.RECENT_KEY) == [
+        assert r.recent() == [
             1,
             3,
             2,
@@ -3147,13 +3137,13 @@ class TestDailyDemonStorage:
         r = patch_storage(
             dailydemon,
             initial={
-                dailydemon.RECENT_KEY: list(
+                "recent_level_ids": list(
                     range(dailydemon.RECENT_KEEP)
                 )
             },
         )
         dailydemon.remember(1000)
-        kept = r.get(dailydemon.RECENT_KEY)
+        kept = r.recent()
         assert len(kept) == dailydemon.RECENT_KEEP
         assert kept[-1] == 1000
         assert kept[0] == 1
@@ -3172,7 +3162,7 @@ class TestDailyDemonStorage:
         patch_storage(
             dailydemon,
             initial={
-                "dailydemon_2026-07-26": "12345"
+                "daily_levels": {"2026-07-26": {"value": "12345", "expires_at": None}}
             },
         )
         assert dailydemon.get_cached_id(FIXED_DAY) == 12345
@@ -3189,7 +3179,7 @@ class TestDailyDemonStorage:
         patch_storage(
             dailydemon,
             initial={
-                "dailydemon_2026-07-26": garbage
+                "daily_levels": {"2026-07-26": {"value": garbage, "expires_at": None}}
             },
         )
         assert dailydemon.get_cached_id(FIXED_DAY) is None
@@ -3201,7 +3191,7 @@ class TestDailyDemonStorage:
         patch_storage(
             dailydemon,
             initial={
-                "dailydemon_2026-07-26": "1"
+                "daily_levels": {"2026-07-26": {"value": "1", "expires_at": None}}
             },
         )
         assert (
@@ -3221,7 +3211,7 @@ class TestDailyDemonFlow:
         patch_storage(
             dailydemon,
             initial={
-                "dailydemon_2026-07-26": "555"
+                "daily_levels": {"2026-07-26": {"value": "555", "expires_at": None}}
             },
         )
         fake = FakeGddl()
@@ -3245,7 +3235,7 @@ class TestDailyDemonFlow:
         r = patch_storage(
             dailydemon,
             initial={
-                "dailydemon_2026-07-26": "555"
+                "daily_levels": {"2026-07-26": {"value": "555", "expires_at": None}}
             },
         )
         fake = FakeGddl(search_payload={"total": 100})
@@ -3258,7 +3248,7 @@ class TestDailyDemonFlow:
         got, err = dailydemon.get_daily_demon(FIXED_DAY)
         assert got == 555
         assert err == ""
-        assert r.get("dailydemon_2026-07-26") == "555"
+        assert r.lookup("2026-07-26") == "555"
         assert fake.search_calls == []
         assert fake.index_calls == []
 
@@ -3339,15 +3329,15 @@ class TestDailyDemonFlow:
         assert got == level.ID
         assert err == ""
         assert (
-            r.get("dailydemon_2026-07-26")
+            r.lookup("2026-07-26")
             == "31415"
         )
         assert (
             dailydemon.KEEP_SECONDS - 5
-            <= r.ttl("dailydemon_2026-07-26")
+            <= r.ttl("2026-07-26")
             <= dailydemon.KEEP_SECONDS
         )
-        assert r.get(dailydemon.RECENT_KEY) == [31415]
+        assert r.recent() == [31415]
 
     def test_first_candidate_not_recent_stops_immediately(
         self,
@@ -3375,7 +3365,7 @@ class TestDailyDemonFlow:
         patch_storage(
             dailydemon,
             initial={
-                dailydemon.RECENT_KEY: [100]
+                "recent_level_ids": [100]
             },
         )
         fresh = make_gddl_level(200)
@@ -3411,7 +3401,7 @@ class TestDailyDemonFlow:
         patch_storage(
             dailydemon,
             initial={
-                dailydemon.RECENT_KEY: [100]
+                "recent_level_ids": [100]
             },
         )
         repeated = make_gddl_level(100)
@@ -3452,13 +3442,11 @@ class TestDailyDemonFlow:
         assert err
         assert len(fake.index_calls) == dailydemon.MAX_REROLL
         assert (
-            r.get("dailydemon_2026-07-26")
+            r.lookup("2026-07-26")
             is None
         )
-        assert (
-            r.get(dailydemon.RECENT_KEY)
-            is None
-        )
+        assert r.recent() == []
+        assert not r.file_path.exists()
 
     def test_two_different_days_pick_independently(
         self,
@@ -3481,11 +3469,11 @@ class TestDailyDemonFlow:
             date(2026, 7, 27)
         )
         assert (
-            r.get("dailydemon_2026-07-26")
+            r.lookup("2026-07-26")
             is not None
         )
         assert (
-            r.get("dailydemon_2026-07-27")
+            r.lookup("2026-07-27")
             is not None
         )
 

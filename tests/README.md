@@ -9,7 +9,7 @@
 | `test_env_loading.py` | `utils/env.py` 与 `bot.py` 环境变量加载 |
 | `test_http.py` | `utils/http_client.py` 传输策略、重试与密钥脱敏 |
 | `test_args_parser.py` / `test_gd_args.py` | 通用参数与 GD 命令参数解析 |
-| `test_json_storage.py` / `test_json_storage_sweep.py` | `utils/json_storage.py`、清扫节流与 Redis 迁移脚本 |
+| `test_json_storage.py` / `test_plugin_state.py` | 原子写入、脚本入口、插件状态、过期和失败保护 |
 | `test_gdapi.py` | `gdlevelsearch/api/gdapi.py`（GD 官方服务器协议解析） |
 | `test_gd_sources.py` / `test_listsapi.py` / `test_nlw_name_index.py` | GDDL / NLW / plat / rated+ / lists / icons / dailydemon 数据源与索引 |
 | `test_gd_resilience.py` | 离线回退、代理与外部故障韧性 |
@@ -41,7 +41,7 @@ python -m pytest tests --cov=xiaozu_bot --cov-report=term-missing
 
 ## 常用 Fixture
 
-- **存储**：`json_redis`（落在 `tmp_path/storage.json`）、`make_json_redis(name, initial=...)`、`patch_storage(module, initial=...)`（替换插件模块级 `r` 并在测后还原，避免污染 `data/`）。
+- **存储**：`patch_storage(module, initial=...)` 在 tmp_path 下用业务字段初始化插件模型，并在测试后还原模块引用。
 - **事件与 Bot**：`make_group_event(text, ...)`、`make_private_event(text, ...)`、`onebot_adapter`、`fake_bot`（记录 `.calls` / `.called_apis`，用 `.api_results` 预设返回值）。
 - **网络**：
   - `no_network`（**autouse**）：分四层拦死真实出网——① `requests` / `httpx` transport；② `http.client`（含 `urllib`/`httplib2`，不放行环回防代理穿透）；③ 清代理环境变量并禁用 `urllib.request.getproxies`；④ 裸 socket（仅放行环回，保 Windows ProactorEventLoop self-pipe）。勿改 `no_network`，模拟请求一律用桩。

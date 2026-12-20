@@ -40,10 +40,10 @@ def test_nonebot_is_initialized_with_none_driver() -> None:
 
 
 def test_json_storage_imports_and_exports() -> None:
-    """xiaozu_bot.utils.json_storage 能 import，JsonRedis / plugin_storage 都在"""
+    """Check the public JSON helpers."""
     mod = importlib.import_module("xiaozu_bot.utils.json_storage")
 
-    assert hasattr(mod, "JsonRedis")
+    assert hasattr(mod, "write_json_atomic")
     assert hasattr(mod, "plugin_storage")
 
 
@@ -72,72 +72,16 @@ def test_gdapi_exposes_official_song_map() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2. JsonRedis fixture
-# ---------------------------------------------------------------------------
-
-
-def test_json_redis_roundtrip(json_redis, tmp_path) -> None:
-    """json_redis fixture 存得进读得出，而且文件落在 tmp_path 里"""
-    json_redis.set("hello", "world")
-
-    assert json_redis.get("hello") == "world"
-    assert json_redis.exists("hello") is True
-    # 没设过期时间的键，ttl 按 redis 语义返回 -1
-    assert json_redis.ttl("hello") == -1
-    assert json_redis.get("missing") is None
-    assert json_redis.ttl("missing") == -2
-
-    # 落盘路径必须在 tmp_path 下，绝不能写进仓库工作区
-    assert json_redis.file_path == tmp_path / "storage.json"
-    assert json_redis.file_path.exists()
-
-    # 换一个实例重新读同一个文件，数据还在 —— 证明真的写盘了
-    reopened = type(json_redis)(json_redis.file_path)
-    assert reopened.get("hello") == "world"
-
-    json_redis.delete("hello")
-    assert json_redis.exists("hello") is False
-
-
-def test_json_redis_hash_and_keys(json_redis) -> None:
-    """哈希操作和 keys 的 glob 匹配都对得上 JsonRedis 的实现"""
-    json_redis.hset("bag", "a", 1)
-    json_redis.hset("bag", "b", 2)
-
-    assert json_redis.hget("bag", "a") == 1
-    assert json_redis.hexists("bag", "b") is True
-    assert json_redis.hexists("bag", "zzz") is False
-    assert sorted(json_redis.hkeys("bag")) == ["a", "b"]
-
-    json_redis.set("roulette_status_1", "x")
-    json_redis.set("roulette_status_2", "y")
-    # 调用方是用关键字传的，参数名必须是 pattern
-    assert sorted(json_redis.keys(pattern="roulette_status*")) == [
-        "roulette_status_1",
-        "roulette_status_2",
-    ]
-
-
-def test_make_json_redis_gives_independent_stores(make_json_redis) -> None:
-    """make_json_redis 每次给的是互不干扰的实例，initial 也能预填"""
-    a = make_json_redis("a.json", initial={"k": "va"})
-    b = make_json_redis("b.json")
-
-    assert a.get("k") == "va"
-    assert b.get("k") is None
-    assert a.file_path != b.file_path
-
-
 def test_patch_storage_swaps_plugin_module_storage(patch_storage, tmp_path) -> None:
     """patch_storage 能把插件模块级的 r 换掉，测完自动还原"""
     jrrp = importlib.import_module("xiaozu_bot.plugins.jrrp")
     original = jrrp.r
 
-    patched = patch_storage(jrrp, initial={"jrrp_12345": "66"})
+    patched = patch_storage(jrrp, initial={"users": {"12345": {"value": "66", "expires_at": None}}})
 
     assert jrrp.r is patched
     assert jrrp.r is not original
-    assert jrrp.r.get("jrrp_12345") == "66"
+    assert jrrp.r.lookup("12345") == "66"
     assert tmp_path in jrrp.r.file_path.parents
 
 

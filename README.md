@@ -28,11 +28,9 @@
 python -m pip install -e .
 # 可选
 python -m pip install -e ".[tts]"      # say 用的 mlx_audio，仅 Apple Silicon
-python -m pip install -e ".[migrate]"  # 只有从旧 Redis 迁数据时才要
 ```
 
-不再依赖 Redis——持久化改用 `JsonRedis`（`xiaozu_bot/utils/json_storage.py`），数据落在
-各插件的 `data/storage.json`。
+各插件用独立的标准 JSON 数据模型，运行时无需 Redis。状态文件为各插件的 `data/state.json`，旧格式不再自动导入。上线与回退见 [维护手册](MAINTAINING.md#插件状态升级)。
 
 ## 配置
 

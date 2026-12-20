@@ -8,9 +8,10 @@ from nonebot.permission import SUPERUSER
 from nonebot.plugin import PluginMetadata
 
 from xiaozu_bot.utils.adapter_compat import get_user_id, send_image
-from xiaozu_bot.utils.json_storage import JsonRedis, plugin_storage
+from xiaozu_bot.utils.json_storage import plugin_storage
 
 from .config import Config
+from .storage import CatchState
 
 __plugin_meta__ = PluginMetadata(
     name="zhua",
@@ -19,7 +20,7 @@ __plugin_meta__ = PluginMetadata(
     config=Config,
 )
 
-r = JsonRedis(plugin_storage(__file__))
+r = CatchState(plugin_storage(__file__))
 
 # 图库目录。以前写的是相对当前工作目录，换个地方启动就找不到图。
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -121,9 +122,8 @@ def _available_files() -> list[str]:
 @zhua.handle()
 async def handle_zhua(bot: Bot, event: Event) -> None:
     user_id = get_user_id(event)
-    cooldown_key = f"zhua_cd_{user_id}"
-    if r.get(cooldown_key) == "waiting":
-        remaining = r.ttl(cooldown_key)
+    if r.lookup(user_id) == "waiting":
+        remaining = r.ttl(user_id)
         if remaining != -2:
             await zhua.finish(f"别抓啦，{remaining}秒后再来吧", at_sender=True)
 
@@ -136,7 +136,7 @@ async def handle_zhua(bot: Bot, event: Event) -> None:
     image_path = DATA_DIR / file_name
     # 冷却必须在发图**之前**写：放在后面时，连发两条都会在开头读到
     # "没有冷却"，于是 10 分钟冷却被直接绕过。
-    r.set(cooldown_key, "waiting", ex=600)
+    r.start(user_id)
     try:
         await send_image(
             bot,
@@ -148,7 +148,7 @@ async def handle_zhua(bot: Bot, event: Event) -> None:
         )
     except Exception:
         # 没发出去就别把冷却占着
-        r.delete(cooldown_key)
+        r.cancel(user_id)
         raise
     await zhua.finish()
 

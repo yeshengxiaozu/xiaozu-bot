@@ -132,27 +132,21 @@ jobs:
       #    pip 会自动放行该包的预发布版。实测 `pip install -e .` 直接就把
       #    0.1.0rc5 装上了。
       #
-      # 2. `[migrate]` —— 也就是 redis。tests/test_json_storage.py 里
-      #    TestMigrateScriptRun 那个 fixture 现在是 `pytest.importorskip("redis")`，
-      #    没装也只会 SKIP 不会 ERROR。但我们**希望这 8 个用例在 CI 上真的跑**
-      #    （搬家脚本坏了得有人知道），所以这里显式装上。
-      #    换句话说：装它是为了多测一点，不是为了绕过什么。
-      #
-      # 3. 测试工具单独列，**没有**用 `.[dev]`：dev extra 里有 `pyright[nodejs]`，
+      # 2. 测试工具单独列，**没有**用 `.[dev]`：dev extra 里有 `pyright[nodejs]`，
       #    会顺带拖一整个 Node 运行时下来，而这个工作流根本不跑类型检查。
       #
-      # 4. **没装** `[tts]`：里面的 mlx-audio 只有 Apple Silicon 的包，
+      # 3. **没装** `[tts]`：里面的 mlx-audio 只有 Apple Silicon 的包，
       #    Linux runner 上装不上。say 插件是在 handler 里才 import 它的，
       #    不装不影响任何插件加载，也不影响测试。
       #
-      # 5. pillow **不钉版本**，跟着 pyproject 的 `pillow>=10.0.0` 走。
+      # 4. pillow **不钉版本**，跟着 pyproject 的 `pillow>=10.0.0` 走。
       #    这里以前钉着 `pillow<12`，因为 guess 的 get_variance() 用了
       #    Pillow 12 才标废弃的 image.getdata()，撞上 pytest 的
       #    `error::DeprecationWarning:xiaozu_bot` 会挂 19 个用例。
       #    现在 get_variance() 改成 ImageStat 了，装最新的 Pillow 就行 ——
       #    CI 装的依赖集必须和用户实际装到的一样，否则测了个寂寞。
       # ------------------------------------------------------------------
-      # 6. 测试工具**钉死版本**，理由和上面 ruff 那条一模一样：
+      # 5. 测试工具**钉死版本**，理由和上面 ruff 那条一模一样：
       #    pytest-asyncio 在小版本之间改过 ini 选项名（0.23 那次、0.24 引入
       #    asyncio_default_fixture_loop_scope、1.0 删掉 event_loop fixture），
       #    不钉的话哪天它再改一次，一个你什么都没推的日子 CI 就红了。
@@ -160,7 +154,7 @@ jobs:
       - name: 装依赖
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[migrate]" \
+          python -m pip install -e . \
             pytest==9.1.1 pytest-asyncio==1.4.0 pytest-cov==7.1.0
 
       - name: 记一下实际装了什么版本
@@ -170,22 +164,6 @@ jobs:
       # 干净检出守卫 —— 这一步专门盯「本地过、CI 挂」里最常见的那一类：
       # import 期的文件系统副作用。
       #
-      # 每个插件在**模块级**就 `r = JsonRedis(plugin_storage(__file__))`，
-      # 而 JsonRedis 会把 xiaozu_bot/plugins/<x>/data/storage.json 连同目录
-      # 一起建出来。开发机上这些 data/ 早就存在了，从来不会暴露问题；
-          # CI 上是全新检出，data/ 是空的（git 里只有一份手写白名单
-          # gdlevelsearch/data/unrated_levels.json，其余全被 .gitignore 挡掉），
-          # 所有目录都是这一刻现建的。
-      #
-      # 只做收集（--collect-only）就足以 import 到每一个插件模块，
-      # 比跑全量快得多，还顺带验证了这个 Python 版本上所有模块都 import 得动。
-      #
-      # 跑完 git status 必须是空的。实测这一步会新建 5 个文件：
-      #   game / gdlevelsearch / guess / jrrp / zhua 各一个 data/storage.json，
-      # 五个都已经在 .gitignore 里，所以 git status 看不见它们。
-      # 以后谁加了新插件却忘了配 .gitignore，会在这里就红，
-      # 而不是等到某次 commit 不小心把 storage.json 混进去。
-      # ------------------------------------------------------------------
       - name: 干净检出守卫（import 期文件副作用）
         # 只在生产用的那个版本上跑。fail-fast: false + 多版本矩阵的话，
         # 同一个问题会被原样报三遍，看着像三个 bug。

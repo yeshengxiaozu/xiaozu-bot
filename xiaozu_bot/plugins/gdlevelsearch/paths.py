@@ -12,5 +12,5 @@ DATA_DIR = PLUGIN_DIR / "data"
 ICONS_ZIP = RES_DIR / "icons_uhd.zip"
 
 
-def storage(name: str = "storage.json") -> Path:
+def storage(name: str = "state.json") -> Path:
     return plugin_storage(PLUGIN_DIR / "__init__.py", name)

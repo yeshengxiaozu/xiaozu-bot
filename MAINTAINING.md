@@ -43,7 +43,7 @@
 | `tests/test_updater.py::TestSetupUpdaterSslPatch` | `setup_updater()` 不得全局改写标准库 SSL 工厂 |
 | `tests/test_updater.py::TestPaths` | staging → 正式目录原子发布与 50% 下限保护 |
 | `tests/test_updater_isolation.py` & `TestDependencyIsolation` | 单源失败隔离与 `reload_all()` 必执行 |
-| `tests/test_json_storage.py::TestLoadAndSave` | 损坏 `storage.json` 改名 `.broken` 兜底，不拖垮 import |
+| `tests/test_plugin_state.py` | 损坏 `state.json` 保持原样并禁写，写盘失败保留上个版本 |
 | `tests/test_small_plugins.py`（`TestGuess*` 空题库守卫） | 题库为空时 `*guess_start` 死循环 |
 | `tests/test_audit_scripts.py::test_no_secret_shaped_literals_in_the_tree` | 防止 API key 字面量重新写入源码/文档 |
 
@@ -81,7 +81,7 @@ CI 钉死的测试依赖版本在 `.github/workflows/ci.yml`（`pytest` / `pytes
 
 ```bash
 py -3.13 -m venv .venv313
-.venv313/Scripts/python -m pip install -e ".[migrate]" pytest pytest-asyncio pytest-cov
+.venv313/Scripts/python -m pip install -e . pytest pytest-asyncio pytest-cov
 .venv313/Scripts/python -m pytest tests -q
 ```
 
@@ -90,7 +90,7 @@ py -3.13 -m venv .venv313
 ## 4. 加新插件检查清单
 
 - [ ] 放 `xiaozu_bot/plugins/<名字>/`，`pyproject.toml` 自动扫描；导出 `__plugin_meta__` 与带默认值的 `Config`
-- [ ] 持久化用 `JsonRedis(plugin_storage(__file__))`，`xiaozu_bot/plugins/*/data/*` 已由 `.gitignore` 覆盖
+- [ ] 持久化用 `PluginState` 子类与 `plugin_storage(__file__)`，`xiaozu_bot/plugins/*/data/*` 已由 `.gitignore` 覆盖
 - [ ] 需要显示在 `*help` 里则登记到 `xiaozu_bot/plugins/xiaozubot_help/commands.py::COMMANDS`
 - [ ] 不强制写测试，推送前本地跑一遍 `python -m pytest tests -q` 和 `ruff check .`
 
@@ -131,3 +131,18 @@ python scripts/run_updater.py tpl  # 安全试跑：仅 1 个请求，产出中�
 - **`iconrender` 与 AREDL 负缓存**：`icons.zip` 首次渲染玩家图标时按需双检锁加载；`aredlapi.py` 仅在 HTTP 200、`level_id` 与 `two_player` 均匹配且显式含 `description` 字段时才负缓存空串。
 
 **当前已知低优先测试覆盖盲区**（非缺陷，有空再补）：`utils/async_tools.py::await_thread_completion`、`api/gdapi.py::_raise_if_blocked` / `_parse_user_response`、`utils/http_client.py::close_*`、`utils/adapter_compat.py::extract_sent_message_id` / `send_forward`、`commands/help.py` 的 `*gdsearch_update` handler。
+
+## 搜关性能与 GDDL 限流
+
+- `[gdsearch.perf]` 只存最近 512 次处理的内存样本。至少 20 次且距上次汇总满一小时后，下一次结束时输出一条 INFO。重启丢弃未汇总样本。每列依次为样本数、中位数、P95、最大值，时间单位毫秒。没有逐次性能日志或独立性能文件。
+- `image` 和 `other` 从处理函数进入到退出，含选择器。后者也含取消或无效选择。`name`、`id` 为搜索，`card` 包含获取资料与合图，`png` 编码，`send` 为适配器发送。`gd_wait`、`prefetch_wait`、`gddl`、`tags`、`aredl`、`thumb` 可能重叠，不能直接相加。仅缩略图设 3 秒额外上限。
+- 本地名称候选唯一且为正 ID 才预取 GD 详情，独立线程最多 2 个，没有空位则正常查询。在线合并后仅相同 ID 可复用。预取失效仍走原流程，不抢跑 GDDL。名称收集超时会重查内存快照，保留线上明确空结果。
+- 后台 GDDL 扫描最多 3 个工作线程，每次起发至少间隔 1.25 秒。每页最多 4 次 HTTP 请求，失败等待 5、15、30 秒。429 全扫描共享冷却，采用退避与 Retry-After 的较大值，超过 300 秒放弃本轮。交互请求不加入该队列。看 `[gddl_store] scan` 的 attempts、rate_limits 和 failures，按每百页比较多轮。
+- 缺首页、总数无效、没有可用结果、新鲜记录不足旧量一半或缺页且无旧记录时拒绝发布，任务层报告失败。后续空页重试耗尽按缺页处理。部分发布按 ID 补旧，检查 `partial`、`failedPages`、`partialRuns`。单轮至少 10 页或连续 3 轮部分发布触发 ERROR，正常恢复后计数清零。任务 completed 仅代表写入成功。
+
+## 插件状态升级
+
+1. 只支持各插件自己的 data/state.json，schema_version 为 1。更新前停止旧实例，备份并核对四份状态，禁止新旧程序同时写。没有文件会从空状态启动，不会读取旧 storage.json。已完成转换的实例无需再次转换。
+2. jrrp 保存 users，zhua 保存 cooldowns，guess 保存 sessions、cooldowns 与 statistics，gdlevelsearch 保存 daily_levels 和 recent_level_ids。expires_at 为绝对时间，过期项不会重新激活。
+3. 验证日期、冷却截止时间、累计统计和答题状态。出现 [state] 错误时保留原件，修复或恢复备份后重启。每次变更先写临时文件、fsync 并原子替换，再提交内存。
+4. 回退旧版本前停止新实例，备份 state.json。先对账切换后的业务更新，恢复旧版对应的 storage.json 再启动。仅回退代码会丢失可见状态。

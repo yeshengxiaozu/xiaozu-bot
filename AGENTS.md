@@ -6,7 +6,7 @@
 
 - `xiaozu_bot/plugins/`：各机器人插件。核心 `gdlevelsearch` 的 GD 社区术语、官方关 ID 约定与各数据源定位见 `xiaozu_bot/plugins/gdlevelsearch/DOMAIN.md`。
 - `xiaozu_bot/utils/`：适配器兼容层（`adapter_compat.py`）、JSON 持久化（`json_storage.py`）、HTTP 客户端（`http_client.py`）、共享配置与 `.env` 加载。
-- `scripts/`：不依赖 QQ 连接的本地更新、搜图和旧 Redis 迁移脚本（必须从仓库根目录运行）。
+- `scripts/`：不依赖 QQ 连接的本地更新和搜图脚本（必须从仓库根目录运行）。
 - `tests/`：使用 NoneBot `~none` driver 的离线单元测试（脚手架见 `tests/README.md`）。
 - 配套文档：跨文件架构地图见 `CLAUDE.md`；测试、CI 与线上排障手册见 `MAINTAINING.md`。
 
@@ -15,7 +15,7 @@
 支持 Python 3.10+（CI 常规测 3.10 / 3.13，每周一跑 3.10–3.13）。以下命令均在根目录执行：
 
 ```bash
-python -m pip install -e ".[dev]"        # 基础用 -e .；迁旧 Redis 加 .[migrate]
+python -m pip install -e ".[dev]"        # 基础用 -e .
 python bot.py                            # 启动 bot（或装 nb-cli 后 nb run --reload）
 python scripts/run_updater.py            # 联网刷新 GD 缓存到 gdlevelsearch/data/
 python scripts/try_search.py Tartarus    # 本地搜图烟测，输出写入 temp/
@@ -50,14 +50,14 @@ ruff check .                             # CI 阻塞门禁（自动修用 --fix�
 - **并发与异步边界**：
   - `on_command` 默认 `block=False`，会话型命令须用会话代际号 + 超时任务身份校验（`timeout_tasks.get(key) is asyncio.current_task()`）。
   - `on_message` 选择器优先级必须**小于**命令优先级（靠 `block=False` 不吞群聊，勿调高 priority）。
-  - `publish()`、网络请求、Pillow 合图等重同步工作放 `asyncio.to_thread`；线程内不可碰 asyncio 对象，也不要把 `JsonRedis` 批处理（`r.batch()`）丢进后台线程。
+  - `publish()`、网络请求、Pillow 合图等重同步工作放 `asyncio.to_thread`；线程内不可碰 asyncio 对象。
 - **只读共享缓存与哨兵**：
   - `render/theme.py` / `draw.py` 中带 `lru_cache` 的对象（底图、渐变、缩放图、遮罩、字体等）修改前必须 `.copy()`。
   - 缺失文件占位一律用 `Path | None = None`，不要用 `Path()`（`bool(Path())` 为 `True` 且指向 `"."`）。
   - 测试里直接改 `nlwlevels` 后须补调 `nlwapi._rebuild_dicts()` 刷新名称索引。
 - **网络、存储与运行时不变量**：
   - `utils/http_client.py` 中 `_SYSTEM_PROXY = _detect_system_proxy()` 后紧跟 `_shield_plain_clients_from_system_socks()` **不可删、不可调序**，否则 QQ 适配器在真实环境会误读系统 SOCKS 代理报缺 `python-socks`（离线单测复现不了）。
-  - `JsonRedis` 的过期包装壳 `{"_val", "_exp"}` 不是 hash，hash 接口统一走 `_as_hash()`，`get()` 复查 `_exp`。
+  - `PluginState` 使用绝对时间 `expires_at`，读取时即检查过期。损坏文件禁止覆盖，变更须先落盘再更新内存。
   - 缩略图读缓存损坏时仅记日志并视为 miss，不直接 `unlink`（避免并发误删）；`say` 空闲卸载须先拿 `_TTS_SEMAPHORE`；`render/draw.py::_should_skip_gddl` 不可跳过 `stars == 0` 的关卡。
 - **测试与审查**：
   - 测试必须离线，网络用 `stub_requests` / `stub_httpx`，写盘用 `tmp_path`，插件存储用 `patch_storage`；断言盯行为/状态/数字，不钉整句文案。
@@ -66,7 +66,7 @@ ruff check .                             # CI 阻塞门禁（自动修用 --fix�
 ## 修改原则
 
 - 改动保持聚焦，修改命令、插件、适配器或更新器时同步更新相关测试和文档。
-- 持久化统一使用 `JsonRedis`，不重新引入 Redis 运行时依赖；不恢复已下线的 `game` 插件或 roulette 轮盘/蓝莓功能。
+- 插件持久化统一用 `PluginState` 与独立的 JSON 数据模型。不要跨 await 持有 `change()`，不重新引入 Redis 运行时依赖；不恢复已下线的 `game` 插件或 roulette 轮盘/蓝莓功能。
 - 新插件放 `xiaozu_bot/plugins/<name>/`，沿用 `__plugin_meta__`、`Config`（必填项给默认值）和 `adapter_compat.py`。
 - 提交前查 `git status`，确保无 `.env`、临时文件或 `data/` 运行产物（`gdlevelsearch/data/unrated_levels.json` 为手写入库白名单，除外）。
 

@@ -16,9 +16,8 @@ from datetime import date, datetime
 from nonebot import logger, on_command
 from nonebot.internal.adapter import Bot, Event
 
-from xiaozu_bot.utils.json_storage import JsonRedis
-
 from ..api.gddlapi import Gddl
+from ..services.daily_storage import DailyState
 from ..services.search import send_result
 
 # 挑关卡的条件
@@ -37,26 +36,20 @@ FILTERS = {
 # 和别的插件一样放自己的 data 目录，这个目录的 *.json 已经在 .gitignore 里了
 from ..paths import storage
 
-r = JsonRedis(storage())
+r = DailyState(storage())
 
-KEY_PREFIX = "dailydemon_"
 # 存两天，跨天之后旧的自动过期，不用手动清
 KEEP_SECONDS = 2 * 24 * 3600
 
 # 最近挑过的关卡 id，用来避免短期内重样。
 # 池子里两千多关，但新 demon 评级之后会不断掉进这个区间，池子是一直在变的，
 # 光靠日期种子并不能保证不撞车，所以显式记一份最近的。
-RECENT_KEY = "dailydemon_recent"
 RECENT_KEEP = 30      # 记最近 30 次
 MAX_REROLL = 5        # 撞车最多再挑几次，每次都是一个 HTTP 请求，别太多
 
 
 def _today(today: date | None = None) -> date:
     return today or datetime.now().astimezone().date()
-
-
-def _key(day: date) -> str:
-    return f"{KEY_PREFIX}{day.isoformat()}"
 
 
 def today_seed(today: date | None = None) -> int:
@@ -67,7 +60,7 @@ def today_seed(today: date | None = None) -> int:
 
 def get_recent() -> list[int]:
     """最近挑过的关卡 id"""
-    value = r.get(RECENT_KEY)
+    value = r.recent()
     if not isinstance(value, list):
         return []
     return [int(x) for x in value if str(x).lstrip("-").isdigit()]
@@ -77,12 +70,12 @@ def remember(level_id: int) -> None:
     """把这次挑的记进最近列表，只留最后 RECENT_KEEP 条"""
     recent = [x for x in get_recent() if x != level_id]
     recent.append(level_id)
-    r.set(RECENT_KEY, recent[-RECENT_KEEP:])
+    r.remember(recent[-RECENT_KEEP:])
 
 
 def get_cached_id(today: date | None = None) -> int | None:
     """看今天是不是已经挑过了"""
-    cached = r.get(_key(_today(today)))
+    cached = r.lookup(_today(today).isoformat())
     if cached is None:
         return None
     try:
@@ -135,8 +128,8 @@ def get_daily_demon(
     if level is None:
         return None, "取今日关卡失败，等会再试试"
 
-    r.set(_key(day), str(level.ID), ex=KEEP_SECONDS)
-    remember(level.ID)
+    updated = [item for item in recent if item != level.ID] + [level.ID]
+    r.save_day(day.isoformat(), level.ID, updated[-RECENT_KEEP:], KEEP_SECONDS)
     logger.info(f"[dailydemon] {day} 定为 {level.Name}（ID {level.ID}），已存下")
     return level.ID, ""
 
