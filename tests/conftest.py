@@ -843,7 +843,7 @@ def repo_root() -> Path:
 # 这几个函数原来定义在 tests/test_small_plugins.py 里，别的测试文件靠
 # `from tests.test_small_plugins import ...` 拿过去用 —— 那样 test_small_plugins.py
 # 就删不掉了，而「不想要的测试可以整个文件删掉」是这套测试的基本约定
-# （见 MAINTAINING.md 第 5 节）。放在 conftest 里就没这个问题。
+# （见 MAINTAINING.md「怎么安全删测试」）。放在 conftest 里就没这个问题。
 #
 # 另外注意：nonebot 要是改了内部 API，全仓库的 handler 测试都是从这里进去的，
 # 改这一处就能让几百个用例一起恢复。
