@@ -22,12 +22,14 @@ from .gddl_fields import normalize_snapshot_row
 DATA_FILE = DATA_DIR / "gddl_levels.json"
 
 PAGE_SIZE = 25
-FETCH_INTERVAL = 5
-FETCH_WORKERS = 5
-# Backoff between attempts on the same page. The old single 60s wait parked a
-# worker for a minute on one hiccup; three short waits recover from the same
-# blip in 35s worst case and give a flaky page two more chances instead of one.
-RETRY_DELAYS = (5, 10, 20)
+FETCH_INTERVAL = 3
+FETCH_WORKERS = 3
+# Backoff between attempts on the same page. Three escalating waits give a
+# rate-limit window time to refill while keeping total scan time bounded.
+RETRY_DELAYS = (5, 15, 30)
+# Escalate partial snapshot publication from WARNING to ERROR once this many
+# pages fail to recover; isolated page blips are safely covered by old data.
+PARTIAL_ERROR_THRESHOLD = 10
 
 levels: list[dict[str, Any]] = []
 by_id: dict[int, dict[str, Any]] = {}
@@ -337,16 +339,37 @@ def fetch_all_levels() -> FetchResult | None:
     except ImportError:  # standalone updater script mode
         from gddlapi import Gddl
 
+    cooldown_lock = threading.Lock()
+    cooldown_until = 0.0
+
+    def push_cooldown(delay: float) -> None:
+        nonlocal cooldown_until
+        target = time.monotonic() + delay
+        with cooldown_lock:
+            cooldown_until = max(cooldown_until, target)
+
+    def wait_for_cooldown() -> None:
+        with cooldown_lock:
+            remaining = cooldown_until - time.monotonic()
+        if remaining > 0:
+            time.sleep(remaining)
+
     def page(number: int) -> dict[str, Any] | None:
         return Gddl._searchlevels_online(
-            page=number, limit=PAGE_SIZE, sort="ID", sort_direction="asc"
+            page=number,
+            limit=PAGE_SIZE,
+            sort="ID",
+            sort_direction="asc",
+            quiet=True,
         )
 
     def fetch_with_retry(number: int) -> dict[str, Any] | None:
+        wait_for_cooldown()
         payload = page(number)
         for delay in RETRY_DELAYS:
             if payload is not None:
                 return payload
+            push_cooldown(delay)
             logger.warning(f"[gddl_store] page {number} failed; retrying in {delay}s")
             time.sleep(delay)
             payload = page(number)
@@ -370,8 +393,11 @@ def fetch_all_levels() -> FetchResult | None:
                 seen[row["id"]] = row
 
         for batch_start in range(1, pages, FETCH_WORKERS):
-            # Keep a short pause between batches to avoid overwhelming the API.
-            time.sleep(FETCH_INTERVAL)
+            # Keep a pause between batches, extending it if any worker recently
+            # triggered a shared rate-limit cooldown.
+            with cooldown_lock:
+                remaining = cooldown_until - time.monotonic()
+            time.sleep(max(FETCH_INTERVAL, remaining))
             batch = range(batch_start, min(batch_start + FETCH_WORKERS, pages))
             futures = {
                 executor.submit(fetch_with_retry, number): number for number in batch
@@ -380,8 +406,9 @@ def fetch_all_levels() -> FetchResult | None:
                 number = futures[future]
                 payload = future.result()
                 if payload is None:
-                    logger.error(
-                        f"[gddl_store] page {number} failed twice; will retain old records"
+                    logger.warning(
+                        f"[gddl_store] page {number} failed after "
+                        f"{1 + len(RETRY_DELAYS)} attempts; will retain old records"
                     )
                     failed_pages.append(number)
                     continue
@@ -414,10 +441,14 @@ def refresh(path: Path | None = None, reload_after: bool = True) -> bool:
         logger.exception("[gddl_store] snapshot write failed")
         return False
     if result.failed_pages:
-        logger.warning(
+        summary = (
             f"[gddl_store] partial snapshot published: failed_pages={result.failed_pages}, "
             f"reused_old_levels={retained_count}"
         )
+        if len(result.failed_pages) >= PARTIAL_ERROR_THRESHOLD:
+            logger.error(summary)
+        else:
+            logger.warning(summary)
     if reload_after:
         _rebuild_indexes(levels_to_save, stamp)
     return True

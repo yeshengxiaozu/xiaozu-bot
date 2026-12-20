@@ -702,10 +702,13 @@ class Gddl:
         limit: int = 1,
         sort: str = "ID",
         sort_direction: str | None = None,
+        *,
+        quiet: bool = False,
         **filters: Any,
     ) -> dict[str, Any] | None:
         url = "https://gdladder.com/api/levels"
         headers = _headers()
+        log_failure = logger.warning if quiet else logger.error
         params: dict[str, Any] = {
             "page": max(0, page),
             "limit": limit,
@@ -745,7 +748,7 @@ class Gddl:
                     allow_retry=True,
                 )
         except (httpx.HTTPError, ValueError) as e:
-            logger.error(f"[gddl] 搜索失败: {e}")
+            log_failure(f"[gddl] 搜索失败: {e}")
             return None
         if response.status_code != HTTP_OK:
             logger.warning(f"[gddl] 搜索接口返回 {response.status_code}，参数 {params}")
@@ -753,10 +756,10 @@ class Gddl:
         try:
             payload = response.json()
         except (ValueError, TypeError):
-            logger.error("[gddl] 搜索接口返回了无法解析的 JSON")
+            log_failure("[gddl] 搜索接口返回了无法解析的 JSON")
             return None
         if not isinstance(payload, dict) or "data" not in payload:
-            logger.error("[gddl] 搜索接口返回了无效的 payload")
+            log_failure("[gddl] 搜索接口返回了无效的 payload")
             return None
         return payload
 

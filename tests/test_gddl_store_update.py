@@ -16,13 +16,16 @@ from xiaozu_bot.plugins.gdlevelsearch import gddl_store, gddlapi
 from xiaozu_bot.plugins.gdlevelsearch.updater import notify as notify_module
 
 
-def test_fetch_all_levels_uses_five_request_batches(
+def test_fetch_all_levels_uses_configured_worker_batches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    workers = gddl_store.FETCH_WORKERS
+    total_pages = 1 + workers * 2
+    total_levels = total_pages * gddl_store.PAGE_SIZE
     active = 0
     max_active = 0
     lock = threading.Lock()
-    first_batch = threading.Barrier(5)
+    first_batch = threading.Barrier(workers)
     calls: list[int] = []
     sleeps: list[float] = []
 
@@ -36,11 +39,11 @@ def test_fetch_all_levels_uses_five_request_batches(
             max_active = max(max_active, active)
             calls.append(page)
         try:
-            if 1 <= page <= 5:
+            if 1 <= page <= workers:
                 first_batch.wait(timeout=2)
             start = page * gddl_store.PAGE_SIZE
             return {
-                "total": 275,
+                "total": total_levels,
                 "data": [
                     {"id": start + offset}
                     for offset in range(gddl_store.PAGE_SIZE)
@@ -64,9 +67,9 @@ def test_fetch_all_levels_uses_five_request_batches(
     levels = gddl_store.fetch_all_levels()
 
     assert levels is not None
-    assert len(levels.levels) == 275
-    assert max_active == 5
-    assert sorted(calls) == list(range(11))
+    assert len(levels.levels) == total_levels
+    assert max_active == workers
+    assert sorted(calls) == list(range(total_pages))
     assert sleeps == [gddl_store.FETCH_INTERVAL, gddl_store.FETCH_INTERVAL]
 
 
@@ -118,7 +121,10 @@ def test_failed_page_walks_the_whole_backoff(
 def test_fetch_all_levels_collects_failed_pages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+    errors: list[str] = []
+
+    def fake_page(page: int = 0, **kwargs: Any) -> dict[str, Any] | None:
+        assert kwargs.get("quiet") is True
         if page == 2:
             return None
         start = page * gddl_store.PAGE_SIZE
@@ -129,12 +135,105 @@ def test_fetch_all_levels_collects_failed_pages(
 
     monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
     monkeypatch.setattr(gddl_store.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(gddl_store.logger, "error", errors.append)
 
     result = gddl_store.fetch_all_levels()
 
     assert result is not None
     assert result.failed_pages == [2]
     assert {level["id"] for level in result.levels} == set(range(50))
+    assert errors == []
+
+
+def test_shared_cooldown_extends_next_batch_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    sleeps: list[float] = []
+    failed_once = False
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    def fake_page(page: int = 0, **__: Any) -> dict[str, Any] | None:
+        nonlocal failed_once
+        if page == 1 and not failed_once:
+            failed_once = True
+            return None
+        return {"total": gddl_store.PAGE_SIZE * (gddl_store.FETCH_WORKERS + 2), "data": [{"id": page + 1}]}
+
+    monkeypatch.setattr(gddlapi.Gddl, "_searchlevels_online", staticmethod(fake_page))
+    monkeypatch.setattr(gddl_store.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(gddl_store.time, "sleep", fake_sleep)
+
+    result = gddl_store.fetch_all_levels()
+
+    assert result is not None
+    assert result.failed_pages == []
+    # Because mocked sleep does not advance `now`, the next batch observes the
+    # full shared cooldown (RETRY_DELAYS[0] > FETCH_INTERVAL) instead of firing early.
+    assert gddl_store.RETRY_DELAYS[0] in sleeps
+    assert sleeps.count(gddl_store.RETRY_DELAYS[0]) >= 2
+
+
+def test_searchlevels_online_quiet_downgrades_transient_http_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    def fail_request(*_args: Any, **_kwargs: Any) -> Any:
+        raise httpx.ConnectError("429")
+
+    monkeypatch.setattr(gddlapi, "http_request", fail_request)
+    monkeypatch.setattr(gddlapi.logger, "error", errors.append)
+    monkeypatch.setattr(gddlapi.logger, "warning", warnings.append)
+
+    assert gddlapi.Gddl._searchlevels_online(page=0, quiet=True) is None
+    assert errors == []
+    assert len(warnings) == 1
+
+    assert gddlapi.Gddl._searchlevels_online(page=0, quiet=False) is None
+    assert len(errors) == 1
+
+
+def test_refresh_escalates_to_error_only_at_failed_page_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot_path = tmp_path / "gddl_levels.json"
+    errors: list[str] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(gddl_store.logger, "error", errors.append)
+    monkeypatch.setattr(gddl_store.logger, "warning", warnings.append)
+
+    monkeypatch.setattr(
+        gddl_store,
+        "fetch_all_levels",
+        lambda: gddl_store.FetchResult(
+            levels=[{"id": 1}], failed_pages=[2], fetched_at="now"
+        ),
+    )
+    assert gddl_store.refresh(snapshot_path, reload_after=False) is True
+    assert errors == []
+    assert len(warnings) == 1
+
+    many_failed = list(range(1, gddl_store.PARTIAL_ERROR_THRESHOLD + 1))
+    monkeypatch.setattr(
+        gddl_store,
+        "fetch_all_levels",
+        lambda: gddl_store.FetchResult(
+            levels=[{"id": 1}], failed_pages=many_failed, fetched_at="now"
+        ),
+    )
+    assert gddl_store.refresh(snapshot_path, reload_after=False) is True
+    assert len(errors) == 1
+    assert "partial snapshot published" in errors[0]
 
 
 def test_refresh_merges_old_data_for_failed_page_by_id(
