@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +18,12 @@ from nonebot import logger
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from ..paths import DATA_DIR
-from .gddl_fields import normalize_snapshot_row
+from .gddl_fields import is_two_player_row, normalize_snapshot_row
 
 DATA_FILE = DATA_DIR / "gddl_levels.json"
 
 PAGE_SIZE = 25
-FETCH_INTERVAL = 3
+FETCH_INTERVAL = 1.25
 FETCH_WORKERS = 3
 # Backoff between attempts on the same page. Three escalating waits give a
 # rate-limit window time to refill while keeping total scan time bounded.
@@ -230,7 +231,7 @@ def reload(path: Path | None = None) -> None:
     try:
         with path.open(encoding="utf-8") as handle:
             payload = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         logger.info(f"[gddl_store] no usable snapshot at {path}")
         return
     new_levels = payload.get("levels") if isinstance(payload, dict) else None
@@ -255,6 +256,7 @@ def _merge_old_data_for_failed_pages(
     new_levels: list[dict[str, Any]],
     failed_pages: list[int],
     path: Path,
+    *, old_levels: list | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Merge old records only for IDs not returned by the successful scan.
 
@@ -267,13 +269,14 @@ def _merge_old_data_for_failed_pages(
     if not failed_pages:
         return new_levels, 0
 
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        payload = None
-    old_levels = payload.get("levels") if isinstance(payload, dict) else None
-    if not isinstance(old_levels, list):
-        old_levels = []
+    if old_levels is None:
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            payload = None
+        old_levels = payload.get("levels") if isinstance(payload, dict) else None
+        if not isinstance(old_levels, list):
+            old_levels = []
 
     merged: dict[int, dict[str, Any]] = {}
     for level in new_levels:
@@ -306,6 +309,7 @@ def _save(
     new_levels: list[dict[str, Any]],
     failed_pages: list[int],
     path: Path | None = None,
+    *, partial_runs: int = 0,
 ) -> str:
     if path is None:
         path = DATA_FILE
@@ -319,6 +323,7 @@ def _save(
         "fetchedAt": stamp,
         "total": len(stored_levels),
         "partial": bool(failed_pages),
+        "partialRuns": partial_runs,
         "failedPages": failed_pages,
         "levels": stored_levels,
     }
@@ -326,6 +331,62 @@ def _save(
     # 快照刷新各写各的，不会互相截断同一个 .tmp 再把它 replace 成坏文件。
     write_json_atomic(path, payload, indent=None)
     return stamp
+
+
+class ScanRateLimit(Exception):
+    def __init__(self, header: str | None) -> None:
+        self.delay = 0.0
+        if header:
+            try:
+                self.delay = float(int(header))
+            except (ValueError, OverflowError):
+                try:
+                    self.delay = parsedate_to_datetime(header).timestamp() - time.time()
+                except (TypeError, ValueError, OverflowError, OSError):
+                    pass
+
+
+class _ScanGate:
+    """Pace scan requests only. Recheck extensions after every wake-up."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.next_start = 0.0
+        self.aborted = False
+        self.requests = 0
+        self.rate_limits = 0
+
+    def defer(self, seconds: float) -> None:
+        with self.lock:
+            self.rate_limits += 1
+            if seconds > 300:
+                self.aborted = True
+            self.next_start = max(self.next_start, time.monotonic() + seconds)
+
+    def acquire(self) -> bool:
+        while True:
+            with self.lock:
+                if self.aborted:
+                    return False
+                now = time.monotonic()
+                remaining = self.next_start - now
+                if remaining <= 0:
+                    self.requests += 1
+                    self.next_start = now + FETCH_INTERVAL
+                    return True
+            time.sleep(remaining)
+
+
+def _valid_page(payload: dict[str, Any], number: int) -> bool:
+    if number == 0:
+        total = payload.get("total")
+        if type(total) is not int or total <= 0:
+            return False
+    rows = payload.get("data")
+    return isinstance(rows, list) and bool(rows) and all(
+        isinstance(row, dict) and (is_two_player_row(row) or normalize_snapshot_row(row) is not None)
+        for row in rows
+    )
 
 
 def fetch_all_levels() -> FetchResult | None:
@@ -339,41 +400,27 @@ def fetch_all_levels() -> FetchResult | None:
     except ImportError:  # standalone updater script mode
         from gddlapi import Gddl
 
-    cooldown_lock = threading.Lock()
-    cooldown_until = 0.0
-
-    def push_cooldown(delay: float) -> None:
-        nonlocal cooldown_until
-        target = time.monotonic() + delay
-        with cooldown_lock:
-            cooldown_until = max(cooldown_until, target)
-
-    def wait_for_cooldown() -> None:
-        with cooldown_lock:
-            remaining = cooldown_until - time.monotonic()
-        if remaining > 0:
-            time.sleep(remaining)
-
-    def page(number: int) -> dict[str, Any] | None:
-        return Gddl._searchlevels_online(
-            page=number,
-            limit=PAGE_SIZE,
-            sort="ID",
-            sort_direction="asc",
-            quiet=True,
-        )
+    gate = _ScanGate()
 
     def fetch_with_retry(number: int) -> dict[str, Any] | None:
-        wait_for_cooldown()
-        payload = page(number)
-        for delay in RETRY_DELAYS:
-            if payload is not None:
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            if not gate.acquire():
+                return None
+            try:
+                payload = Gddl._searchlevels_online(
+                    page=number, limit=PAGE_SIZE, sort="ID", sort_direction="asc",
+                    quiet=True, scan=True,
+                )
+            except ScanRateLimit as exc:
+                delay = max(exc.delay, RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
+                gate.defer(delay)
+                logger.warning(f"[gddl_store] 429 page={number} cooldown={delay:.1f}s")
+                continue
+            if payload and _valid_page(payload, number):
                 return payload
-            push_cooldown(delay)
-            logger.warning(f"[gddl_store] page {number} failed; retrying in {delay}s")
-            time.sleep(delay)
-            payload = page(number)
-        return payload
+            if attempt < len(RETRY_DELAYS):
+                time.sleep(RETRY_DELAYS[attempt])
+        return None
 
     with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
         # Fetch page zero first because it provides the total page count, and
@@ -393,11 +440,6 @@ def fetch_all_levels() -> FetchResult | None:
                 seen[row["id"]] = row
 
         for batch_start in range(1, pages, FETCH_WORKERS):
-            # Keep a pause between batches, extending it if any worker recently
-            # triggered a shared rate-limit cooldown.
-            with cooldown_lock:
-                remaining = cooldown_until - time.monotonic()
-            time.sleep(max(FETCH_INTERVAL, remaining))
             batch = range(batch_start, min(batch_start + FETCH_WORKERS, pages))
             futures = {
                 executor.submit(fetch_with_retry, number): number for number in batch
@@ -405,6 +447,9 @@ def fetch_all_levels() -> FetchResult | None:
             for future in as_completed(futures):
                 number = futures[future]
                 payload = future.result()
+                if gate.aborted:
+                    logger.warning("[gddl_store] Retry-After exceeds scan budget")
+                    return None
                 if payload is None:
                     logger.warning(
                         f"[gddl_store] page {number} failed after "
@@ -419,6 +464,12 @@ def fetch_all_levels() -> FetchResult | None:
                 if number % 50 == 0:
                     logger.info(f"[gddl_store] page {number} fetched")
 
+    logger.info(
+        f"[gddl_store] scan pages={pages} attempts={gate.requests} "
+        f"rate_limits={gate.rate_limits} failures={len(failed_pages)}"
+    )
+    if not seen:
+        return None
     return FetchResult(
         levels=list(seen.values()),
         failed_pages=failed_pages,
@@ -432,20 +483,33 @@ def refresh(path: Path | None = None, reload_after: bool = True) -> bool:
     result = fetch_all_levels()
     if result is None:
         return False
-    levels_to_save, retained_count = _merge_old_data_for_failed_pages(
-        result.levels, result.failed_pages, path
-    )
     try:
-        stamp = _save(levels_to_save, result.failed_pages, path)
-    except OSError:
-        logger.exception("[gddl_store] snapshot write failed")
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    old = previous.get("levels") if isinstance(previous, dict) else None
+    old_count = sum(normalize_snapshot_row(row) is not None for row in old) if isinstance(old, list) else 0
+    if not result.levels or (result.failed_pages and not old_count) or len(result.levels) * 2 < old_count:
+        logger.warning(f"[gddl_store] unsafe snapshot rejected: fresh={len(result.levels)} old={old_count}")
+        return False
+    levels_to_save, retained_count = _merge_old_data_for_failed_pages(
+        result.levels, result.failed_pages, path, old_levels=old
+    )
+    streak = 0
+    if result.failed_pages:
+        prior = previous.get("partialRuns", 0)
+        streak = 1 + (prior if type(prior) is int and prior > 0 else 0)
+    try:
+        stamp = _save(levels_to_save, result.failed_pages, path, partial_runs=streak)
+    except OSError as exc:
+        logger.warning(f"[gddl_store] snapshot write failed: {exc}")
         return False
     if result.failed_pages:
         summary = (
             f"[gddl_store] partial snapshot published: failed_pages={result.failed_pages}, "
-            f"reused_old_levels={retained_count}"
+            f"reused_old_levels={retained_count}, partial_runs={streak}"
         )
-        if len(result.failed_pages) >= PARTIAL_ERROR_THRESHOLD:
+        if len(result.failed_pages) >= PARTIAL_ERROR_THRESHOLD or streak >= 3:
             logger.error(summary)
         else:
             logger.warning(summary)

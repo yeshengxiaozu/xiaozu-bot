@@ -531,16 +531,20 @@ class Gddl:
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             logger.error(f"Error fetching levels: {e}")
         logger.info(f"[gddl] remote failed, try to use local snapshot: {name}")
+        cached = Gddl.snapshot_by_name(name)
+        if cached:
+            logger.info(f"[gddl] name lookup fell back to local snapshot: {name!r}")
+        return cached
+
+    @staticmethod
+    def snapshot_by_name(name: str) -> list[GDDLSearchEntry] | None:
         cached = []
         for level in gddl_store.get_by_name(name):
             try:
                 cached.append(GDDLSearchEntry(level))
             except (KeyError, TypeError, ValueError):
                 logger.warning("[gddl] skipping malformed local level")
-        if cached:
-            logger.info(f"[gddl] name lookup fell back to local snapshot: {name!r}")
-            return cached
-        return None
+        return cached or None
 
     @staticmethod
     def getlevelbyid(
@@ -704,6 +708,7 @@ class Gddl:
         sort_direction: str | None = None,
         *,
         quiet: bool = False,
+        scan: bool = False,
         **filters: Any,
     ) -> dict[str, Any] | None:
         url = "https://gdladder.com/api/levels"
@@ -727,9 +732,11 @@ class Gddl:
                 headers=headers,
                 params=params,
                 timeout=GDDL_TIMEOUT,
-                policy=GDDL_RETRY_POLICY,
+                policy=RetryPolicy(attempts=1, retry_statuses=frozenset()) if scan else GDDL_RETRY_POLICY,
                 allow_retry=True,
             )
+            if scan and response.status_code == 429:
+                raise gddl_store.ScanRateLimit(response.headers.get("Retry-After"))
             if (
                 response.status_code == HTTP_BAD_REQUEST
                 and params.get("difficulty") is not None
