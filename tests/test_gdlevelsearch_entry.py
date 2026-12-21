@@ -26,7 +26,6 @@ from PIL import Image
 
 from tests.conftest import DEFAULT_USER_ID, FakeBot, only_text, run_handler, sent_texts
 from xiaozu_bot.plugins import gdlevelsearch
-from xiaozu_bot.plugins.gdlevelsearch import SearchResult, SearchResults, icons
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
     GDAPIBlocked,
     GDAPIUnavailable,
@@ -57,6 +56,9 @@ from xiaozu_bot.plugins.gdlevelsearch.commands import (
     gduser as cmd_gduser,
 )
 from xiaozu_bot.plugins.gdlevelsearch.commands import (
+    help as cmd_help,
+)
+from xiaozu_bot.plugins.gdlevelsearch.commands import (
     plat_random as cmd_plat_random,
 )
 from xiaozu_bot.plugins.gdlevelsearch.commands import (
@@ -68,7 +70,12 @@ from xiaozu_bot.plugins.gdlevelsearch.commands import (
 from xiaozu_bot.plugins.gdlevelsearch.commands import (
     search as cmd_search,
 )
+from xiaozu_bot.plugins.gdlevelsearch.render import icons
 from xiaozu_bot.plugins.gdlevelsearch.services import search as svc_search
+from xiaozu_bot.plugins.gdlevelsearch.services.search import (
+    SearchResult,
+    SearchResults,
+)
 from xiaozu_bot.utils.adapter_compat import get_context_id, get_user_context_id
 
 # ==========================================================================
@@ -245,20 +252,20 @@ class RecordingLogger:
 def clean_sessions() -> Any:
     """模块级会话字典是进程全局的，用例之间必须互不影响"""
     dicts = [
-        gdlevelsearch.search_cache,
-        gdlevelsearch.timeout_tasks,
-        gdlevelsearch.fullsearch_sessions,
-        gdlevelsearch.fullsearch_timeouts,
-        gdlevelsearch.ratings_sessions,
-        gdlevelsearch.ratings_timeouts,
+        cmd_search.search_cache,
+        cmd_search.timeout_tasks,
+        cmd_fullsearch.fullsearch_sessions,
+        cmd_fullsearch.fullsearch_timeouts,
+        cmd_ratings.ratings_sessions,
+        cmd_ratings.ratings_timeouts,
     ]
     for d in dicts:
         d.clear()
     yield
     for task_map in (
-        gdlevelsearch.timeout_tasks,
-        gdlevelsearch.fullsearch_timeouts,
-        gdlevelsearch.ratings_timeouts,
+        cmd_search.timeout_tasks,
+        cmd_fullsearch.fullsearch_timeouts,
+        cmd_ratings.ratings_timeouts,
     ):
         for task in list(task_map.values()):
             task.cancel()
@@ -320,7 +327,7 @@ def image_segments(bot: FakeBot) -> list[Any]:
 class TestAddSearchResult:
     def test_new_id_inserts_every_field(self) -> None:
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", "Cr", "t9", "Extreme Demon")
+        svc_search._add_search_result(results, 7, "Name", "Cr", "t9", "Extreme Demon")
 
         assert list(results) == [7]
         item = results[7]
@@ -331,24 +338,24 @@ class TestAddSearchResult:
     def test_second_hit_fills_in_a_missing_creator(self) -> None:
         """同一个 id 第二次进来，只补第一次缺的字段"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", None, "t9")
-        gdlevelsearch._add_search_result(results, 7, "Other", "Cr", None)
+        svc_search._add_search_result(results, 7, "Name", None, "t9")
+        svc_search._add_search_result(results, 7, "Other", "Cr", None)
 
         assert results[7].creator == "Cr"
         assert results[7].tier == "t9"
 
     def test_second_hit_fills_in_a_missing_tier(self) -> None:
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", "Cr", None)
-        gdlevelsearch._add_search_result(results, 7, "Name", None, "t12")
+        svc_search._add_search_result(results, 7, "Name", "Cr", None)
+        svc_search._add_search_result(results, 7, "Name", None, "t12")
 
         assert results[7].tier == "t12"
 
     def test_first_creator_and_name_win(self) -> None:
         """已经有值就不覆盖，名字更是压根不看第二次的"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "First", "A", "t1")
-        gdlevelsearch._add_search_result(results, 7, "Second", "B", "t2")
+        svc_search._add_search_result(results, 7, "First", "A", "t1")
+        svc_search._add_search_result(results, 7, "Second", "B", "t2")
 
         assert results[7].name == "First"
         assert results[7].creator == "A"
@@ -361,24 +368,24 @@ class TestAddSearchResult:
         *gdsearch 的列表里就得回头再打一次 gdapi。
         """
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, None)
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
+        svc_search._add_search_result(results, 7, "Name", None, None, None)
+        svc_search._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
 
         assert results[7].difficulty == "Extreme Demon"
 
     def test_first_difficulty_wins(self) -> None:
         """已经有值就不许后来的源覆盖，和 creator / tier 一个规矩"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "Easy Demon")
+        svc_search._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
+        svc_search._add_search_result(results, 7, "Name", None, None, "Easy Demon")
 
         assert results[7].difficulty == "Extreme Demon"
 
     def test_second_hit_without_difficulty_does_not_blank_it(self) -> None:
         """补的条件是 `and difficulty`，后来的 None 不该把已有值抹掉"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
-        gdlevelsearch._add_search_result(results, 7, "Name", "Cr", None, None)
+        svc_search._add_search_result(results, 7, "Name", None, None, "Extreme Demon")
+        svc_search._add_search_result(results, 7, "Name", "Cr", None, None)
 
         assert results[7].difficulty == "Extreme Demon"
         assert results[7].creator == "Cr"
@@ -386,22 +393,22 @@ class TestAddSearchResult:
     def test_empty_string_difficulty_counts_as_missing(self) -> None:
         """判的是 `not item.difficulty`，空串和 None 一样会被后来的值补上"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "")
-        gdlevelsearch._add_search_result(results, 7, "Name", None, None, "Hard Demon")
+        svc_search._add_search_result(results, 7, "Name", None, None, "")
+        svc_search._add_search_result(results, 7, "Name", None, None, "Hard Demon")
 
         assert results[7].difficulty == "Hard Demon"
 
     def test_empty_string_creator_counts_as_missing(self) -> None:
         """判的是 `not item.creator`，空串会被后来的值补上"""
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 7, "Name", "", None)
-        gdlevelsearch._add_search_result(results, 7, "Name", "Real", None)
+        svc_search._add_search_result(results, 7, "Name", "", None)
+        svc_search._add_search_result(results, 7, "Name", "Real", None)
 
         assert results[7].creator == "Real"
 
     def test_none_id_is_ignored(self) -> None:
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, None, "Name")  # type: ignore[arg-type]
+        svc_search._add_search_result(results, None, "Name")  # type: ignore[arg-type]
         assert results == {}
 
     def test_non_positive_id_is_ignored(self) -> None:
@@ -410,7 +417,7 @@ class TestAddSearchResult:
         NLW 那一路是 `int(level.id or 0)`，没有 id 的行会全部挤进 0 这个槽。
         """
         results: dict[int, SearchResult] = {}
-        gdlevelsearch._add_search_result(results, 0, "NoId")
+        svc_search._add_search_result(results, 0, "NoId")
         assert results == {}
 
 
@@ -461,7 +468,7 @@ class TestSearchByName:
 
     def test_nothing_anywhere_gives_an_empty_list(self, sources: Any) -> None:
         sources(gddl=[])
-        assert gdlevelsearch.search_by_name("Nope") == []
+        assert svc_search.search_by_name("Nope") == []
 
     def test_gddl_failure_does_not_hide_local_source_matches(
         self, sources: Any, monkeypatch: pytest.MonkeyPatch
@@ -475,7 +482,7 @@ class TestSearchByName:
 
         monkeypatch.setattr(svc_search.Gddl, "getlevelsbyname", _broken)
 
-        got = gdlevelsearch.search_by_name("Fallback")
+        got = svc_search.search_by_name("Fallback")
 
         assert [(item.id, item.name, item.creator) for item in got] == [
             (42, "Fallback", "Cached")
@@ -491,7 +498,7 @@ class TestSearchByName:
 
         monkeypatch.setattr(svc_search.Nlw, "getlevelbyname", _broken)
 
-        got = gdlevelsearch.search_by_name("Stable")
+        got = svc_search.search_by_name("Stable")
 
         assert [(item.id, item.name) for item in got] == [(7, "Stable")]
 
@@ -507,7 +514,7 @@ class TestSearchByName:
 
         monkeypatch.setattr(svc_search.Platapi, "getlevelbyname", _broken)
 
-        got = gdlevelsearch.search_by_name("Stable Plat Fallback")
+        got = svc_search.search_by_name("Stable Plat Fallback")
 
         assert [(item.id, item.name) for item in got] == [
             (8, "Stable Plat Fallback")
@@ -522,7 +529,7 @@ class TestSearchByName:
         GDDL 故障：打错字、搜了个不存在的关卡，看到的都是「GDDL 暂时无法访问」。
         """
         sources(gddl=None, nlw=[], ratedplus=[], plat=None)
-        assert gdlevelsearch.search_by_name("Nope") == []
+        assert svc_search.search_by_name("Nope") == []
 
     def test_only_a_total_outage_is_reported_as_unavailable(
         self, sources: Any, monkeypatch: pytest.MonkeyPatch
@@ -539,7 +546,7 @@ class TestSearchByName:
         monkeypatch.setattr(installed.ratedplus, "getlevelbyname", _broken)
         monkeypatch.setattr(svc_search, "search_levels_by_name", _broken)
 
-        got = gdlevelsearch.search_by_name("Nope")
+        got = svc_search.search_by_name("Nope")
 
         assert got == []
         assert got.sources_available is False
@@ -550,7 +557,7 @@ class TestSearchByName:
         """有源答上来、只是没匹配到 —— 这不算故障。"""
         sources(gddl=[])
 
-        got = gdlevelsearch.search_by_name("Nope")
+        got = svc_search.search_by_name("Nope")
 
         assert got == []
         assert got.sources_available is True
@@ -564,23 +571,23 @@ class TestSearchByName:
                 gddl_level(3, "  bLoOdBaTh  "),
             ]
         )
-        got = gdlevelsearch.search_by_name("  BLOODBATH ")
+        got = svc_search.search_by_name("  BLOODBATH ")
         assert sorted(r.id for r in got) == [1, 3]
 
     def test_gddl_name_keeps_the_original_spelling(self, sources: Any) -> None:
         """比对用小写，存下来的还是接口给的原名"""
         sources(gddl=[gddl_level(1, "BloodBath")])
-        assert gdlevelsearch.search_by_name("bloodbath")[0].name == "BloodBath"
+        assert svc_search.search_by_name("bloodbath")[0].name == "BloodBath"
 
     def test_rating_becomes_the_tier_string_rounded_to_two_places(
         self, sources: Any
     ) -> None:
         sources(gddl=[gddl_level(1, "X", rating=19.456)])
-        assert gdlevelsearch.search_by_name("X")[0].tier == "19.46"
+        assert svc_search.search_by_name("X")[0].tier == "19.46"
 
     def test_rating_none_leaves_tier_none(self, sources: Any) -> None:
         sources(gddl=[gddl_level(1, "X", rating=None)])
-        assert gdlevelsearch.search_by_name("X")[0].tier is None
+        assert svc_search.search_by_name("X")[0].tier is None
 
     def test_rating_zero_also_leaves_tier_none(self, sources: Any) -> None:
         """⚠️ 判的是 `if level.Rating`，0 是 falsy，tier 变 None 而不是 "0"
@@ -588,33 +595,33 @@ class TestSearchByName:
         tier 的合法范围是 1-39，所以实际上碰不到；但改成 0 有意义的字段时会踩。
         """
         sources(gddl=[gddl_level(1, "X", rating=0)])
-        assert gdlevelsearch.search_by_name("X")[0].tier is None
+        assert svc_search.search_by_name("X")[0].tier is None
 
     def test_classic_difficulty_gets_a_demon_suffix(self, sources: Any) -> None:
         sources(gddl=[gddl_level(1, "X", difficulty="Insane")])
-        assert gdlevelsearch.search_by_name("X")[0].difficulty == "Insane Demon"
+        assert svc_search.search_by_name("X")[0].difficulty == "Insane Demon"
 
     def test_search_entry_does_not_infer_platformer_length(
         self, sources: Any
     ) -> None:
         """搜索 DTO 没有 Length，因此 is_pemon() 固定返回 False。"""
         sources(gddl=[gddl_level(1, "X", difficulty="Extreme")])
-        assert gdlevelsearch.search_by_name("X")[0].difficulty == "Extreme Demon"
+        assert svc_search.search_by_name("X")[0].difficulty == "Extreme Demon"
 
     def test_non_search_entries_are_skipped(self, sources: Any) -> None:
         sources(gddl=[object(), None])  # type: ignore[list-item]
-        assert gdlevelsearch.search_by_name("X") == []
+        assert svc_search.search_by_name("X") == []
 
     def test_nlw_results_are_included(self, sources: Any) -> None:
         sources(nlw=[nlw_level("42", "Sonic Wave", creator="Cyclic")])
-        got = gdlevelsearch.search_by_name("Sonic Wave")
+        got = svc_search.search_by_name("Sonic Wave")
         assert len(got) == 1
         assert (got[0].id, got[0].name, got[0].creator) == (42, "Sonic Wave", "Cyclic")
 
     def test_nlw_tier_is_deliberately_not_recorded(self, sources: Any) -> None:
         """NLW 那一路给 _add_search_result 传的 tier 是写死的 None"""
         sources(nlw=[nlw_level("42", "Sonic Wave", tier="Extreme")])
-        assert gdlevelsearch.search_by_name("Sonic Wave")[0].tier is None
+        assert svc_search.search_by_name("Sonic Wave")[0].tier is None
 
     def test_nlw_missing_id_is_ignored(self, sources: Any) -> None:
         """`int(level.id or 0)` —— 没 id 的行全部落进 id=0，互相顶掉"""
@@ -625,13 +632,13 @@ class TestSearchByName:
                 nlw_level(None, "B", creator="Second"),
             ]
         )
-        got = gdlevelsearch.search_by_name("whatever")
+        got = svc_search.search_by_name("whatever")
         assert got == []
 
     def test_official_plat_id_is_kept_as_a_negative_id(self, sources: Any) -> None:
         """官方关没有实体 id，约定写成负数：它仍然要能出现在结果里."""
         sources(plat=plat_info("-4", "The Secret Hollow (All Coins)"))
-        got = gdlevelsearch.search_by_name("The Secret Hollow (All Coins)")
+        got = svc_search.search_by_name("The Secret Hollow (All Coins)")
         assert [(item.id, item.name) for item in got] == [
             (-4, "The Secret Hollow (All Coins)")
         ]
@@ -639,11 +646,11 @@ class TestSearchByName:
     def test_tombstone_plat_id_is_dropped(self, sources: Any) -> None:
         """id 为 0 是「这关不存在」的墓碑，不能进搜索结果."""
         sources(plat=plat_info("0", "Ghost"))
-        assert gdlevelsearch.search_by_name("Ghost") == []
+        assert svc_search.search_by_name("Ghost") == []
 
     def test_plat_result_is_included_with_its_tier(self, sources: Any) -> None:
         sources(plat=plat_info("999", "Platty"))
-        got = gdlevelsearch.search_by_name("Platty")
+        got = svc_search.search_by_name("Platty")
         assert (got[0].id, got[0].name, got[0].creator, got[0].tier) == (
             999, "Platty", "PlatGuy", "9 - CRUEL",
         )
@@ -651,7 +658,7 @@ class TestSearchByName:
     def test_ratedplus_result_is_included(self, sources: Any) -> None:
         """pointercrate 榜单只给 id / 名字 / 作者，没有 tier"""
         sources(ratedplus=[ratedplus_level(500, "Tidal Wave")])
-        got = gdlevelsearch.search_by_name("Tidal Wave")
+        got = svc_search.search_by_name("Tidal Wave")
         assert [(item.id, item.name, item.creator, item.tier) for item in got] == [
             (500, "Tidal Wave", "OniLink", None)
         ]
@@ -663,7 +670,7 @@ class TestSearchByName:
             gddl=[gddl_level(500, "Tidal Wave", rating=35.0, publisher=None)],
             ratedplus=[ratedplus_level(500, "Tidal Wave", creator="OniLink")],
         )
-        got = gdlevelsearch.search_by_name("Tidal Wave")
+        got = svc_search.search_by_name("Tidal Wave")
 
         assert len(got) == 1
         assert got[0].creator == "OniLink"
@@ -689,7 +696,7 @@ class TestSearchByName:
                 ),
             ]
         )
-        got = gdlevelsearch.search_by_name("Thinking Space II")
+        got = svc_search.search_by_name("Thinking Space II")
 
         assert [(item.id, item.name, item.creator) for item in got] == [
             (119544028, "Thinking Space II", "Nisha"),
@@ -714,7 +721,7 @@ class TestSearchByName:
                 gd_level(level_id=3, level_name="Bloodbath", is_demon=0, stars=8),
             ]
         )
-        got = gdlevelsearch.search_by_name("bloodbath")
+        got = svc_search.search_by_name("bloodbath")
 
         assert [item.id for item in got] == [1]
         assert got[0].difficulty == "Extreme Demon"
@@ -735,7 +742,7 @@ class TestSearchByName:
                 )
             ]
         )
-        got = gdlevelsearch.search_by_name("fresh level")
+        got = svc_search.search_by_name("fresh level")
 
         assert [
             (item.id, item.name, item.creator, item.difficulty) for item in got
@@ -751,7 +758,7 @@ class TestSearchByName:
 
         monkeypatch.setattr(svc_search, "search_levels_by_name", _broken)
 
-        got = gdlevelsearch.search_by_name("Fallback")
+        got = svc_search.search_by_name("Fallback")
 
         assert [(item.id, item.name) for item in got] == [(42, "Fallback")]
 
@@ -765,7 +772,7 @@ class TestSearchByName:
         )
         monkeypatch.setattr(svc_search, "GDAPI_NAME_SEARCH_ENABLED", False)
 
-        got = gdlevelsearch.search_by_name("Switch Off")
+        got = svc_search.search_by_name("Switch Off")
 
         assert [(item.id, item.name) for item in got] == [(42, "Switch Off")]
         assert installed.gd.names == []
@@ -779,7 +786,7 @@ class TestSearchByName:
             nlw=[nlw_level("500", "Tidal Wave", creator="OniLink")],
             plat=plat_info("500", "Tidal Wave", creator="SomeoneElse", tier="1 - BEGINNER"),
         )
-        got = gdlevelsearch.search_by_name("Tidal Wave")
+        got = svc_search.search_by_name("Tidal Wave")
 
         assert len(got) == 1
         assert got[0].id == 500
@@ -790,7 +797,7 @@ class TestSearchByName:
     def test_every_source_gets_the_raw_name(self, sources: Any) -> None:
         """五个源拿到的都是原始入参，不是 normalized 之后的"""
         installed = sources()
-        gdlevelsearch.search_by_name("  MiXeD  ")
+        svc_search.search_by_name("  MiXeD  ")
         assert installed.gddl.names == ["  MiXeD  "]
         assert installed.nlw.names == ["  MiXeD  "]
         assert installed.plat.names == ["  MiXeD  "]
@@ -809,7 +816,7 @@ class TestSearchByName:
             ratedplus=[ratedplus_level(4, "N")],
             gd=[gd_level(level_id=5, level_name="N", is_demon=1, stars=10)],
         )
-        assert [r.id for r in gdlevelsearch.search_by_name("N")] == [1, 2, 3, 4, 5]
+        assert [r.id for r in svc_search.search_by_name("N")] == [1, 2, 3, 4, 5]
 
     def test_nlw_log_line_says_unknown_tier_when_there_is_no_tier(
         self, sources: Any, monkeypatch: pytest.MonkeyPatch
@@ -828,7 +835,7 @@ class TestSearchByName:
         monkeypatch.setattr(svc_search, "logger", rec)
         sources(nlw=[nlw_level("42", "X", tier=None, source="IDS")])
 
-        gdlevelsearch.search_by_name("X")
+        svc_search.search_by_name("X")
 
         assert "Find a result in IDS: Unknown Tier" in rec.infos
         assert not any("None" in line for line in rec.infos)
@@ -841,7 +848,7 @@ class TestSearchByName:
         monkeypatch.setattr(svc_search, "logger", rec)
         sources(nlw=[nlw_level("42", "X", tier="7", source="NLW")])
 
-        gdlevelsearch.search_by_name("X")
+        svc_search.search_by_name("X")
 
         assert "Find a result in NLW: 7 Tier" in rec.infos
 
@@ -853,7 +860,7 @@ class TestSearchByName:
         monkeypatch.setattr(svc_search, "logger", rec)
         sources(nlw=[nlw_level("42", "X", tier="", source="LW")])
 
-        gdlevelsearch.search_by_name("X")
+        svc_search.search_by_name("X")
 
         assert "Find a result in LW: Unknown Tier" in rec.infos
 
@@ -872,7 +879,7 @@ class TestSearchByName:
         monkeypatch.setattr(svc_search, "SOURCE_LOOKUP_TIMEOUT", 0.2)
 
         try:
-            got = gdlevelsearch.search_by_name("Fast")
+            got = svc_search.search_by_name("Fast")
         finally:
             release.set()
 
@@ -902,7 +909,7 @@ class TestSearchByName:
         monkeypatch.setattr(installed.nlw, "getlevelbyname", _nlw_releases)
         monkeypatch.setattr(svc_search, "SOURCE_LOOKUP_TIMEOUT", 5)
 
-        got = gdlevelsearch.search_by_name("Parallel")
+        got = svc_search.search_by_name("Parallel")
 
         assert [(item.id, item.name, item.creator) for item in got] == [
             (42, "Parallel", "Cached")
@@ -936,7 +943,7 @@ class TestSearchByName:
         monkeypatch.setattr(svc_search, "SOURCE_LOOKUP_TIMEOUT", 2)
 
         try:
-            got = gdlevelsearch.search_by_name("StillHere")
+            got = svc_search.search_by_name("StillHere")
         finally:
             gate.set()
             for blocker in blockers:
@@ -1050,18 +1057,18 @@ class TestGetDifficulty:
         monkeypatch.setattr(
             svc_search, "get_level_by_id", lambda _id: pytest.fail("不该打 gdapi")
         )
-        assert gdlevelsearch.get_difficulty(128) is None
+        assert svc_search.get_difficulty(128) is None
 
     def test_returns_the_label(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(svc_search, "GDAPI_NAME_SEARCH_ENABLED", True)
         level = gd_level(stars=10, demon_difficulty=3)
         monkeypatch.setattr(svc_search, "get_level_by_id", lambda _id: level)
-        assert gdlevelsearch.get_difficulty(128) == level.difficulty_label()
+        assert svc_search.get_difficulty(128) == level.difficulty_label()
 
     def test_none_level_gives_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(svc_search, "GDAPI_NAME_SEARCH_ENABLED", True)
         monkeypatch.setattr(svc_search, "get_level_by_id", lambda _id: None)
-        assert gdlevelsearch.get_difficulty(128) is None
+        assert svc_search.get_difficulty(128) is None
 
     def test_exception_gives_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(svc_search, "GDAPI_NAME_SEARCH_ENABLED", True)
@@ -1070,18 +1077,18 @@ class TestGetDifficulty:
             raise RuntimeError("GD 服务器又挂了")
 
         monkeypatch.setattr(svc_search, "get_level_by_id", boom)
-        assert gdlevelsearch.get_difficulty(128) is None
+        assert svc_search.get_difficulty(128) is None
 
 
 class TestGetLevelInfo:
     def test_passes_the_level_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
         level = gd_level(name="X")
         monkeypatch.setattr(svc_search, "get_level_by_id", lambda _id: level)
-        assert gdlevelsearch.getlevelinfo(1) is level
+        assert svc_search.getlevelinfo(1) is level
 
     def test_none_stays_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(svc_search, "get_level_by_id", lambda _id: None)
-        assert gdlevelsearch.getlevelinfo(1) is None
+        assert svc_search.getlevelinfo(1) is None
 
     def test_exception_is_not_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """和 get_difficulty 不一样，这里没有 try，异常直接往上抛"""
@@ -1091,7 +1098,7 @@ class TestGetLevelInfo:
 
         monkeypatch.setattr(svc_search, "get_level_by_id", boom)
         with pytest.raises(RuntimeError):
-            gdlevelsearch.getlevelinfo(1)
+            svc_search.getlevelinfo(1)
 
 
 # ==========================================================================
@@ -1105,9 +1112,9 @@ class TestSessionBookkeeping:
         只按群：群里任何人发个数字都能替你选中（曾经就是这么坏的）。
         """
         event = make_group_event("随便")
-        assert gdlevelsearch.has_cache(event) is False
-        gdlevelsearch.search_cache[get_user_context_id(event)] = []
-        assert gdlevelsearch.has_cache(event) is True
+        assert cmd_search.has_cache(event) is False
+        cmd_search.search_cache[get_user_context_id(event)] = []
+        assert cmd_search.has_cache(event) is True
 
     def test_has_cache_ignores_another_user_in_the_same_group(
         self, make_group_event: Any
@@ -1115,56 +1122,56 @@ class TestSessionBookkeeping:
         """同一个群里别人的待选结果不该被抢走"""
         owner = make_group_event("随便")
         other = make_group_event("1", user_id=DEFAULT_USER_ID + 1)
-        gdlevelsearch.search_cache[get_user_context_id(owner)] = []
-        assert gdlevelsearch.has_cache(other) is False
+        cmd_search.search_cache[get_user_context_id(owner)] = []
+        assert cmd_search.has_cache(other) is False
 
     def test_has_cache_ignores_another_group(self, make_group_event: Any) -> None:
         """同一个人在另一个群里也不该命中"""
         owner = make_group_event("随便")
         elsewhere = make_group_event("1", group_id=999)
-        gdlevelsearch.search_cache[get_user_context_id(owner)] = []
-        assert gdlevelsearch.has_cache(elsewhere) is False
+        cmd_search.search_cache[get_user_context_id(owner)] = []
+        assert cmd_search.has_cache(elsewhere) is False
 
     def test_has_cache_ignores_a_bare_user_id_or_chat_id(
         self, make_group_event: Any
     ) -> None:
         """防止将来又退回按 user_id / 群号存：两种旧 key 都不该命中"""
         event = make_group_event("随便")
-        gdlevelsearch.search_cache[str(DEFAULT_USER_ID)] = []
-        gdlevelsearch.search_cache[get_context_id(event)] = []
-        assert gdlevelsearch.has_cache(event) is False
+        cmd_search.search_cache[str(DEFAULT_USER_ID)] = []
+        cmd_search.search_cache[get_context_id(event)] = []
+        assert cmd_search.has_cache(event) is False
 
     def test_has_fullsearch_and_has_ratings_look_at_session_id(
         self, make_group_event: Any
     ) -> None:
         event = make_group_event("随便")
         session_id = event.get_session_id()
-        assert gdlevelsearch.has_fullsearch(event) is False
-        assert gdlevelsearch.has_ratings(event) is False
+        assert cmd_fullsearch.has_fullsearch(event) is False
+        assert cmd_ratings.has_ratings(event) is False
 
-        gdlevelsearch.fullsearch_sessions[session_id] = object()  # type: ignore[assignment]
-        gdlevelsearch.ratings_sessions[session_id] = object()  # type: ignore[assignment]
-        assert gdlevelsearch.has_fullsearch(event) is True
-        assert gdlevelsearch.has_ratings(event) is True
+        cmd_fullsearch.fullsearch_sessions[session_id] = object()  # type: ignore[assignment]
+        cmd_ratings.ratings_sessions[session_id] = object()  # type: ignore[assignment]
+        assert cmd_fullsearch.has_fullsearch(event) is True
+        assert cmd_ratings.has_ratings(event) is True
 
     async def test_drop_fullsearch_cancels_the_timeout_task(self) -> None:
         async def forever() -> None:
             await asyncio.sleep(3600)
 
         task = asyncio.create_task(forever())
-        gdlevelsearch.fullsearch_sessions["s"] = object()  # type: ignore[assignment]
-        gdlevelsearch.fullsearch_timeouts["s"] = task
+        cmd_fullsearch.fullsearch_sessions["s"] = object()  # type: ignore[assignment]
+        cmd_fullsearch.fullsearch_timeouts["s"] = task
 
-        gdlevelsearch._drop_fullsearch("s")
+        cmd_fullsearch._drop_fullsearch("s")
         await asyncio.sleep(0)
 
-        assert "s" not in gdlevelsearch.fullsearch_sessions
-        assert "s" not in gdlevelsearch.fullsearch_timeouts
+        assert "s" not in cmd_fullsearch.fullsearch_sessions
+        assert "s" not in cmd_fullsearch.fullsearch_timeouts
         assert task.cancelled()
 
     def test_drop_on_an_unknown_session_is_a_no_op(self) -> None:
-        gdlevelsearch._drop_fullsearch("没这个会话")
-        gdlevelsearch._drop_ratings("没这个会话")
+        cmd_fullsearch._drop_fullsearch("没这个会话")
+        cmd_ratings._drop_ratings("没这个会话")
 
     async def test_clear_all_sessions_wipes_all_three(
         self, make_group_event: Any
@@ -1178,19 +1185,19 @@ class TestSessionBookkeeping:
             await asyncio.sleep(3600)
 
         tasks = [asyncio.create_task(forever()) for _ in range(3)]
-        gdlevelsearch.fullsearch_sessions[session_id] = object()  # type: ignore[assignment]
-        gdlevelsearch.fullsearch_timeouts[session_id] = tasks[0]
-        gdlevelsearch.ratings_sessions[session_id] = object()  # type: ignore[assignment]
-        gdlevelsearch.ratings_timeouts[session_id] = tasks[1]
-        gdlevelsearch.search_cache[session_key] = []
-        gdlevelsearch.timeout_tasks[session_key] = tasks[2]
+        cmd_fullsearch.fullsearch_sessions[session_id] = object()  # type: ignore[assignment]
+        cmd_fullsearch.fullsearch_timeouts[session_id] = tasks[0]
+        cmd_ratings.ratings_sessions[session_id] = object()  # type: ignore[assignment]
+        cmd_ratings.ratings_timeouts[session_id] = tasks[1]
+        cmd_search.search_cache[session_key] = []
+        cmd_search.timeout_tasks[session_key] = tasks[2]
 
-        gdlevelsearch._clear_all_sessions(event)
+        svc_search._clear_all_sessions(event)
         await asyncio.sleep(0)
 
-        assert gdlevelsearch.fullsearch_sessions == {}
-        assert gdlevelsearch.ratings_sessions == {}
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_fullsearch.fullsearch_sessions == {}
+        assert cmd_ratings.ratings_sessions == {}
+        assert cmd_search.search_cache == {}
         assert all(t.cancelled() for t in tasks)
 
 
@@ -1204,7 +1211,7 @@ class TestSendResult:
         event = make_group_event("随便")
         level = gd_level(name="X")
 
-        await gdlevelsearch.send_result(fake_bot, event, level.level_id)
+        await svc_search.send_result(fake_bot, event, level.level_id)
 
         assert stub_image == [level.level_id]
         segs = image_segments(fake_bot)
@@ -1229,7 +1236,7 @@ class TestSendResult:
 
         monkeypatch.setattr(svc_search, "create_image_from_gdlevel", _fake)
 
-        await gdlevelsearch.send_result(fake_bot, event, level.level_id, level)
+        await svc_search.send_result(fake_bot, event, level.level_id, level)
 
         assert seen == [(level.level_id, level)]
 
@@ -1242,7 +1249,7 @@ class TestHandleGdsearch:
         self, fake_bot: FakeBot, make_group_event: Any
     ) -> None:
         ok = await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=""
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=""
         )
         assert ok is True
         # 行为是「只回一句话，不去搜也不出图」——提示词怎么写不算行为
@@ -1264,7 +1271,7 @@ class TestHandleGdsearch:
             cmd_search, "search_by_name", lambda n: seen.append(n) or SearchResults()
         )
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=text
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=text
         )
         assert seen == [text]
 
@@ -1289,7 +1296,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=text
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg=text
         )
 
         assert id_calls == [int(text)]
@@ -1314,7 +1321,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
 
         # 先出 ID 对应的那张图，名字那两条进选择器
@@ -1340,11 +1347,11 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
 
         assert stub_image == [12345, 777]
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_search.search_cache == {}
 
     async def test_name_hit_with_the_same_id_is_not_listed_twice(
         self, fake_bot: FakeBot, make_group_event: Any,
@@ -1360,12 +1367,12 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
 
         assert stub_image == [12345]
         assert len(sent_texts(fake_bot)) == 1
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_search.search_cache == {}
 
     async def test_unknown_id_still_lists_name_hits(
         self, fake_bot: FakeBot, make_group_event: Any,
@@ -1382,7 +1389,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
 
         texts = sent_texts(fake_bot)
@@ -1400,7 +1407,7 @@ class TestHandleGdsearch:
         monkeypatch.setattr(cmd_search, "getlevelinfo", lambda _i: None)
         monkeypatch.setattr(cmd_search, "search_by_name", lambda _n: SearchResults())
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
         # 行为是「两边都查不到就回一句话，不出图」
         assert len(sent_texts(fake_bot)) == 1
@@ -1416,7 +1423,7 @@ class TestHandleGdsearch:
         monkeypatch.setattr(cmd_search, "getlevelinfo", _unavailable)
         monkeypatch.setattr(cmd_search, "search_by_name", lambda _n: SearchResults())
         await run_handler(
-            gdlevelsearch.gdsearch,
+            cmd_search.gdsearch,
             fake_bot,
             make_group_event("*gdsearch"),
             arg="12345",
@@ -1443,7 +1450,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="12345"
         )
 
         assert stub_image == [9]
@@ -1454,7 +1461,7 @@ class TestHandleGdsearch:
     ) -> None:
         monkeypatch.setattr(cmd_search, "search_by_name", lambda _n: SearchResults())
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Nope"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Nope"
         )
         # 行为是「一个都没搜到就回一句话，不出图」
         assert len(sent_texts(fake_bot)) == 1
@@ -1470,7 +1477,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Nope"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Nope"
         )
 
         assert cmd_search.SOURCES_UNAVAILABLE_MESSAGE in sent_texts(fake_bot)
@@ -1485,11 +1492,11 @@ class TestHandleGdsearch:
             cmd_search, "search_by_name", lambda _n: SearchResults([SearchResult(9, "Only")])
         )
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Only"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="Only"
         )
         assert len(image_segments(fake_bot)) == 1
         assert stub_image == [9]
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_search.search_cache == {}
 
     async def test_multiple_matches_are_listed_in_one_message(
         self, fake_bot: FakeBot, make_group_event: Any, monkeypatch: pytest.MonkeyPatch
@@ -1508,7 +1515,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
         )
 
         texts = sent_texts(fake_bot)
@@ -1540,7 +1547,7 @@ class TestHandleGdsearch:
         monkeypatch.setattr(cmd_search, "get_difficulty", lambda _i: None)
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
         )
 
         text = sent_texts(fake_bot)[0]
@@ -1568,7 +1575,7 @@ class TestHandleGdsearch:
         )
 
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
+            cmd_search.gdsearch, fake_bot, make_group_event("*gdsearch"), arg="X"
         )
 
         # 只有缺 difficulty 的那条去补，补回来的值也确实进了那条消息
@@ -1587,13 +1594,13 @@ class TestHandleGdsearch:
 
         event = make_group_event("*gdsearch")
         await run_handler(
-            gdlevelsearch.gdsearch, fake_bot, event, arg="X"
+            cmd_search.gdsearch, fake_bot, event, arg="X"
         )
         await asyncio.sleep(0)
 
         session_key = get_user_context_id(event)
-        assert gdlevelsearch.search_cache[session_key] is results
-        assert session_key in gdlevelsearch.timeout_tasks
+        assert cmd_search.search_cache[session_key] is results
+        assert session_key in cmd_search.timeout_tasks
         assert no_timeout_tasks == [f"search:{session_key}"]
 
 
@@ -1608,14 +1615,14 @@ class TestHandleChoice:
         results = results or [
             SearchResult(11, "First"), SearchResult(22, "Second"),
         ]
-        gdlevelsearch.search_cache[get_user_context_id(event)] = results
+        cmd_search.search_cache[get_user_context_id(event)] = results
         return results
 
     async def test_no_cache_means_silence(
         self, fake_bot: FakeBot, make_group_event: Any
     ) -> None:
         ok = await run_handler(
-            gdlevelsearch.gdsearchselect, fake_bot, make_group_event("1")
+            cmd_search.gdsearchselect, fake_bot, make_group_event("1")
         )
         assert ok is True
         assert fake_bot.calls == []
@@ -1627,11 +1634,11 @@ class TestHandleChoice:
         """判的是 `in`，所以整句里带「结束」两个字就算"""
         event = make_group_event(word)
         self._prime(event)
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, event)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, event)
 
         # 行为是「回一句确认 + 把这个会话的候选缓存清掉」，清缓存才是关键那半
         assert len(sent_texts(fake_bot)) == 1
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_search.search_cache == {}
 
     async def test_non_numeric_input_is_ignored_silently(
         self, fake_bot: FakeBot, make_group_event: Any
@@ -1639,9 +1646,9 @@ class TestHandleChoice:
         """不是序号就当没看见，别把群聊别的消息吞了"""
         event = make_group_event("今天天气不错")
         self._prime(event)
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, event)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, event)
         assert fake_bot.calls == []
-        assert get_user_context_id(event) in gdlevelsearch.search_cache  # 缓存还在
+        assert get_user_context_id(event) in cmd_search.search_cache  # 缓存还在
 
     @pytest.mark.parametrize("choice", ["0", "3", "99"])
     async def test_out_of_range_index_complains(
@@ -1649,11 +1656,11 @@ class TestHandleChoice:
     ) -> None:
         event = make_group_event(choice)
         self._prime(event)
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, event)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, event)
         # 行为是「提示一句 + 缓存留着让人重选」，别的什么都不发
         assert len(sent_texts(fake_bot)) == 1
         assert image_segments(fake_bot) == []
-        assert get_user_context_id(event) in gdlevelsearch.search_cache  # 没清掉，可以再选
+        assert get_user_context_id(event) in cmd_search.search_cache  # 没清掉，可以再选
 
     async def test_another_member_of_the_group_cannot_pick_the_result(
         self, fake_bot: FakeBot, make_group_event: Any, stub_image: list[int]
@@ -1663,11 +1670,11 @@ class TestHandleChoice:
         self._prime(owner)
         intruder = make_group_event("1", user_id=DEFAULT_USER_ID + 1)
 
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, intruder)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, intruder)
 
         assert stub_image == []
         assert fake_bot.calls == []
-        assert get_user_context_id(owner) in gdlevelsearch.search_cache
+        assert get_user_context_id(owner) in cmd_search.search_cache
 
     async def test_valid_index_sends_the_level_and_clears_the_cache(
         self, fake_bot: FakeBot, make_group_event: Any,
@@ -1675,18 +1682,18 @@ class TestHandleChoice:
     ) -> None:
         event = make_group_event("2")
         self._prime(event)
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, event)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, event)
 
         assert stub_image == [22]
         assert len(image_segments(fake_bot)) == 1
-        assert gdlevelsearch.search_cache == {}
+        assert cmd_search.search_cache == {}
 
     async def test_level_lookup_failure_still_renders_from_fallback_sources(
         self, fake_bot: FakeBot, make_group_event: Any, stub_image: list[int],
     ) -> None:
         event = make_group_event("1")
         self._prime(event)
-        await run_handler(gdlevelsearch.gdsearchselect, fake_bot, event)
+        await run_handler(cmd_search.gdsearchselect, fake_bot, event)
         # 行为是「报错时得把选中那条的 id 说出来」，不然没法查
         assert stub_image == [11]
         assert len(image_segments(fake_bot)) == 1
@@ -1720,7 +1727,7 @@ class TestHandleGduser:
             lambda _n: pytest.fail("没给名字就不该去查用户"),
         )
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg=""
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg=""
         )
         assert len(sent_texts(fake_bot)) == 1
 
@@ -1730,7 +1737,7 @@ class TestHandleGduser:
         """查不到就只回一句，不再往下发资料"""
         monkeypatch.setattr(cmd_gduser, "get_user_by_name", lambda _n: None)
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Nobody"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Nobody"
         )
         assert len(sent_texts(fake_bot)) == 1
 
@@ -1743,7 +1750,7 @@ class TestHandleGduser:
 
         monkeypatch.setattr(cmd_gduser, "get_user_by_name", _blocked)
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
         )
 
         texts = sent_texts(fake_bot)
@@ -1757,7 +1764,7 @@ class TestHandleGduser:
         """三段可选信息都为空时也能发出去，用户名和三个计数都在里面"""
         monkeypatch.setattr(cmd_gduser, "get_user_by_name", lambda _n: make_gduser())
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
         )
         texts = sent_texts(fake_bot)
         assert len(texts) == 1
@@ -1772,7 +1779,7 @@ class TestHandleGduser:
             cmd_gduser, "get_user_by_name", lambda _n: make_gduser(creator_points=7)
         )
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
         )
         assert "7" in sent_texts(fake_bot)[0]
 
@@ -1788,7 +1795,7 @@ class TestHandleGduser:
         monkeypatch.setattr(cmd_gduser, "get_user_by_name", lambda _n: user)
 
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
         )
 
         assert len(sent_texts(fake_bot)) == 1
@@ -1806,7 +1813,7 @@ class TestHandleGduser:
         monkeypatch.setattr(cmd_gduser, "get_user_by_name", lambda _n: user)
 
         await run_handler(
-            gdlevelsearch.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
+            cmd_gduser.gduser, fake_bot, make_group_event("*gduser"), arg="Player"
         )
 
         texts = sent_texts(fake_bot)
@@ -1879,7 +1886,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg=""
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg=""
         )
 
         assert len(sent_texts(fake_bot)) == 1
@@ -1896,7 +1903,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg=arg
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg=arg
         )
 
         assert len(sent_texts(fake_bot)) == 1
@@ -1915,7 +1922,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"),
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"),
             arg="999999999",
         )
 
@@ -1933,7 +1940,7 @@ class TestHandleGdsong:
         stub_requests.post(GD_SONGUSAGE_URL, text="-1")
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         text = only_text(fake_bot)
@@ -1948,7 +1955,7 @@ class TestHandleGdsong:
         monkeypatch.setattr(cmd_gdsong, "get_song_info", lambda _i: None)
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="1"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="1"
         )
 
         assert len(sent_texts(fake_bot)) == 1
@@ -1966,7 +1973,7 @@ class TestHandleGdsong:
         monkeypatch.setattr(cmd_gdsong, "get_song_info", fake_get_song_info)
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg=" 467339 "
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg=" 467339 "
         )
 
         assert seen == [467339]
@@ -1980,7 +1987,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         text = only_text(fake_bot)
@@ -1997,7 +2004,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         text = only_text(fake_bot)
@@ -2018,7 +2025,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         text = only_text(fake_bot)
@@ -2035,7 +2042,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         assert len(only_text(fake_bot).splitlines()) == 2
@@ -2053,7 +2060,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         text = only_text(fake_bot)
@@ -2073,7 +2080,7 @@ class TestHandleGdsong:
         )
 
         await run_handler(
-            gdlevelsearch.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
+            cmd_gdsong.gdsong, fake_bot, make_group_event("*gdsong"), arg="467339"
         )
 
         # 歌名行 + 计数行 + 表头，一行数据都没有
@@ -2160,7 +2167,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=""
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=""
         )
         assert len(sent_texts(fake_bot)) == 1
         assert fake.random_calls == []
@@ -2185,7 +2192,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=arg
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=arg
         )
         assert len(sent_texts(fake_bot)) == 1
         assert fake.random_calls == []
@@ -2199,7 +2206,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"),
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"),
             arg="20 15 8 3",
         )
         assert fake.random_calls == [(15, 20, 3.0, 8.0, None)]
@@ -2211,7 +2218,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
         )
         assert fake.random_calls == [(15, -1, None, None, None)]
 
@@ -2223,7 +2230,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"),
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"),
             arg="15 20 -d 3",
         )
         assert fake.random_calls == [(15, 20, None, None, "Hard")]
@@ -2237,7 +2244,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=arg
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg=arg
         )
         assert len(sent_texts(fake_bot)) == 1
         assert fake.random_calls == []
@@ -2277,7 +2284,7 @@ class TestHandleGdrandom:
         )
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"),
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"),
             arg="15 20 -d extreme",
         )
 
@@ -2289,7 +2296,7 @@ class TestHandleGdrandom:
     ) -> None:
         monkeypatch.setattr(cmd_random, "Gddl", FakeGddl())
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
         )
         # 行为是「随机挑不出来就回一句话，不出图」
         assert len(sent_texts(fake_bot)) == 1
@@ -2304,7 +2311,7 @@ class TestHandleGdrandom:
         monkeypatch.setattr(cmd_random, "Gddl", fake)
 
         await run_handler(
-            gdlevelsearch.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
+            cmd_random.gdrandom, fake_bot, make_group_event("*gd随机推关"), arg="15"
         )
         assert len(image_segments(fake_bot)) == 1
 
@@ -2329,7 +2336,7 @@ class TestHandlePlatRandom:
         )
 
         await run_handler(
-            gdlevelsearch.platrandom,
+            cmd_plat_random.platrandom,
             fake_bot,
             make_group_event("*plat随机推关"),
             arg=arg,
@@ -2356,7 +2363,7 @@ class TestHandlePlatRandom:
         monkeypatch.setattr(cmd_plat_random.Platapi, "getrandomlevelbytier", pick)
 
         await run_handler(
-            gdlevelsearch.platrandom,
+            cmd_plat_random.platrandom,
             fake_bot,
             make_group_event("*plat随机推关"),
             arg="",
@@ -2383,7 +2390,7 @@ class TestHandlePlatRandom:
         monkeypatch.setattr(cmd_plat_random.Platapi, "getrandomlevelbytier", pick)
 
         await run_handler(
-            gdlevelsearch.platrandom,
+            cmd_plat_random.platrandom,
             fake_bot,
             make_group_event("*plat随机推关"),
             arg="9",
@@ -2406,7 +2413,7 @@ class TestHandlePlatRandom:
         )
 
         await run_handler(
-            gdlevelsearch.platrandom,
+            cmd_plat_random.platrandom,
             fake_bot,
             make_group_event("*plat随机推关"),
             arg="13",
@@ -2427,7 +2434,7 @@ class TestHandleGdiconArgs:
         不能在提示里写死一份 —— 加了新 gamemode 而提示没跟上，用户就不知道能用。
         """
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg=""
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg=""
         )
         texts = sent_texts(fake_bot)
         assert len(texts) == 1
@@ -2441,7 +2448,7 @@ class TestHandleGdiconArgs:
             cmd_gdicon, "get_user_by_name", lambda n: seen.append(n) or None
         )
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop ship"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop ship"
         )
         # 行为是「gamemode 那个词没被算进用户名」——查用户时用的名字就是证据
         assert seen == ["RobTop"]
@@ -2456,7 +2463,7 @@ class TestHandleGdiconArgs:
             cmd_gdicon, "get_user_by_name", lambda n: seen.append(n) or None
         )
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="wave"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="wave"
         )
         assert seen == ["wave"]
 
@@ -2468,7 +2475,7 @@ class TestHandleGdiconArgs:
             cmd_gdicon, "get_user_by_name", lambda n: seen.append(n) or None
         )
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"),
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"),
             arg="Some Player Name",
         )
         assert seen == ["Some Player Name"]
@@ -2481,7 +2488,7 @@ class TestHandleGdiconArgs:
             cmd_gdicon, "get_user_by_name", lambda n: seen.append(n) or None
         )
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="-a RobTop"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="-a RobTop"
         )
         assert seen == ["RobTop"]
 
@@ -2494,7 +2501,7 @@ class TestHandleGdiconArgs:
             lambda _n: pytest.fail("只有 flag、没有名字时不该去查用户"),
         )
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="-a"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="-a"
         )
         assert len(sent_texts(fake_bot)) == 1
 
@@ -2518,7 +2525,7 @@ class TestHandleGdiconArgs:
         monkeypatch.setattr(icons, "fetch_one", fake_fetch_one)
 
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop ship"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop ship"
         )
 
         assert asked == [icons.FORM_BY_KEY["ship"]]
@@ -2540,7 +2547,7 @@ class TestHandleGdiconArgs:
         monkeypatch.setattr(icons, "fetch_one", fake_fetch_one)
 
         await run_handler(
-            gdlevelsearch.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop"
+            cmd_gdicon.gdicon, fake_bot, make_group_event("*gdicon"), arg="RobTop"
         )
         assert asked == [icons.resolve_form(icons.DEFAULT_FORM)]
         assert len(sent_texts(fake_bot)) == 1
@@ -2562,7 +2569,7 @@ class TestHandleDailyDemon:
             cmd_dailydemon, "get_daily_demon", lambda: (None, error)
         )
         await run_handler(
-            gdlevelsearch.dailydemon, fake_bot, make_group_event("*dailydemon")
+            cmd_dailydemon.dailydemon, fake_bot, make_group_event("*dailydemon")
         )
         assert sent_texts(fake_bot) == [error]
         assert image_segments(fake_bot) == []
@@ -2580,7 +2587,7 @@ class TestHandleDailyDemon:
         )
 
         await run_handler(
-            gdlevelsearch.dailydemon, fake_bot, make_group_event("*dailydemon")
+            cmd_dailydemon.dailydemon, fake_bot, make_group_event("*dailydemon")
         )
         # 详细信息拿不到时也得把关卡名和 id 说出来（用例名说的就是这件事），
         # 具体怎么组句不算行为
@@ -2597,7 +2604,7 @@ class TestHandleDailyDemon:
         )
 
         await run_handler(
-            gdlevelsearch.dailydemon, fake_bot, make_group_event("*dailydemon")
+            cmd_dailydemon.dailydemon, fake_bot, make_group_event("*dailydemon")
         )
 
         # 成功路径不带说明文字
@@ -2628,7 +2635,7 @@ class TestHandleAredlRank:
         )
 
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg=arg,
@@ -2643,7 +2650,7 @@ class TestHandleAredlRank:
     ) -> None:
         monkeypatch.setattr(cmd_aredlrank.Aredl, "getmaxposition", lambda: 12)
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg="13",
@@ -2673,7 +2680,7 @@ class TestHandleAredlRank:
         monkeypatch.setattr(cmd_aredlrank.random, "randint", unexpected_draw)
 
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg="3",
@@ -2715,7 +2722,7 @@ class TestHandleAredlRank:
         monkeypatch.setattr(cmd_aredlrank.random, "randint", draw)
 
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg=arg,
@@ -2742,7 +2749,7 @@ class TestHandleAredlRank:
         )
 
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg="5",
@@ -2760,7 +2767,7 @@ class TestHandleAredlRank:
         """数据还没载入时最大排名是 0，别回一句「排名要在 1-0 之间」。"""
         monkeypatch.setattr(cmd_aredlrank.Aredl, "getmaxposition", lambda: 0)
         await run_handler(
-            gdlevelsearch.aredlrank,
+            cmd_aredlrank.aredlrank,
             fake_bot,
             make_group_event("*aredlrank"),
             arg="1",
@@ -2777,7 +2784,7 @@ class TestHandleGdsearchHelp:
         self, fake_bot: FakeBot, make_group_event: Any
     ) -> None:
         await run_handler(
-            gdlevelsearch.gdsearchhelp, fake_bot, make_group_event("*gdsearchhelp")
+            cmd_help.gdsearchhelp, fake_bot, make_group_event("*gdsearchhelp")
         )
         text = sent_texts(fake_bot)[0]
         for cmd in ("*gdsearch", "*gdfullsearch", "*gdratings", "*references"):

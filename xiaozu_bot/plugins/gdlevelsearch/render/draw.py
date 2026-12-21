@@ -1,9 +1,7 @@
 """Async data fetching and layered Pillow rendering for GD level cards.
 
 Layout constants and cached drawing primitives live in ``render/theme.py``;
-pure view-model assembly lives in ``render/viewmodel.py``. This module keeps
-the top-level entrypoints and re-exports shared symbols so existing callers
-and test monkeypatches on ``render.draw`` remain compatible.
+pure view-model assembly lives in ``render/viewmodel.py``.
 """
 
 from __future__ import annotations
@@ -18,21 +16,20 @@ from typing import TypeVar
 from nonebot import logger
 from PIL import Image, ImageDraw, ImageFont
 
-from ..api.aredlapi import Aredl, AREDLLevel  # noqa: F401
+from ..api.aredlapi import Aredl
 from ..api.gdapi import DEMON_STARS, GDLevel, get_level_by_id
 from ..api.gddl_store import get_by_id
 from ..api.gddlapi import Gddl, GDDLLevel, GDDLSearchEntry
 from ..api.listsapi import Lists
-from ..api.nlwapi import Level as NLWLevel  # noqa: F401
 from ..api.nlwapi import Nlw
-from ..api.platapi import Platapi, PlatInfo  # noqa: F401
+from ..api.platapi import Platapi
 from ..api.ratedplusapi import Ratedplus
 from ..api.thumbnail import fetch_thumbnail
 from ..api.unratedlevels import UnratedLevels
-from ..paths import PLUGIN_DIR, RES_DIR  # noqa: F401
+from ..paths import PLUGIN_DIR
 from ..services import prefetch
 from ..services.performance import measure
-from .theme import (  # noqa: F401
+from .theme import (
     CANVAS_H,
     CANVAS_W,
     CARD_BETWEEN_TITLE_AND_LINES,
@@ -45,7 +42,6 @@ from .theme import (  # noqa: F401
     CARD_TOP_PADDING,
     CARD_WIDTH,
     DEFAULT_TIER_COLOR,
-    DEMON_DIFFICULTY,
     DESIRED_BLOCK_HEIGHT,
     DIFF_Y_EXTRA,
     FONT_PUSAB_SUB,
@@ -57,34 +53,24 @@ from .theme import (  # noqa: F401
     ICON_MIN_SCALE,
     ICON_NEGATIVE_MARGIN,
     ICON_SPACING,
-    NLW_DESCRIPTION_MAX_CHARS,
     OUTLINE_SUB,
     OUTLINE_TITLE,
     PANEL_BOTTOM_OFFSET,
-    PANEL_MAIN_WIDTH,
     PANEL_MARGIN,
     PANEL_PAD,
     PANEL_RADIUS,
-    PANEL_RIGHT_OFFSET,
     RIGHT_BG_SPACING,
-    SIDEBAR_LINE_HEIGHT,
     SIDEBAR_MIN_AVAIL_PX,
-    SIDEBAR_MIN_FONT_SIZE,
-    SIDEBAR_OVERFLOW_CHARS,
     SIDEBAR_TEXT_LEFT,
     SIDEBAR_TEXT_RIGHT_MARGIN,
-    SIDEBAR_X_OFFSET,
     SPACING_SMALL,
     SPACING_SONG_LINE,
     SPACING_TIER_ROW,
     THUMB_H,
     THUMB_RADIUS,
-    THUMB_SHADOW_ALPHA,
-    THUMB_SHADOW_BLUR,
     THUMB_SHADOW_OFFSET,
     THUMB_W,
     TIER_COLOR_MAP,
-    TIER_NAMES,
     TITLE_FONT_SIZE,
     _layout_sidebar_text,
     _load_font,
@@ -94,22 +80,17 @@ from .theme import (  # noqa: F401
     _no_thumb_image,
     _panel_rect,
     _rounded_mask,
-    _sidebar_line_height,
     _sidebar_rect,
     _thumbnail_shadow_tile,
     create_vertical_gradient,
     draw_outlined_text,
     rounded_image,
-    wrap_text_by_width,
 )
-from .viewmodel import (  # noqa: F401
+from .viewmodel import (
     FetchedData,
     LevelRenderData,
     _aredl_entry_is_ranked,
-    _aredl_rank_text,
     _build_render_data,
-    _tier_label_text,
-    _truncate_nlw_description,
 )
 
 # NONG song index. Missing or corrupt cache only degrades song names and must

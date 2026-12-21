@@ -15,8 +15,9 @@ from nonebot import logger
 from PIL import Image, ImageDraw
 
 from ..api.gdapi import GDUser
+from ..paths import RES_DIR
 from . import iconrender
-from .draw import RES_DIR, _load_font, draw_outlined_text
+from .theme import _load_font, draw_outlined_text
 
 
 class Form(NamedTuple):

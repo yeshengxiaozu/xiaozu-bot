@@ -26,7 +26,6 @@ import httpx
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from xiaozu_bot.plugins.gdlevelsearch import draw
 from xiaozu_bot.plugins.gdlevelsearch.api.aredlapi import AREDLLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import GDLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import GDDLLevel
@@ -44,11 +43,14 @@ from xiaozu_bot.plugins.gdlevelsearch.constants import (
     HTTP_SERVER_ERROR,
     USER_AGENT,
 )
+from xiaozu_bot.plugins.gdlevelsearch.paths import RES_DIR
+from xiaozu_bot.plugins.gdlevelsearch.render import draw, theme, viewmodel
 from xiaozu_bot.plugins.gdlevelsearch.render.draw import (
-    LevelRenderData,
-    _load_font,
     _optional_remote_result,
     create_image_from_gdlevel,
+)
+from xiaozu_bot.plugins.gdlevelsearch.render.theme import (
+    _load_font,
     create_vertical_gradient,
     rounded_image,
     wrap_text_by_width,
@@ -241,11 +243,11 @@ class TestWrapTextByWidth:
 # ==========================================================================
 def _sidebar_geometry() -> tuple[int, int]:
     """(文字可用宽度, 文字可用高度)，和 _draw_sidebar 里算的是同一套"""
-    sb = draw._sidebar_rect()
+    sb = theme._sidebar_rect()
     avail_px = max(
-        draw.SIDEBAR_MIN_AVAIL_PX,
-        (sb[2] - draw.SIDEBAR_TEXT_RIGHT_MARGIN)
-        - (sb[0] + draw.SIDEBAR_TEXT_LEFT),
+        theme.SIDEBAR_MIN_AVAIL_PX,
+        (sb[2] - theme.SIDEBAR_TEXT_RIGHT_MARGIN)
+        - (sb[0] + theme.SIDEBAR_TEXT_LEFT),
     )
     usable_height = (sb[3] - 20) - (sb[1] + 10)
     return avail_px, usable_height
@@ -259,22 +261,22 @@ def _body_of_length(length: int) -> str:
 class TestLayoutSidebarText:
     def test_short_text_keeps_the_default_size(self) -> None:
         avail_px, usable_height = _sidebar_geometry()
-        font, line_height, lines = draw._layout_sidebar_text(
-            "Description: short", avail_px, draw.RES_DIR / "ARIAL.TTF", usable_height
+        font, line_height, lines = theme._layout_sidebar_text(
+            "Description: short", avail_px, RES_DIR / "ARIAL.TTF", usable_height
         )
 
-        assert font.size == draw.FONT_SANS_SMALL
-        assert line_height == draw.SIDEBAR_LINE_HEIGHT
+        assert font.size == theme.FONT_SANS_SMALL
+        assert line_height == theme.SIDEBAR_LINE_HEIGHT
         assert lines
 
     def test_long_body_shrinks_and_then_fits(self) -> None:
         """982 个字符是 Nhelv 的真实体量：默认字号要 880 px 高，面板只有 642"""
         avail_px, usable_height = _sidebar_geometry()
-        font, line_height, lines = draw._layout_sidebar_text(
-            _body_of_length(982), avail_px, draw.RES_DIR / "ARIAL.TTF", usable_height
+        font, line_height, lines = theme._layout_sidebar_text(
+            _body_of_length(982), avail_px, RES_DIR / "ARIAL.TTF", usable_height
         )
 
-        assert font.size < draw.FONT_SANS_SMALL
+        assert font.size < theme.FONT_SANS_SMALL
         assert max(0, len(lines) - 1) * line_height <= usable_height
 
     def test_the_threshold_alone_knocks_one_size_off(self) -> None:
@@ -284,61 +286,61 @@ class TestLayoutSidebarText:
         但「到门槛一定不会保持默认字号」这件事要能被钉住。
         """
         avail_px, usable_height = _sidebar_geometry()
-        font_path = draw.RES_DIR / "ARIAL.TTF"
-        exactly = _body_of_length(draw.SIDEBAR_OVERFLOW_CHARS)
-        just_under = _body_of_length(draw.SIDEBAR_OVERFLOW_CHARS - 1)
+        font_path = RES_DIR / "ARIAL.TTF"
+        exactly = _body_of_length(theme.SIDEBAR_OVERFLOW_CHARS)
+        just_under = _body_of_length(theme.SIDEBAR_OVERFLOW_CHARS - 1)
 
-        bigger, _, _ = draw._layout_sidebar_text(
+        bigger, _, _ = theme._layout_sidebar_text(
             just_under, avail_px, font_path, usable_height
         )
-        smaller, _, _ = draw._layout_sidebar_text(
+        smaller, _, _ = theme._layout_sidebar_text(
             exactly, avail_px, font_path, usable_height
         )
 
-        assert bigger.size == draw.FONT_SANS_SMALL
+        assert bigger.size == theme.FONT_SANS_SMALL
         assert smaller.size < bigger.size
 
     def test_a_modest_body_that_does_not_fit_still_shrinks(self) -> None:
         """不到 600 也一样：塞不下就缩，长度门槛不是唯一判据"""
         avail_px, usable_height = _sidebar_geometry()
-        text = _body_of_length(draw.SIDEBAR_OVERFLOW_CHARS - 1)
+        text = _body_of_length(theme.SIDEBAR_OVERFLOW_CHARS - 1)
 
-        font, line_height, lines = draw._layout_sidebar_text(
-            text, avail_px, draw.RES_DIR / "ARIAL.TTF", usable_height // 4
+        font, line_height, lines = theme._layout_sidebar_text(
+            text, avail_px, RES_DIR / "ARIAL.TTF", usable_height // 4
         )
 
-        assert font.size < draw.FONT_SANS_SMALL
+        assert font.size < theme.FONT_SANS_SMALL
         assert max(0, len(lines) - 1) * line_height <= usable_height // 4
 
     def test_shrinking_stops_at_the_readable_floor(self) -> None:
         """再长也不会缩到看不清，最小字号下允许溢出"""
         avail_px, _ = _sidebar_geometry()
 
-        font, _, _ = draw._layout_sidebar_text(
-            _body_of_length(6000), avail_px, draw.RES_DIR / "ARIAL.TTF", 10
+        font, _, _ = theme._layout_sidebar_text(
+            _body_of_length(6000), avail_px, RES_DIR / "ARIAL.TTF", 10
         )
 
-        assert font.size == draw.SIDEBAR_MIN_FONT_SIZE
+        assert font.size == theme.SIDEBAR_MIN_FONT_SIZE
 
     def test_empty_body_keeps_the_default_size(self) -> None:
         avail_px, usable_height = _sidebar_geometry()
-        font, line_height, lines = draw._layout_sidebar_text(
-            "", avail_px, draw.RES_DIR / "ARIAL.TTF", usable_height
+        font, line_height, lines = theme._layout_sidebar_text(
+            "", avail_px, RES_DIR / "ARIAL.TTF", usable_height
         )
 
         assert (font.size, line_height, lines) == (
-            draw.FONT_SANS_SMALL,
-            draw.SIDEBAR_LINE_HEIGHT,
+            theme.FONT_SANS_SMALL,
+            theme.SIDEBAR_LINE_HEIGHT,
             [],
         )
 
     def test_line_height_keeps_the_default_density(self) -> None:
-        assert draw._sidebar_line_height(draw.FONT_SANS_SMALL) == (
-            draw.SIDEBAR_LINE_HEIGHT
+        assert theme._sidebar_line_height(theme.FONT_SANS_SMALL) == (
+            theme.SIDEBAR_LINE_HEIGHT
         )
         # 等比缩放：18 px 的字配 18 px 的行距，观感和默认字号一致
-        assert draw._sidebar_line_height(18) == 18
-        assert draw._sidebar_line_height(11) >= 11
+        assert theme._sidebar_line_height(18) == 18
+        assert theme._sidebar_line_height(11) >= 11
 
 
 # ==========================================================================
@@ -428,7 +430,7 @@ class TestRoundedImage:
 class TestLoadFont:
     def test_loads_a_real_ttf_from_resources(self) -> None:
         """仓库里 resources/PUSAB.TTF 是跟着 git 走的，能直接 truetype 出来"""
-        path = draw.RES_DIR / "PUSAB.TTF"
+        path = RES_DIR / "PUSAB.TTF"
         assert path.is_file(), f"资源文件不见了：{path}"
         font = _load_font(path, 32)
         assert isinstance(font, ImageFont.FreeTypeFont)
@@ -455,7 +457,7 @@ class TestDrawOutlinedText:
     def test_fill_and_outline_colours_both_land_on_the_canvas(self) -> None:
         img = Image.new("RGB", (200, 80), (0, 0, 0))
         d = ImageDraw.Draw(img)
-        draw.draw_outlined_text(
+        theme.draw_outlined_text(
             d, (10, 10), "AB", ImageFont.load_default(20),
             fill="white", outline="red", outline_width=3,
         )
@@ -476,8 +478,8 @@ class TestMisc:
 
         所以表里没有的 tier 不会 KeyError，只会变成白色。
         """
-        assert draw.DEFAULT_TIER_COLOR == "#ffffff"
-        assert draw.TIER_COLOR_MAP.get("这个 tier 不存在", draw.DEFAULT_TIER_COLOR) == (
+        assert theme.DEFAULT_TIER_COLOR == "#ffffff"
+        assert theme.TIER_COLOR_MAP.get("这个 tier 不存在", theme.DEFAULT_TIER_COLOR) == (
             "#ffffff"
         )
 
@@ -496,14 +498,14 @@ class TestMisc:
         missing = [
             f"{i} - {n}"
             for i, n in enumerate(names, start=1)
-            if f"{i} - {n}" not in draw.TIER_COLOR_MAP
+            if f"{i} - {n}" not in theme.TIER_COLOR_MAP
         ]
         assert missing == []
 
     def test_every_colour_is_a_six_digit_hex_string(self) -> None:
         """PIL 只认 #rrggbb 这种写法，混进个 3 位缩写就会在出图时才炸"""
         bad = [
-            (k, v) for k, v in draw.TIER_COLOR_MAP.items()
+            (k, v) for k, v in theme.TIER_COLOR_MAP.items()
             if not (isinstance(v, str) and len(v) == 7 and v.startswith("#"))
         ]
         assert bad == []
@@ -775,7 +777,7 @@ class TestCreateImageFromGdlevelRemoteFailures:
 
         rendered: dict[str, Any] = {}
 
-        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+        def _fake_create_level_image(data: viewmodel.LevelRenderData) -> Image.Image:
             rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
             return Image.new("RGB", (1, 1))
 
@@ -841,7 +843,7 @@ class TestCreateImageFromGdlevelRemoteFailures:
 
         rendered: dict[str, Any] = {}
 
-        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+        def _fake_create_level_image(data: viewmodel.LevelRenderData) -> Image.Image:
             rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
             return Image.new("RGB", (1, 1))
 
@@ -901,7 +903,7 @@ class TestCreateImageFromGdlevelRemoteFailures:
 
         rendered: dict[str, Any] = {}
 
-        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+        def _fake_create_level_image(data: viewmodel.LevelRenderData) -> Image.Image:
             rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
             return Image.new("RGB", (1, 1))
 
@@ -933,7 +935,7 @@ class _Stub:
 
 def _fetched(**overrides: Any) -> Any:
     """造一个字段基本为空的 FetchedData，只往里塞本次要用的那几个"""
-    data = draw.FetchedData(level_id=123)
+    data = viewmodel.FetchedData(level_id=123)
     for name, value in overrides.items():
         setattr(data, name, value)
     return data
@@ -941,7 +943,7 @@ def _fetched(**overrides: Any) -> Any:
 
 class TestDetailTextSections:
     def test_note_alone_has_no_leading_blank_line(self) -> None:
-        rendered = draw._build_render_data(_fetched(unrated_note="恒rd这张榜单第 7 名"))
+        rendered = viewmodel._build_render_data(_fetched(unrated_note="恒rd这张榜单第 7 名"))
 
         assert rendered.detail_text == "Note: 恒rd这张榜单第 7 名"
 
@@ -950,14 +952,14 @@ class TestDetailTextSections:
             gdlevel=_Stub(description="desc"),
             unrated_note="note",
         )
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.detail_text == "Description: desc\n\nNote: note"
 
     def test_without_a_note_the_text_is_unchanged(self) -> None:
         """回归护栏：没有 note 时，输出必须和改动前一字不差"""
         data = _fetched(gdlevel=_Stub(description="desc"))
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.detail_text == "Description: desc"
 
@@ -969,7 +971,7 @@ class TestDetailTextSections:
             aredl_info=_Stub(description="aredl", name="a", position=1),
             unrated_note="note",
         )
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         positions = [
             rendered.detail_text.index("Description: "),
@@ -997,7 +999,7 @@ class TestDetailTextSections:
 
         rendered: dict[str, Any] = {}
 
-        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+        def _fake_create_level_image(data: viewmodel.LevelRenderData) -> Image.Image:
             rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
             return Image.new("RGB", (1, 1))
 
@@ -1016,26 +1018,26 @@ class TestDetailTextSections:
 # ==========================================================================
 class TestNlwDescriptionTruncation:
     def test_short_description_is_untouched(self) -> None:
-        assert draw._truncate_nlw_description("short blurb") == "short blurb"
+        assert viewmodel._truncate_nlw_description("short blurb") == "short blurb"
 
     def test_exactly_at_the_limit_is_untouched(self) -> None:
-        text = "a" * draw.NLW_DESCRIPTION_MAX_CHARS
+        text = "a" * theme.NLW_DESCRIPTION_MAX_CHARS
 
-        assert draw._truncate_nlw_description(text) == text
+        assert viewmodel._truncate_nlw_description(text) == text
 
     def test_over_the_limit_is_cut_to_the_limit(self) -> None:
         text = "word " * 400
 
-        cut = draw._truncate_nlw_description(text)
+        cut = viewmodel._truncate_nlw_description(text)
 
-        assert len(cut) <= draw.NLW_DESCRIPTION_MAX_CHARS
+        assert len(cut) <= theme.NLW_DESCRIPTION_MAX_CHARS
         assert cut.endswith("...")
         assert text.startswith(cut[:-3])
 
     def test_cut_lands_on_a_word_boundary(self) -> None:
         text = "word " * 400
 
-        cut = draw._truncate_nlw_description(text)
+        cut = viewmodel._truncate_nlw_description(text)
 
         # 省略号前面是一个完整的 word，不是半个词
         assert cut[:-3].endswith("word")
@@ -1046,9 +1048,9 @@ class TestNlwDescriptionTruncation:
         """整段没有空格时没有词边界可用，只能硬切，但长度仍要守住"""
         text = "x" * 2000
 
-        cut = draw._truncate_nlw_description(text)
+        cut = viewmodel._truncate_nlw_description(text)
 
-        assert cut == "x" * (draw.NLW_DESCRIPTION_MAX_CHARS - 3) + "..."
+        assert cut == "x" * (theme.NLW_DESCRIPTION_MAX_CHARS - 3) + "..."
 
     def test_pipeline_truncates_the_nlw_section_only(self) -> None:
         long_nlw = "word " * 400
@@ -1057,9 +1059,9 @@ class TestNlwDescriptionTruncation:
             nlw_info=_Stub(source="NLW", description=long_nlw),
             aredl_info=_Stub(description="aredl", name="a", position=1),
         )
-        section = draw._truncate_nlw_description(long_nlw)
+        section = viewmodel._truncate_nlw_description(long_nlw)
 
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.detail_text == (
             f"Description: desc\n\nNLW Description: {section}"
@@ -1081,12 +1083,12 @@ class TestTierLabelLine:
     def test_真档名带上_Tier(self, tier: str) -> None:
         data = _fetched(nlw_info=_Stub(source="NLW", tier=tier))
 
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.tier_prefix == "NLW "
         assert rendered.tier_category_line == f"{tier} Tier"
         # 颜色仍然按档名查
-        assert rendered.tier_color == draw.TIER_COLOR_MAP[tier]
+        assert rendered.tier_color == theme.TIER_COLOR_MAP[tier]
 
     @pytest.mark.parametrize(
         "tier",
@@ -1106,20 +1108,20 @@ class TestTierLabelLine:
     def test_不是档名的分区标题原样印(self, tier: str) -> None:
         data = _fetched(nlw_info=_Stub(source="HDS", tier=tier))
 
-        assert draw._build_render_data(data).tier_category_line == tier
+        assert viewmodel._build_render_data(data).tier_category_line == tier
 
     def test_大小写不影响判断(self) -> None:
-        assert draw._tier_label_text("beginner") == "beginner Tier"
-        assert draw._tier_label_text("LEGACY") == "LEGACY"
+        assert viewmodel._tier_label_text("beginner") == "beginner Tier"
+        assert viewmodel._tier_label_text("LEGACY") == "LEGACY"
 
     def test_空档名印空串(self) -> None:
-        assert draw._tier_label_text(None) == ""
-        assert draw._tier_label_text("") == ""
+        assert viewmodel._tier_label_text(None) == ""
+        assert viewmodel._tier_label_text("") == ""
 
     def test_AREDL_的裸档名走同一套规则(self) -> None:
         data = _fetched(aredl_info=_Stub(nlw_tier="Beginner", position=3))
 
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.tier_prefix == "NLW "
         assert rendered.tier_category_line == "Beginner Tier"
@@ -1143,10 +1145,10 @@ class TestTierLabelLine:
 
         missing = [
             key
-            for key in draw.TIER_COLOR_MAP
+            for key in theme.TIER_COLOR_MAP
             if key not in non_tiers
             and key not in sentinels
-            and key.casefold() not in draw.TIER_NAMES
+            and key.casefold() not in theme.TIER_NAMES
         ]
 
         assert missing == []
@@ -1185,7 +1187,7 @@ class TestAredlRankLine:
         two_player = _aredl_level(position=1059, two_player=True)
         data = _fetched(aredl_info=solo, aredl_solo_info=solo, aredl_two_player_info=two_player)
 
-        assert draw._build_render_data(data).rank_line == "AREDL #83 / #1059 (2P)"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #83 / #1059 (2P)"
 
     def test_2p_entry_found_through_the_better_placement(self) -> None:
         """aredl_dict 里留住的是 2P 名次时（比 solo 靠前），两个名次照样都要出。"""
@@ -1195,19 +1197,19 @@ class TestAredlRankLine:
             aredl_info=two_player, aredl_solo_info=solo, aredl_two_player_info=two_player
         )
 
-        assert draw._build_render_data(data).rank_line == "AREDL #11 / #10 (2P)"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #11 / #10 (2P)"
 
     def test_solo_only_level_keeps_a_single_number(self) -> None:
         solo = _aredl_level(position=83)
         data = _fetched(aredl_info=solo, aredl_solo_info=solo)
 
-        assert draw._build_render_data(data).rank_line == "AREDL #83"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #83"
 
     def test_2p_only_level_is_marked(self) -> None:
         two_player = _aredl_level(position=1624, two_player=True)
         data = _fetched(aredl_info=two_player, aredl_two_player_info=two_player)
 
-        assert draw._build_render_data(data).rank_line == "AREDL #1624 (2P)"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #1624 (2P)"
 
     def test_legacy_stays_unranked(self) -> None:
         solo = _aredl_level(position=1629, status="Legacy")
@@ -1216,31 +1218,31 @@ class TestAredlRankLine:
             aredl_info=two_player, aredl_solo_info=solo, aredl_two_player_info=two_player
         )
 
-        assert draw._build_render_data(data).rank_line == "AREDL #Legacy"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #Legacy"
 
     def test_legacy_row_yields_to_a_demon_list_rank(self) -> None:
         """Demoted off the extreme chart: IDL/HDL/MDL/EDL is the real placement."""
         legacy = _aredl_level(position=1640, status="Legacy")
         data = _fetched(aredl_info=legacy, aredl_solo_info=legacy, list_rank="IDL #20")
 
-        assert draw._build_render_data(data).rank_line == "IDL #20"
+        assert viewmodel._build_render_data(data).rank_line == "IDL #20"
 
     def test_live_aredl_rank_beats_the_demon_list(self) -> None:
         """AREDL covers extreme demons, so a live placement keeps the line."""
         live = _aredl_level(position=83)
         data = _fetched(aredl_info=live, aredl_solo_info=live, list_rank="IDL #20")
 
-        assert draw._build_render_data(data).rank_line == "AREDL #83"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #83"
 
     def test_missing_pair_index_falls_back_to_the_exposed_entry(self) -> None:
         """AREPL / 旧缓存没有 pair 索引，不能因此把名次整个丢掉。"""
         primary = _aredl_level(position=42)
         data = _fetched(aredl_info=primary)
 
-        assert draw._build_render_data(data).rank_line == "AREDL #42"
+        assert viewmodel._build_render_data(data).rank_line == "AREDL #42"
 
     def test_no_aredl_entry_draws_no_rank(self) -> None:
-        assert draw._build_render_data(_fetched()).rank_line == ""
+        assert viewmodel._build_render_data(_fetched()).rank_line == ""
 
     async def test_pipeline_feeds_both_entries_into_the_card(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1263,7 +1265,7 @@ class TestAredlRankLine:
 
         assert fetched.aredl_solo_info is solo
         assert fetched.aredl_two_player_info is two_player
-        assert draw._build_render_data(fetched).rank_line == "AREDL #83 / #1059 (2P)"
+        assert viewmodel._build_render_data(fetched).rank_line == "AREDL #83 / #1059 (2P)"
 
     async def test_pipeline_skips_the_pair_lookup_without_an_aredl_entry(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1306,7 +1308,7 @@ class TestAredlRankLine:
         fetched = await draw._fetch_all_data(123)
 
         assert fetched.list_rank == "IDL #20"
-        assert draw._build_render_data(fetched).rank_line == "IDL #20"
+        assert viewmodel._build_render_data(fetched).rank_line == "IDL #20"
 
     async def test_pipeline_skips_the_demon_list_for_a_live_aredl_row(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1331,7 +1333,7 @@ class TestAredlRankLine:
         fetched = await draw._fetch_all_data(123)
 
         assert fetched.list_rank is None
-        assert draw._build_render_data(fetched).rank_line == "AREDL #83"
+        assert viewmodel._build_render_data(fetched).rank_line == "AREDL #83"
 
 
 class TestAredlDescriptionOnRender:
@@ -1367,7 +1369,7 @@ class TestAredlDescriptionOnRender:
 
         assert seen == [(123, False)]
         assert fetched.aredl_info.description == "detail description"
-        assert "AREDL Description: detail description" in draw._build_render_data(
+        assert "AREDL Description: detail description" in viewmodel._build_render_data(
             fetched
         ).detail_text
 
@@ -1402,7 +1404,7 @@ class TestAredlDescriptionOnRender:
 
         fetched = await draw._fetch_all_data(123)
 
-        assert "AREDL Description: already cached" in draw._build_render_data(
+        assert "AREDL Description: already cached" in viewmodel._build_render_data(
             fetched
         ).detail_text
 
@@ -1421,7 +1423,7 @@ class TestAredlDescriptionOnRender:
 
         assert fetched.aredl_info is entry
         assert entry.description is None
-        assert "AREDL Description" not in draw._build_render_data(fetched).detail_text
+        assert "AREDL Description" not in viewmodel._build_render_data(fetched).detail_text
 
     async def test_confirmed_empty_description_is_negatively_cached(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1441,8 +1443,8 @@ class TestAredlDescriptionOnRender:
 
         assert calls == [123]
         assert entry.description == ""
-        assert "AREDL Description" not in draw._build_render_data(first).detail_text
-        assert "AREDL Description" not in draw._build_render_data(second).detail_text
+        assert "AREDL Description" not in viewmodel._build_render_data(first).detail_text
+        assert "AREDL Description" not in viewmodel._build_render_data(second).detail_text
 
     async def test_late_empty_description_does_not_overwrite_populated_text(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1526,7 +1528,7 @@ class TestSongLine:
             gddl_info=_gddl_with_song(),
         )
 
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.song_line1 == "Song: Game Song"
         assert rendered.song_line2 == "Artist: Game Artist  ID: 900"
@@ -1538,7 +1540,7 @@ class TestSongLine:
             gddl_info=_gddl_with_song(),
         )
 
-        assert draw._build_render_data(data).song_line1 == "Song: GDDL Song"
+        assert viewmodel._build_render_data(data).song_line1 == "Song: GDDL Song"
 
     def test_nong_still_wins_over_both(self) -> None:
         data = _fetched(
@@ -1550,13 +1552,13 @@ class TestSongLine:
             nong_song={"name": "NONG Song", "artist": "Someone", "url": "https://x"},
         )
 
-        rendered = draw._build_render_data(data)
+        rendered = viewmodel._build_render_data(data)
 
         assert rendered.song_line1 == "Song: NONG Song"
         assert rendered.song_line2 == "Artist: Someone  ID: NONG"
 
     def test_no_song_anywhere_prints_unknown_not_none(self) -> None:
-        rendered = draw._build_render_data(_fetched())
+        rendered = viewmodel._build_render_data(_fetched())
 
         assert rendered.song_line1 == "Song: Unknown"
         assert rendered.song_line2 == "Artist: Unknown  ID: Unknown"
@@ -1566,12 +1568,12 @@ class TestLengthLine:
     def test_seconds_are_zero_padded(self) -> None:
         data = _fetched(gddl_info=_gddl_with_song(seconds=65))
 
-        assert draw._build_render_data(data).id_line.endswith("(1:05)")
+        assert viewmodel._build_render_data(data).id_line.endswith("(1:05)")
 
     def test_exact_minutes_still_pad(self) -> None:
         data = _fetched(gddl_info=_gddl_with_song(seconds=120))
 
-        assert draw._build_render_data(data).id_line.endswith("(2:00)")
+        assert viewmodel._build_render_data(data).id_line.endswith("(2:00)")
 
 
 class TestLevelPassthrough:
@@ -1600,7 +1602,7 @@ class TestLevelPassthrough:
         fetched = await draw._fetch_all_data(123, level)
 
         assert fetched.gdlevel is level
-        assert draw._build_render_data(fetched).level_line == "Level"
+        assert viewmodel._build_render_data(fetched).level_line == "Level"
 
     async def test_without_a_supplied_level_it_still_fetches(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1758,14 +1760,14 @@ class TestLayoutFallbacks:
     def test_background_without_left_bg_still_returns_a_canvas(
         self, tmp_path: Path
     ) -> None:
-        data = draw.LevelRenderData(left_bg_path=tmp_path / "missing_bg.png")
+        data = viewmodel.LevelRenderData(left_bg_path=tmp_path / "missing_bg.png")
 
         img = draw._draw_background(data)
 
-        assert img.size == (draw.CANVAS_W, draw.CANVAS_H)
+        assert img.size == (theme.CANVAS_W, theme.CANVAS_H)
 
     def test_cached_background_returns_isolated_copy(self) -> None:
-        data = draw.LevelRenderData()
+        data = viewmodel.LevelRenderData()
         first = draw._draw_background(data)
         original_pixel = first.getpixel((10, 10))
         first.putpixel((10, 10), (1, 2, 3, 255))
@@ -1775,20 +1777,20 @@ class TestLayoutFallbacks:
 
     def test_card_without_icon_still_draws(self, tmp_path: Path) -> None:
         """图标打开失败时跳过它，不能把整张图带崩。"""
-        data = draw.LevelRenderData(
+        data = viewmodel.LevelRenderData(
             tier_icon_path=tmp_path / "missing_icon.png",
             skill_icons=[],
             title_text="GDDL",
         )
-        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+        canvas = Image.new("RGBA", (theme.CANVAS_W, theme.CANVAS_H), (0, 0, 0, 0))
 
         img = draw._draw_card(canvas, data)
 
         assert img.size == canvas.size
 
     def test_sidebar_with_long_text_stops_at_the_bottom(self) -> None:
-        data = draw.LevelRenderData(detail_text="\n".join(f"line {i}" for i in range(200)))
-        canvas = Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+        data = viewmodel.LevelRenderData(detail_text="\n".join(f"line {i}" for i in range(200)))
+        canvas = Image.new("RGBA", (theme.CANVAS_W, theme.CANVAS_H), (0, 0, 0, 0))
 
         img = draw._draw_sidebar(canvas, data)
 
@@ -1803,7 +1805,7 @@ class TestLayoutFallbacks:
 # 吞掉，只留下一行带 traceback 的 warning —— 出图功能的可观测缺陷。
 # ==========================================================================
 def _blank_canvas() -> Image.Image:
-    return Image.new("RGBA", (draw.CANVAS_W, draw.CANVAS_H), (0, 0, 0, 0))
+    return Image.new("RGBA", (theme.CANVAS_W, theme.CANVAS_H), (0, 0, 0, 0))
 
 
 class _WarnRecorder:
@@ -1827,16 +1829,16 @@ class TestFeaturedFx:
     def test_plain_level_has_no_fx_path_at_all(self) -> None:
         data = _fetched(gdlevel=_gd_with_song())
 
-        assert draw._build_render_data(data).featured_fx_path is None
+        assert viewmodel._build_render_data(data).featured_fx_path is None
 
     def test_dataclass_default_is_none_not_a_directory(self) -> None:
         """第二个入口：裸 LevelRenderData() 的默认值也不能是 Path()"""
-        assert draw.LevelRenderData().featured_fx_path is None
+        assert viewmodel.LevelRenderData().featured_fx_path is None
 
     def test_plain_card_logs_no_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
         rec = _WarnRecorder()
         monkeypatch.setattr(draw, "logger", rec)
-        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song()))
+        data = viewmodel._build_render_data(_fetched(gdlevel=_gd_with_song()))
 
         draw._draw_main_panel(_blank_canvas(), data)
 
@@ -1854,7 +1856,7 @@ class TestFeaturedFx:
             return real_open(fp, *args, **kwargs)
 
         monkeypatch.setattr(draw.Image, "open", _recording_open)
-        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song()))
+        data = viewmodel._build_render_data(_fetched(gdlevel=_gd_with_song()))
 
         draw._draw_main_panel(_blank_canvas(), data)
 
@@ -1865,7 +1867,7 @@ class TestFeaturedFx:
     ) -> None:
         rec = _WarnRecorder()
         monkeypatch.setattr(draw, "logger", rec)
-        data = draw._build_render_data(_fetched(gdlevel=_gd_with_song(feature_score=1)))
+        data = viewmodel._build_render_data(_fetched(gdlevel=_gd_with_song(feature_score=1)))
 
         with_fx = draw._draw_main_panel(_blank_canvas(), data)
         without_fx = draw._draw_main_panel(_blank_canvas(), replace(data, featured_fx_path=None))
@@ -1888,7 +1890,7 @@ class TestDemonIconFallback:
     @staticmethod
     def _icon(demon_difficulty: Any) -> str:
         level = _gd_with_song(is_demon=True, demon_difficulty=demon_difficulty)
-        return draw._build_render_data(_fetched(gdlevel=level)).diff_icon_path.name
+        return viewmodel._build_render_data(_fetched(gdlevel=level)).diff_icon_path.name
 
     @pytest.mark.parametrize("value", [None, 9, -1, 7, "3"])
     def test_values_that_cannot_index_the_map_fall_back(self, value: Any) -> None:
@@ -1916,31 +1918,31 @@ class TestDemonIconFallback:
 # ==========================================================================
 class TestCardIconLoop:
     @staticmethod
-    def _card(data: LevelRenderData) -> bytes:
+    def _card(data: viewmodel.LevelRenderData) -> bytes:
         return draw._draw_card(_blank_canvas(), data).tobytes()
 
     def test_a_missing_first_icon_does_not_hide_the_second(self) -> None:
-        missing = draw.RES_DIR / "absent_icon_for_test.png"
-        moon = draw.RES_DIR / "moon.png"
+        missing = RES_DIR / "absent_icon_for_test.png"
+        moon = RES_DIR / "moon.png"
         assert not missing.exists()
 
-        only_missing = draw.LevelRenderData(tier_icon_path=missing, title_text="GDDL")
-        with_second = draw.LevelRenderData(
+        only_missing = viewmodel.LevelRenderData(tier_icon_path=missing, title_text="GDDL")
+        with_second = viewmodel.LevelRenderData(
             tier_icon_path=missing, skill_icons=[moon], title_text="GDDL"
         )
 
         assert self._card(with_second) != self._card(only_missing)
 
     def test_a_missing_icon_in_the_middle_does_not_hide_the_last(self) -> None:
-        tier = draw.RES_DIR / "tiers/tier_0.png"
-        missing = draw.RES_DIR / "absent_icon_for_test.png"
-        moon = draw.RES_DIR / "moon.png"
+        tier = RES_DIR / "tiers/tier_0.png"
+        missing = RES_DIR / "absent_icon_for_test.png"
+        moon = RES_DIR / "moon.png"
         assert not missing.exists()
 
-        without_last = draw.LevelRenderData(
+        without_last = viewmodel.LevelRenderData(
             tier_icon_path=tier, skill_icons=[missing], title_text="GDDL"
         )
-        with_last = draw.LevelRenderData(
+        with_last = viewmodel.LevelRenderData(
             tier_icon_path=tier, skill_icons=[missing, moon], title_text="GDDL"
         )
 
@@ -1955,20 +1957,20 @@ class TestCardIconLoop:
 # ==========================================================================
 class TestOfficialIdLine:
     def test_negative_id_prints_the_official_label(self) -> None:
-        id_line = draw._build_render_data(_fetched(level_id=-4)).id_line
+        id_line = viewmodel._build_render_data(_fetched(level_id=-4)).id_line
 
         assert id_line.startswith("官方关")
         assert "-4" not in id_line
 
     def test_positive_id_is_printed_as_before(self) -> None:
-        id_line = draw._build_render_data(_fetched(level_id=26681070)).id_line
+        id_line = viewmodel._build_render_data(_fetched(level_id=26681070)).id_line
 
         assert id_line == "Level ID: 26681070"
 
     def test_length_still_rides_along_for_official_levels(self) -> None:
         data = _fetched(level_id=-4, gdlevel=_gd_with_song(length=2))
 
-        id_line = draw._build_render_data(data).id_line
+        id_line = viewmodel._build_render_data(data).id_line
 
         assert id_line.startswith("官方关")
         assert id_line.endswith("(Medium)")
@@ -1978,7 +1980,7 @@ class TestOfficialIdLine:
         data = _fetched(level_id=-4, gdlevel=draw.get_level_by_id(-4))
         assert data.gdlevel is not None
 
-        id_line = draw._build_render_data(data).id_line
+        id_line = viewmodel._build_render_data(data).id_line
 
         assert id_line.startswith("官方关")
 
@@ -2034,7 +2036,7 @@ class TestEnjoymentZero:
 
         rendered: dict[str, Any] = {}
 
-        def _fake_create_level_image(data: LevelRenderData) -> Image.Image:
+        def _fake_create_level_image(data: viewmodel.LevelRenderData) -> Image.Image:
             rendered.update({item.name: getattr(data, item.name) for item in fields(data)})
             return Image.new("RGB", (1, 1))
 
@@ -2079,7 +2081,7 @@ class TestCardLayoutAndCaching:
         wide_icon = tmp_path / "wide_icon.png"
         Image.new("RGBA", (120, 40), (255, 0, 0, 255)).save(wide_icon)
 
-        data = draw.LevelRenderData(
+        data = viewmodel.LevelRenderData(
             title_text="P.Diff",
             line1="13 - TERRIFYING EXTRA LONG TIER",
             line2="Tier: 25.12/28.34(2p) Enjoyment: 9.99",
@@ -2091,9 +2093,9 @@ class TestCardLayoutAndCaching:
 
         # Pixels in the thumbnail region (left of thumb right edge + spacing)
         # must remain untouched (fully transparent) after drawing the card.
-        panel = draw._panel_rect()
-        thumb_right = panel[0] + draw.PANEL_PAD + draw.THUMB_W
-        thumb_region = result.crop((0, 0, thumb_right, draw.CANVAS_H))
+        panel = theme._panel_rect()
+        thumb_right = panel[0] + theme.PANEL_PAD + theme.THUMB_W
+        thumb_region = result.crop((0, 0, thumb_right, theme.CANVAS_H))
         assert thumb_region.getbbox() is None
 
         # And pixels inside the card region must actually be drawn.
@@ -2103,7 +2105,7 @@ class TestCardLayoutAndCaching:
     def test_fit_card_line_font_shrinks_only_when_text_exceeds_width(self) -> None:
         canvas = _blank_canvas()
         d = ImageDraw.Draw(canvas)
-        font_path = draw.RES_DIR / "PUSAB.TTF"
+        font_path = RES_DIR / "PUSAB.TTF"
 
         short_font = draw._fit_card_line_font(d, font_path, ("Tier: 20", "Enj: 8"), 300)
         long_font = draw._fit_card_line_font(
@@ -2112,8 +2114,8 @@ class TestCardLayoutAndCaching:
             ("Tier: 25.12/28.34(2p) VERY LONG", "Enj: 10.00/9.50(2p)"),
             260,
         )
-        assert short_font.size == draw.CARD_LINE_FONT_SIZE
-        assert draw.CARD_LINE_MIN_FONT_SIZE <= long_font.size < draw.CARD_LINE_FONT_SIZE
+        assert short_font.size == theme.CARD_LINE_FONT_SIZE
+        assert theme.CARD_LINE_MIN_FONT_SIZE <= long_font.size < theme.CARD_LINE_FONT_SIZE
 
     def test_icon_and_featured_fx_caches_avoid_reopening_files(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2123,9 +2125,9 @@ class TestCardLayoutAndCaching:
         Image.new("RGBA", (40, 40), (0, 200, 0, 255)).save(icon_path)
         Image.new("RGBA", (100, 100), (255, 215, 0, 180)).save(fx_path)
 
-        draw._load_icon_at_height.cache_clear()
-        draw._load_scaled_rgba.cache_clear()
-        draw._load_static_rgba.cache_clear()
+        theme._load_icon_at_height.cache_clear()
+        theme._load_scaled_rgba.cache_clear()
+        theme._load_static_rgba.cache_clear()
 
         opened: list[Path] = []
         real_open = Image.open
@@ -2137,7 +2139,7 @@ class TestCardLayoutAndCaching:
 
         monkeypatch.setattr(draw.Image, "open", _counting_open)
 
-        card_data = draw.LevelRenderData(
+        card_data = viewmodel.LevelRenderData(
             tier_icon_path=icon_path,
             skill_icons=[icon_path],
             featured_fx_path=fx_path,
@@ -2153,27 +2155,27 @@ class TestCardLayoutAndCaching:
         assert opened.count(icon_path) <= 2
 
     def test_masks_and_thumbnail_shadow_are_cached(self) -> None:
-        size = (draw.CANVAS_W, draw.CANVAS_H)
-        m1 = draw._rounded_mask(size, draw._panel_rect(), draw.PANEL_RADIUS)
-        m2 = draw._rounded_mask(size, draw._panel_rect(), draw.PANEL_RADIUS)
+        size = (theme.CANVAS_W, theme.CANVAS_H)
+        m1 = theme._rounded_mask(size, theme._panel_rect(), theme.PANEL_RADIUS)
+        m2 = theme._rounded_mask(size, theme._panel_rect(), theme.PANEL_RADIUS)
         assert m1 is m2
 
-        s1, pad1 = draw._thumbnail_shadow_tile()
-        s2, pad2 = draw._thumbnail_shadow_tile()
+        s1, pad1 = theme._thumbnail_shadow_tile()
+        s2, pad2 = theme._thumbnail_shadow_tile()
         assert s1 is s2
         assert pad1 == pad2
 
     def test_derived_badge_shifts_down_when_title_and_badge_exceed_inner_width(
         self,
     ) -> None:
-        short_data = draw.LevelRenderData(
+        short_data = viewmodel.LevelRenderData(
             level_line="Short",
             derived_suffix="(Deathless)",
             derived_difficulty="13 - TERRIFYING",
         )
         # Choose a title wide enough that title_w + card_w > panel_inner_w (852)
         # while the title itself stays clear of the far-right probe box.
-        long_data = draw.LevelRenderData(
+        long_data = viewmodel.LevelRenderData(
             level_line="Platformer Level Name",
             derived_suffix="(Deathless)",
             derived_difficulty="13 - TERRIFYING",
@@ -2184,8 +2186,8 @@ class TestCardLayoutAndCaching:
         # Inspect the right edge where the derived badge sits: for the long title
         # the badge shifts down by title_h, so the top strip above the title stays
         # clear at the far right edge.
-        panel = draw._panel_rect()
-        top_y = panel[1] + draw.PANEL_PAD - 16
-        probe_box = (panel[2] - draw.PANEL_PAD - 20, top_y, panel[2] - draw.PANEL_PAD, top_y + 10)
+        panel = theme._panel_rect()
+        top_y = panel[1] + theme.PANEL_PAD - 16
+        probe_box = (panel[2] - theme.PANEL_PAD - 20, top_y, panel[2] - theme.PANEL_PAD, top_y + 10)
         assert short_img.crop(probe_box).getbbox() is not None
         assert long_img.crop(probe_box).getbbox() is None

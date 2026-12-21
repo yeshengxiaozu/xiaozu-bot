@@ -15,18 +15,16 @@ from nonebot import get_driver, logger, require
 
 from xiaozu_bot.utils.http_client import close_async_clients, close_sync_client
 
-from .api import (  # noqa: F401
+from .api import (
     aredlapi,
-    gdapi,
     gddl_store,
-    gddlapi,
     listsapi,
     nlwapi,
     platapi,
     ratedplusapi,
     unratedlevels,
 )
-from .render import draw, iconrender, icons  # noqa: F401
+from .render import draw
 
 # Scheduled updates are an enhancement: a missing APScheduler must not take the
 # 19 matchers of this plugin down with it. load_plugin() only logs a failed
@@ -91,60 +89,17 @@ async def _refresh_aredl_on_startup() -> None:
 # 必须放在 reload_all 定义之后 —— updater 的定时任务要回头调它。
 from . import updater  # noqa: E402, F401, RUF100
 
-# ---------------------------------------------------------------------------
-# 命令模块：import 即注册 matcher。下面这些名字同时是包级 re-export，
-# 保持 `gdlevelsearch.gdsearch` 这类旧引用（含测试）继续可用。
-# ---------------------------------------------------------------------------
-from .commands.aredlrank import aredlrank  # noqa: F401
-from .commands.dailydemon import dailydemon  # noqa: F401
-from .commands.fullsearch import (  # noqa: F401
-    _drop_fullsearch,
-    fullsearch_sessions,
-    fullsearch_timeouts,
-    gdfullsearch,
-    gdfullsearchselect,
-    has_fullsearch,
-)
-from .commands.gdicon import gdicon  # noqa: F401
-from .commands.gdsong import gdsong  # noqa: F401
-from .commands.gduser import gduser  # noqa: F401
-from .commands.help import (  # noqa: F401
-    gdsearch_aredl_update,
-    gdsearch_gddl_update,
-    gdsearch_store_update,
-    gdsearchhelp,
-    update_cmd,
-)
-from .commands.manage import (  # noqa: F401
-    gdsearchmanage,
-    gdsearchmanage_select,
-    gdsearchstatus,
-)
-from .commands.plat_random import platrandom  # noqa: F401
-from .commands.random import gdrandom  # noqa: F401
-from .commands.ratings import (  # noqa: F401
-    _drop_ratings,
-    gdratings,
-    gdratingsselect,
-    has_ratings,
-    ratings_sessions,
-    ratings_timeouts,
-)
-from .commands.search import (  # noqa: F401
-    clear_search_cache,
-    gdsearch,
-    gdsearchselect,
-    has_cache,
-    search_cache,
-    timeout_tasks,
-)
-from .services.search import (  # noqa: F401
-    SearchResult,
-    SearchResults,
-    _add_search_result,
-    _clear_all_sessions,
-    get_difficulty,
-    getlevelinfo,
-    search_by_name,
-    send_result,
-)
+# Import command modules for their NoneBot matcher registration side effects.
+# Keep these here instead of commands/__init__.py so standalone scripts can import commands.fullsearch via _bootstrap.
+from .commands import aredlrank as _cmd_aredlrank  # noqa: F401
+from .commands import dailydemon as _cmd_dailydemon  # noqa: F401
+from .commands import fullsearch as _cmd_fullsearch  # noqa: F401
+from .commands import gdicon as _cmd_gdicon  # noqa: F401
+from .commands import gdsong as _cmd_gdsong  # noqa: F401
+from .commands import gduser as _cmd_gduser  # noqa: F401
+from .commands import help as _cmd_help  # noqa: F401
+from .commands import manage as _cmd_manage  # noqa: F401
+from .commands import plat_random as _cmd_plat_random  # noqa: F401
+from .commands import random as _cmd_random  # noqa: F401
+from .commands import ratings as _cmd_ratings  # noqa: F401
+from .commands import search as _cmd_search  # noqa: F401

@@ -15,12 +15,12 @@ from typing import Any
 import pytest
 
 from tests.conftest import SUPERUSER_ID, FakeBot, run_handler, sent_texts
-from xiaozu_bot.plugins.gdlevelsearch import (
+from xiaozu_bot.plugins.gdlevelsearch.commands import manage
+from xiaozu_bot.plugins.gdlevelsearch.commands.manage import (
     gdsearchmanage,
     gdsearchmanage_select,
     gdsearchstatus,
 )
-from xiaozu_bot.plugins.gdlevelsearch.commands import manage
 from xiaozu_bot.plugins.gdlevelsearch.updater import paths, runner
 
 

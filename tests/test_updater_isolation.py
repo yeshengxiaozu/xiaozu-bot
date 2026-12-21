@@ -23,7 +23,7 @@ import pytest
 from tests.conftest import NetworkBlocked
 from tests.test_gdapi import aredl_dict_payload, aredl_globals  # noqa: F401
 from xiaozu_bot.plugins import gdlevelsearch
-from xiaozu_bot.plugins.gdlevelsearch import aredlapi, nlwapi, platapi
+from xiaozu_bot.plugins.gdlevelsearch.api import aredlapi, nlwapi, platapi
 from xiaozu_bot.plugins.gdlevelsearch.updater import paths
 
 

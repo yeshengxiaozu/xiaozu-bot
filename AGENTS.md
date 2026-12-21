@@ -8,7 +8,35 @@
 - `xiaozu_bot/utils/`：适配器兼容层（`adapter_compat.py`）、JSON 持久化（`json_storage.py`）、HTTP 客户端（`http_client.py`）、共享配置与 `.env` 加载。
 - `scripts/`：不依赖 QQ 连接的本地更新和搜图脚本（必须从仓库根目录运行）。
 - `tests/`：使用 NoneBot `~none` driver 的离线单元测试（脚手架见 `tests/README.md`）。
-- 配套文档：跨文件架构地图见 `CLAUDE.md`；测试、CI 与线上排障手册见 `MAINTAINING.md`。
+- 配套文档：测试、CI 与线上排障手册见 `MAINTAINING.md`。
+
+## 架构脉络
+
+### 两种运行路径
+
+- **`bot.py`**：`load_env()` → `nonebot.init()` → `install_qq_rich_media_compat()` → 注册 OneBot V11 / QQ 适配器 → `load_from_toml("pyproject.toml")` 加载所有插件。插件 import 期有副作用（注册 matcher、读取插件状态、读取模块级缓存），import 成功即插件加载成功。
+- **独立脚本**：`scripts/run_updater.py` 与 `scripts/try_search.py` 经 `scripts/_bootstrap.py` 向 `sys.modules` 注入空壳包，按真实包名 `xiaozu_bot.plugins.gdlevelsearch.*` 导入子模块，绕开 `gdlevelsearch/__init__.py` 对适配器和 matcher 的初始化。两脚本均校验工作目录，只能从根目录运行。
+- `updater/jobs/*.py` 顶部的 `try: from ..paths import X / except ImportError: from updater.paths import X` 双路径 import 为此保留（`pyproject.toml` 因此忽略 `TID252`），改 jobs 时勿破坏。
+
+### 插件模型与共用基础设施
+
+- `xiaozu_bot/` 和 `xiaozu_bot/plugins/` 是 PEP 420 命名空间包（无 `__init__.py`）；插件目录自带 `__init__.py`，由 `pyproject.toml` 的 `plugin_dirs` 自动扫描，无需手写注册。
+- 每个插件导出 `__plugin_meta__` 与 `Config`（字段必须有默认值，否则 import 期即崩）；新命令若要在 `*help` 中展示，加入 `xiaozubot_help/commands.py::COMMANDS`（超级用户和已下线命令不加）。
+- `PluginState`（`xiaozu_bot/utils/plugin_state.py`）只读取各插件自己的 `data/state.json`，文件不存在时使用空状态，首次变更时原子落盘（`.gitignore` 用 `xiaozu_bot/plugins/*/data/*` 覆盖，末尾 `!` 放行手写入库的 `gdlevelsearch/data/unrated_levels.json`）。
+- 适配器兼容层（`xiaozu_bot/utils/adapter_compat.py`）统一 OneBot V11 / QQ 事件别名及 `send_image` / `send_audio` / `send_forward` / `react` / `send_group` 等接口，含 `install_qq_rich_media_compat()`；插件发消息/媒体一律走这里。
+
+### `gdlevelsearch` 分层
+
+```text
+api/       数据源与缓存：gdapi / boomlings / gdbrowserapi / gddlapi / gddl_store / aredlapi / nlwapi / platapi / ratedplusapi / listsapi / unratedlevels / cache / thumbnail
+render/    出图：viewmodel / theme / draw（create_image_from_gdlevel）/ icons / iconrender
+services/  跨命令聚合与发送：search / send_result 等
+commands/  一命令一文件：import 即注册 matcher
+updater/   定时抓取流水线：runner / paths / jobs / notify
+```
+
+- `gdlevelsearch/__init__.py` 仅导入各命令模块以触发 NoneBot matcher 注册（不放进 `commands/__init__.py`，避免独立脚本加载 `commands.fullsearch` 时拉入 `manage.py`）；`reload_all` 必须定义在 `import updater` 之前（定时任务会回头调它）。
+- `*gdsearch` / `*gdfullsearch` / `*gdratings` / `*gdsearch_manage` 共用「模块级会话表 + 超时任务 + `on_message` 选择器」模式，清理函数由 `services/search.py::_clear_all_sessions` 统一调用。
 
 ## 环境、配置与常用命令
 

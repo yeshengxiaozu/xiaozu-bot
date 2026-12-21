@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from xiaozu_bot.plugins.gdlevelsearch import nlwapi
+from xiaozu_bot.plugins.gdlevelsearch.api import nlwapi
 from xiaozu_bot.plugins.gdlevelsearch.api.nlwapi import Nlw
 
 

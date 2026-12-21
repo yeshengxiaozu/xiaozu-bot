@@ -24,7 +24,7 @@ from urllib.parse import quote
 import pytest
 import requests
 
-from xiaozu_bot.plugins.gdlevelsearch import aredlapi, gdapi
+from xiaozu_bot.plugins.gdlevelsearch.api import aredlapi, boomlings, gdapi
 from xiaozu_bot.plugins.gdlevelsearch.api.aredlapi import Aredl, AREDLLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
     GDLevel,
@@ -208,7 +208,7 @@ class TestOfficialSongMap:
         assert gdapi.LENGTH_PLAT == 5
         assert gdapi.GD_PAGE_SIZE == 10
         assert gdapi.GD_TOTAL_CAP == 9999
-        assert gdapi.GD_TIMEOUT == 8
+        assert boomlings.GD_TIMEOUT == 8
 
     def test_retry_budget_stays_short(self) -> None:
         """超时和重试次数是绑在一起的一笔预算。
@@ -217,9 +217,9 @@ class TestOfficialSongMap:
         后仍在 20s 以内。调大任何一个都要重新算这笔账，别让上游抖动
         变成用户侧的一分钟等待。
         """
-        assert gdapi.GD_RETRIES == 2
-        assert gdapi.GD_RETRY_POLICY.attempts == gdapi.GD_RETRIES
-        worst = gdapi.GD_TIMEOUT * gdapi.GD_RETRIES + gdapi.GD_RETRY_BACKOFF
+        assert boomlings.GD_RETRIES == 2
+        assert boomlings.GD_RETRY_POLICY.attempts == boomlings.GD_RETRIES
+        worst = boomlings.GD_TIMEOUT * boomlings.GD_RETRIES + boomlings.GD_RETRY_BACKOFF
         assert worst < 20
 
 
@@ -915,20 +915,20 @@ def usage_grid(cells: dict[tuple[int, int], int]) -> list[list[int]]:
 class TestGetSongUsage:
     def test_request_payload(self, stub_requests: Any) -> None:
         stub_requests.post(GD_SONGUSAGE_URL, text="5,1,100#")
-        gdapi.get_song_usage(467339)
+        boomlings.get_song_usage(467339)
 
         call = stub_requests.calls[0]
         assert call["method"] == "POST"
         assert call["url"] == GD_SONGUSAGE_URL
-        assert call["headers"] == {"User-Agent": gdapi.USER_AGENT}
-        assert call["timeout"] == gdapi.GD_TIMEOUT
+        assert call["headers"] == {"User-Agent": boomlings.USER_AGENT}
+        assert call["timeout"] == boomlings.GD_TIMEOUT
         # 注意：这儿的 songID 是 int，get_song_info 那边发的是 str（两个接口不一致）
         assert call["data"] == {"secret": GD_SECRET, "songID": 467339}
 
     def test_counts_and_grid(self, stub_requests: Any) -> None:
         stub_requests.post(GD_SONGUSAGE_URL, text="128,64,34567#0:0:12|1:6:3|4:3:9")
 
-        assert gdapi.get_song_usage(1) == (
+        assert boomlings.get_song_usage(1) == (
             128,
             64,
             34567,
@@ -942,22 +942,22 @@ class TestGetSongUsage:
         """没有 usage 段时回的是 5x7 全零矩阵，不是 None。"""
         stub_requests.post(GD_SONGUSAGE_URL, text=text)
 
-        assert gdapi.get_song_usage(1) == (5, 1, 100, usage_grid({}))
+        assert boomlings.get_song_usage(1) == (5, 1, 100, usage_grid({}))
 
     def test_blank_segments_are_skipped(self, stub_requests: Any) -> None:
         stub_requests.post(GD_SONGUSAGE_URL, text="5,1,100#|  |0:0:7|")
 
-        assert gdapi.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 7}))
+        assert boomlings.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 7}))
 
     def test_repeated_cell_last_one_wins(self, stub_requests: Any) -> None:
         stub_requests.post(GD_SONGUSAGE_URL, text="5,1,100#0:0:1|0:0:2")
 
-        assert gdapi.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 2}))
+        assert boomlings.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 2}))
 
     def test_response_is_stripped(self, stub_requests: Any) -> None:
         stub_requests.post(GD_SONGUSAGE_URL, text="  5,1,100#0:0:1\n")
 
-        assert gdapi.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 1}))
+        assert boomlings.get_song_usage(1) == (5, 1, 100, usage_grid({(0, 0): 1}))
 
     @pytest.mark.parametrize(
         "text",
@@ -983,7 +983,7 @@ class TestGetSongUsage:
         """
         stub_requests.post(GD_SONGUSAGE_URL, text=text)
 
-        assert gdapi.get_song_usage(1) is None
+        assert boomlings.get_song_usage(1) is None
 
     def test_request_failure_returns_none(
         self, stub_requests: Any, monkeypatch: Any
@@ -991,8 +991,8 @@ class TestGetSongUsage:
         monkeypatch.setattr(http_transport.time, "sleep", lambda _seconds: None)
         stub_requests.post(GD_SONGUSAGE_URL, requests.Timeout("boomlings 又死了"))
 
-        assert gdapi.get_song_usage(1) is None
-        assert len(stub_requests.calls) == gdapi.GD_RETRIES
+        assert boomlings.get_song_usage(1) is None
+        assert len(stub_requests.calls) == boomlings.GD_RETRIES
 
 
 # ==========================================================================
@@ -1007,8 +1007,8 @@ class TestGetSongInfo:
         call = stub_requests.calls[0]
         assert call["method"] == "POST"
         assert call["url"] == GD_SONGINFO_URL
-        assert call["headers"] == {"User-Agent": gdapi.USER_AGENT}
-        assert call["timeout"] == gdapi.GD_TIMEOUT
+        assert call["headers"] == {"User-Agent": boomlings.USER_AGENT}
+        assert call["timeout"] == boomlings.GD_TIMEOUT
         # 这个接口要字符串 id（get_song_usage 那边是 int，见上）
         assert call["data"] == {"secret": GD_SECRET, "songID": "467339"}
         # 先拿歌曲信息，再去补 usage
@@ -1130,8 +1130,8 @@ class TestSearchLevelsRequest:
         call = stub_requests.calls[0]
         assert call["method"] == "POST"
         assert call["url"] == GD_LEVELS_URL
-        assert call["headers"] == {"User-Agent": gdapi.USER_AGENT}
-        assert call["timeout"] == gdapi.GD_TIMEOUT
+        assert call["headers"] == {"User-Agent": boomlings.USER_AGENT}
+        assert call["timeout"] == boomlings.GD_TIMEOUT
         assert call["data"] == {
             "secret": GD_SECRET,
             "gameVersion": 22,
@@ -1349,7 +1349,7 @@ class TestSearchLevelsErrorPaths:
         result = gdapi.search_levels_page(query="x")
 
         assert result.is_empty is True
-        assert len(stub_requests.calls) == gdapi.GD_RETRIES
+        assert len(stub_requests.calls) == boomlings.GD_RETRIES
 
     @pytest.mark.parametrize(
         "text",
@@ -1459,7 +1459,7 @@ class TestGetLevelById:
         )
 
         assert gdapi.get_level_by_id(999999999) is None
-        assert len(stub_requests.calls) == gdapi.GD_RETRIES
+        assert len(stub_requests.calls) == boomlings.GD_RETRIES
         assert seen == [999999999]
 
     def test_network_failure_can_recover_on_retry(
@@ -1510,8 +1510,8 @@ class TestGetUserInfo:
         call = stub_requests.calls[0]
         assert call["url"] == GD_USERINFO_URL
         assert call["data"] == {"secret": GD_SECRET, "targetAccountID": "503085"}
-        assert call["headers"] == {"User-Agent": gdapi.USER_AGENT}
-        assert call["timeout"] == gdapi.GD_TIMEOUT
+        assert call["headers"] == {"User-Agent": boomlings.USER_AGENT}
+        assert call["timeout"] == boomlings.GD_TIMEOUT
 
     def test_only_first_section_is_parsed(self, stub_requests: Any) -> None:
         """`#` 后面是校验段，不能混进 key:value 解析。"""

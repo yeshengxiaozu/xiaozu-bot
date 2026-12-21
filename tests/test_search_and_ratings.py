@@ -20,7 +20,7 @@ from typing import Any, NamedTuple
 import pytest
 import requests
 
-from xiaozu_bot.plugins.gdlevelsearch import gdapi, gddlapi
+from xiaozu_bot.plugins.gdlevelsearch.api import gdapi, gddlapi
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
     GD_PAGE_SIZE,
     GD_TOTAL_CAP,

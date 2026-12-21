@@ -26,7 +26,7 @@ import requests
 
 import xiaozu_bot.plugins.gdlevelsearch.updater as updater_pkg
 from xiaozu_bot.plugins import gdlevelsearch
-from xiaozu_bot.plugins.gdlevelsearch import gdapi
+from xiaozu_bot.plugins.gdlevelsearch.api import gdapi
 from xiaozu_bot.plugins.gdlevelsearch.updater import notify, paths, runner
 from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     constants,

@@ -22,11 +22,6 @@ import zipfile
 
 # datetime 只在这里用来造固定日期，绝不取 now()
 from datetime import date
-
-# dailydemon 必须用 import_module 拿：gdlevelsearch/__init__.py:655 有一句
-# `dailydemon = on_command("dailydemon")`，把同名子模块在包命名空间里盖掉了，
-# `from ... import dailydemon` 拿到的是那个 Matcher，不是模块。
-from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -35,18 +30,16 @@ from PIL import Image, ImageChops
 
 from tests.test_gdapi import aredl_dict_payload
 from tests.test_gdlevelsearch_entry import RecordingLogger
-from xiaozu_bot.plugins.gdlevelsearch import (
+from xiaozu_bot.plugins.gdlevelsearch import paths
+from xiaozu_bot.plugins.gdlevelsearch.api import (
     aredlapi,
     gddl_store,
     gddlapi,
-    iconrender,
-    icons,
     nlwapi,
-    paths,
     platapi,
     ratedplusapi,
+    unratedlevels,
 )
-from xiaozu_bot.plugins.gdlevelsearch.api import unratedlevels
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import GDUser
 from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import (
     GDDL_LIMIT_MAX,
@@ -71,8 +64,8 @@ from xiaozu_bot.plugins.gdlevelsearch.api.nlwapi import (
 )
 from xiaozu_bot.plugins.gdlevelsearch.api.platapi import Platapi, PlatData, PlatInfo
 from xiaozu_bot.plugins.gdlevelsearch.api.ratedplusapi import Ratedplus, RatedplusLevel
-
-dailydemon = import_module("xiaozu_bot.plugins.gdlevelsearch.commands.dailydemon")
+from xiaozu_bot.plugins.gdlevelsearch.commands import dailydemon
+from xiaozu_bot.plugins.gdlevelsearch.render import iconrender, icons
 
 # ==========================================================================
 # 造数据的小工具

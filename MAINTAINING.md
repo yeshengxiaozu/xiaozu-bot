@@ -117,7 +117,7 @@ python scripts/run_updater.py tpl  # 安全试跑：仅 1 个请求，产出中�
 - **IDL 抓站改版**（`updater/jobs/idl.py`）：读取 RSC 的 `"levels":[...]` 数组（通常 `/main` 1..75 + `/extended` 76..150），按排名去重并校验 1..150 连续。缺字段或页面改版时对照异常中的 `markers=` 与实际页面排查，保留旧快照。
 - **`platdiff` 表格特殊值**：`---`（未出占位）、`See "X"`（继承主词条，缺失时查 GDDL 快照兜底）、`Main Level`（映射官方负 ID）均由 `updater/jobs/platbatch.py` 处理，改表一般无需动代码。
 - **凭据 / `.env` 不生效**：真实系统环境变量优先于 `.env`（Windows 可查 `[Environment]::GetEnvironmentVariable("GOOGLE_SHEETS_API_KEY", "User")`）。`bot.py` 与 `scripts/_bootstrap.py` 共用 `utils/env.py::load_env()`，**只导出 `PLUGIN_ENV_KEYS`**——不能把整个 `.env` 注入 `os.environ`，否则 `QQ_BOTS=''` 会导致 QQ 适配器启动时 pydantic 解析失败。改 `.env` 后需重启进程。
-- **GD 服务器返回 Error 1005**：Cloudflare 封锁出口 IP / ASN，`gdapi._raise_if_blocked()` 会抛 `GDAPIBlocked` 并提示拦截；只能换出口网络或等待解封，改 UA 无效。
+- **GD 服务器返回 Error 1005**：Cloudflare 封锁出口 IP / ASN，`boomlings._raise_if_blocked()` 会抛 `GDAPIBlocked` 并提示拦截；只能换出口网络或等待解封，改 UA 无效。
 
 ---
 
@@ -130,7 +130,7 @@ python scripts/run_updater.py tpl  # 安全试跑：仅 1 个请求，产出中�
 - **缩略图与磁盘缓存**：`api/thumbnail.py` 做完整 `Image.open(...).load()` 校验并预缩放到 `480x270` `.webp`；读损只记日志视为 miss 不直接 `unlink`。`api/cache.py` 用 `os.scandir` 淘汰并按 1h 节流刷新 mtime。
 - **`iconrender` 与 AREDL 负缓存**：`icons.zip` 首次渲染玩家图标时按需双检锁加载；`aredlapi.py` 仅在 HTTP 200、`level_id` 与 `two_player` 均匹配且显式含 `description` 字段时才负缓存空串。
 
-**当前已知低优先测试覆盖盲区**（非缺陷，有空再补）：`utils/async_tools.py::await_thread_completion`、`api/gdapi.py::_raise_if_blocked` / `_parse_user_response`、`utils/http_client.py::close_*`、`utils/adapter_compat.py::extract_sent_message_id` / `send_forward`、`commands/help.py` 的 `*gdsearch_update` handler。
+**当前已知低优先测试覆盖盲区**（非缺陷，有空再补）：`utils/async_tools.py::await_thread_completion`、`api/boomlings.py::_raise_if_blocked` / `_parse_user_response`、`utils/http_client.py::close_*`、`utils/adapter_compat.py::extract_sent_message_id` / `send_forward`、`commands/help.py` 的 `*gdsearch_update` handler。
 
 ## 搜关性能与 GDDL 限流
 

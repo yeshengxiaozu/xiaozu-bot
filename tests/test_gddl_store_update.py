@@ -10,8 +10,8 @@ import pytest
 
 import xiaozu_bot.plugins.gdlevelsearch.updater as updater_pkg
 from tests.conftest import FakeBot, run_handler, sent_texts
-from xiaozu_bot.plugins import gdlevelsearch
-from xiaozu_bot.plugins.gdlevelsearch import gddl_store, gddlapi
+from xiaozu_bot.plugins.gdlevelsearch.api import gddl_store, gddlapi
+from xiaozu_bot.plugins.gdlevelsearch.commands import help as cmd_help
 from xiaozu_bot.plugins.gdlevelsearch.updater import notify as notify_module
 
 
@@ -385,7 +385,7 @@ async def test_gdsearch_store_update_command_reports_success(
     )
 
     await run_handler(
-        gdlevelsearch.gdsearch_store_update,
+        cmd_help.gdsearch_store_update,
         fake_bot,
         make_group_event("*gdsearch_store_update", user_id=10000),
     )
@@ -414,7 +414,7 @@ async def test_gdsearch_gddl_update_is_an_alias_for_store_update(
     monkeypatch.setattr(updater_pkg, "gddl_store_update_job", fake_job)
 
     await run_handler(
-        gdlevelsearch.gdsearch_gddl_update,
+        cmd_help.gdsearch_gddl_update,
         fake_bot,
         make_group_event("*gdsearch_gddl_update", user_id=10000),
     )
@@ -443,7 +443,7 @@ async def test_gdsearch_aredl_update_forces_reload(
     monkeypatch.setattr(aredlapi, "aredl_max_position", 3)
 
     await run_handler(
-        gdlevelsearch.gdsearch_aredl_update,
+        cmd_help.gdsearch_aredl_update,
         fake_bot,
         make_group_event("*gdsearch_aredl_update", user_id=10000),
     )
@@ -465,7 +465,7 @@ async def test_gdsearch_aredl_update_reports_failure(
     monkeypatch.setattr(aredlapi, "reload", lambda **_: False)
 
     await run_handler(
-        gdlevelsearch.gdsearch_aredl_update,
+        cmd_help.gdsearch_aredl_update,
         fake_bot,
         make_group_event("*gdsearch_aredl_update", user_id=10000),
     )

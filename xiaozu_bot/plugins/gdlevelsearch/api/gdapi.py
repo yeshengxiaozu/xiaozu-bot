@@ -7,7 +7,9 @@ Transport and wire-format parsing are split by upstream source:
 
 This module keeps the shared models (``GDLevel``, ``GDUser``, ``GDSongInfo``,
 ``SearchPage``), local disk cache, Boomlings -> GDBrowser -> cache orchestration,
-and re-exports so existing imports and test monkeypatches remain compatible.
+and the public GD query facade (``get_song_info``, ``search_levels_by_name``,
+``search_levels_page``) while leaving low-level transport settings in
+``api/boomlings.py``.
 """
 
 from __future__ import annotations
@@ -17,23 +19,15 @@ from typing import Any, Final
 
 from nonebot import logger
 
-from . import boomlings, cache, gdbrowserapi
-from .boomlings import (  # noqa: F401
+from . import cache, gdbrowserapi
+from .boomlings import (
     GD_PAGE_SIZE,
-    GD_RETRIES,
-    GD_RETRY_BACKOFF,
-    GD_RETRY_POLICY,
-    GD_TIMEOUT,
     GD_TOTAL_CAP,
-    USER_AGENT,
     GDAPIBlocked,
     GDAPIUnavailable,
     _parse_server_value,
-    _parse_user_response,
-    _raise_if_blocked,
     _search_levels,
     get_song_info,
-    get_song_usage,
     get_user_info,
     parse_server_key_value_pairs,
     parse_song_object,
@@ -592,27 +586,20 @@ def get_user_by_name(user_name: str) -> GDUser | None:
 __all__ = [
     "DEMON_STARS",
     "GD_PAGE_SIZE",
-    "GD_RETRIES",
-    "GD_RETRY_BACKOFF",
-    "GD_RETRY_POLICY",
-    "GD_TIMEOUT",
     "GD_TOTAL_CAP",
     "LENGTH_PLAT",
     "OFFICIAL_LEVELS",
     "OFFICIAL_SONG_MAP",
-    "USER_AGENT",
     "GDAPIBlocked",
     "GDAPIUnavailable",
     "GDLevel",
     "GDSongInfo",
     "GDUser",
     "SearchPage",
-    "boomlings",
     "cache",
     "gdbrowserapi",
     "get_level_by_id",
     "get_song_info",
-    "get_song_usage",
     "get_user_by_name",
     "get_user_info",
     "parse_server_key_value_pairs",
