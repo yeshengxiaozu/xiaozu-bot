@@ -19,7 +19,6 @@ from xiaozu_bot.utils.adapter_compat import get_user_context_id, send_image
 from ..api import gddlapi
 from ..api.gdapi import GDLevel, get_level_by_id, search_levels_by_name
 from ..api.gddlapi import Gddl, GDDLSearchEntry
-from ..api.http import request as http_request
 from ..api.nlwapi import Nlw
 from ..api.platapi import Platapi
 from ..api.ratedplusapi import Ratedplus
@@ -38,25 +37,6 @@ from .performance import measure
 # (getlevelinfo) is deliberately not covered by it: it has no replacement
 # source and rendering needs the official record anyway.
 GDAPI_NAME_SEARCH_ENABLED = False
-
-
-def get_creator(level_id: int) -> str | None:
-    """Fetch a creator name from the history API as a last-resort fallback.
-
-    Currently has no caller: name search stopped needing it once the local
-    indexes carried creators. Kept as an exported helper (and covered by
-    tests) so the fallback is available without re-deriving the endpoint.
-    """
-    logger.warning("get_creator got called: " + str(level_id))
-    try:
-        data = http_request(
-            "GET",
-            f"https://history.geometrydash.eu/api/v1/level/{level_id}",
-            timeout=10,
-        )
-        return data.json()["cache_username"]
-    except Exception:
-        return None
 
 
 def get_difficulty(level_id: int) -> str | None:

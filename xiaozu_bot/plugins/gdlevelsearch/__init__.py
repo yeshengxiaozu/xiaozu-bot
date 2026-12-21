@@ -142,7 +142,6 @@ from .services.search import (  # noqa: F401
     SearchResults,
     _add_search_result,
     _clear_all_sessions,
-    get_creator,
     get_difficulty,
     getlevelinfo,
     search_by_name,

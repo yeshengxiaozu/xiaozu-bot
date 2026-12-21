@@ -1044,41 +1044,8 @@ class TestReloadAll:
 
 
 # ==========================================================================
-# get_creator / get_difficulty / getlevelinfo
+# get_difficulty / getlevelinfo
 # ==========================================================================
-class TestGetCreator:
-    URL = "https://history.geometrydash.eu/api/v1/level/128"
-
-    def test_pulls_cache_username_off_the_history_api(
-        self, stub_requests: Any, make_response: Any
-    ) -> None:
-        stub_requests.get(self.URL, make_response(json_data={"cache_username": "RobTop"}))
-        assert gdlevelsearch.get_creator(128) == "RobTop"
-        assert stub_requests.calls[0]["timeout"] == 10
-
-    def test_missing_key_returns_none(
-        self, stub_requests: Any, make_response: Any
-    ) -> None:
-        """KeyError 也被那个裸 except 吞掉，调用方只看到 None"""
-        stub_requests.get(self.URL, make_response(json_data={"other": 1}))
-        assert gdlevelsearch.get_creator(128) is None
-
-    def test_network_error_returns_none(self, stub_requests: Any) -> None:
-        stub_requests.get(self.URL, TimeoutError("timed out"))
-        assert gdlevelsearch.get_creator(128) is None
-
-    def test_logs_a_warning_because_it_should_not_be_called(
-        self, stub_requests: Any, make_response: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """这是兜底函数，被调到本身就说明上游出问题了，所以是 warning"""
-        rec = RecordingLogger()
-        monkeypatch.setattr(svc_search, "logger", rec)
-        stub_requests.get(self.URL, make_response(json_data={"cache_username": "R"}))
-
-        gdlevelsearch.get_creator(128)
-        assert ("warning", "get_creator got called: 128") in rec.lines
-
-
 class TestGetDifficulty:
     def test_switch_off_returns_none_without_calling_gdapi(
         self, monkeypatch: pytest.MonkeyPatch

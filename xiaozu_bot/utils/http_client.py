@@ -47,15 +47,8 @@ def _shield_plain_clients_from_system_socks() -> None:
     makes websockets fail with ``ImportError: ... requires python-socks``.
     Must run strictly after _detect_system_proxy().
     """
-    existing = [
-        item.strip()
-        for item in os.environ.get("NO_PROXY", "").split(",")
-        if item.strip()
-    ]
-    for host in ("history.geometrydash.eu", "geometrydash.eu"):
-        if host not in existing:
-            existing.append(host)
-    os.environ["NO_PROXY"] = ",".join(existing)
+    if not os.environ.get("NO_PROXY", "").strip():
+        os.environ["NO_PROXY"] = "localhost"
 
 
 _SYSTEM_PROXY = _detect_system_proxy()
@@ -65,7 +58,6 @@ _shield_plain_clients_from_system_socks()
 # measurably slower through Clash, and the updater's bulk traffic has no reason
 # to share the proxy's connection pool.
 _PROXY_HOSTS = frozenset({
-    "history.geometrydash.eu",
     "levelthumbs.prevter.me",
 })
 
