@@ -1819,35 +1819,15 @@ class TestPemonlistFetch:
 
 
 # ==========================================================================
-# jobs/idl.py —— 三种历史 RSC 布局都要能解析，并合并 /main + /extended
+# IDL RSC arrays and split rankings
 # ==========================================================================
 def _idl_rsc(decoded: str) -> str:
     """Wrap decoded RSC text in one JS-string escaping layer."""
     return decoded.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _idl_object_text(levels: list[tuple], *, drop_publisher: bool = False) -> str:
-    """Current layout: one ``"level":{...}`` component prop per record."""
-    chunks = []
-    for name, position, publisher in levels:
-        obj = {
-            "id": f"id-{position}",
-            "formerRank": None,
-            "name": name,
-            "position": position,
-            # Nested arrays and extra fields mimic the upstream payload.
-            "packs": [{"id": "p", "name": "Pack", "position": 47}],
-        }
-        if not drop_publisher:
-            obj["publisher"] = publisher
-        chunks.append(
-            '["$","$L14",null,{"level":' + json.dumps(obj, ensure_ascii=False) + "}]"
-        )
-    return _idl_rsc('self.__next_f.push([1,"' + ", ".join(chunks) + '"])')
-
-
 def _idl_levels_array_text(levels: list[tuple]) -> str:
-    """2026-11 layout: a single ``"levels":[...]`` array."""
+    """Current layout: a single ``"levels":[...]`` array."""
     payload = [
         {
             "id": f"id-{position}",
@@ -1867,20 +1847,6 @@ def _idl_levels_array_text(levels: list[tuple]) -> str:
     return _idl_rsc(decoded)
 
 
-def _idl_legacy_text(levels: list[tuple]) -> str:
-    """Oldest layout: escaped fragments that are not valid JSON objects."""
-    chunks = []
-    for name, position, publisher in levels:
-        chunks.append(
-            '\\"level\\":{\\"id\\":\\"x\\",\\"formerRank\\":null,'
-            f'\\"name\\":\\"{name}\\",'
-            f'\\"position\\":{position},'
-            f'\\"publisher\\":\\"{publisher}\\",'
-            '\\"extra\\":$undefined'
-        )
-    return ", ".join(chunks)
-
-
 def _idl_full() -> list[tuple]:
     return [(f"Level {i}", i, f"C{i}") for i in range(1, 151)]
 
@@ -1896,11 +1862,11 @@ class TestIdlFetch:
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
             "insanedemonlist.com/main",
-            make_response(200, text=_idl_object_text(_idl_full()[:75])),
+            make_response(200, text=_idl_levels_array_text(_idl_full()[:75])),
         )
         stub_requests.get(
             "insanedemonlist.com/extended",
-            make_response(200, text=_idl_object_text(_idl_full()[75:])),
+            make_response(200, text=_idl_levels_array_text(_idl_full()[75:])),
         )
 
         idl.fetch()
@@ -1922,7 +1888,7 @@ class TestIdlFetch:
         }
         assert stub_requests.urls == [idl.MAIN_URL, idl.EXTENDED_URL]
 
-    def test_旧_levels_数组格式_150_条全在_main_仍兼容(
+    def test_complete_main_skips_extended(
         self,
         data_dirs: SimpleNamespace,
         monkeypatch: pytest.MonkeyPatch,
@@ -1943,46 +1909,20 @@ class TestIdlFetch:
         ]
         assert stub_requests.urls == [idl.MAIN_URL]
 
-    def test_更老_legacy_正则格式仍兼容(
-        self,
-        data_dirs: SimpleNamespace,
-        monkeypatch: pytest.MonkeyPatch,
-        stub_requests: Any,
-        make_response: Any,
-    ) -> None:
-        monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
-        stub_requests.get(
-            "insanedemonlist.com/main",
-            make_response(200, text=_idl_legacy_text(_idl_full())),
-        )
-
-        idl.fetch()
-
-        payload = _read_json(data_dirs.staging / "idl.json")
-        assert [item["position"] for item in payload["levels"]] == [
-            str(i) for i in range(1, 151)
-        ]
-
-    def test_格式命中但缺字段时回退到下一个格式(
-        self,
-        data_dirs: SimpleNamespace,
-        monkeypatch: pytest.MonkeyPatch,
-        stub_requests: Any,
-        make_response: Any,
-    ) -> None:
-        # Both layouts in one page: the object layout lacks publisher and
-        # must be rejected, then the levels array takes over.
-        page = _idl_object_text(_idl_full(), drop_publisher=True)
-        page += _idl_levels_array_text(_idl_full())
-        monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
-        stub_requests.get("insanedemonlist.com/main", make_response(200, text=page))
-
-        idl.fetch()
-
-        payload = _read_json(data_dirs.staging / "idl.json")
-        assert [item["position"] for item in payload["levels"]] == [
-            str(i) for i in range(1, 151)
-        ]
+    @pytest.mark.parametrize("page", [
+        '{"level":{"name":"x","position":1,"publisher":"p"}}',
+        '{"levels":[{"name":"x","position":1}]}',
+        '{"levels":[{"name":"x","position":1,"publisher":"p"}',
+    ])
+    def test_invalid_layout_never_publishes(
+        self, page, data_dirs, monkeypatch, stub_requests, make_response
+    ):
+        output = data_dirs.staging / "idl.json"
+        monkeypatch.setattr(idl, "OUTPUT_PATH", output)
+        stub_requests.get(idl.MAIN_URL, make_response(200, text=_idl_rsc(page)))
+        with pytest.raises(RuntimeError, match="levels"):
+            idl.fetch()
+        assert not output.exists()
 
     def test_RSC_重复渲染同一排名时按_position_去重(
         self,
@@ -1995,7 +1935,7 @@ class TestIdlFetch:
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
             "insanedemonlist.com/main",
-            make_response(200, text=_idl_object_text(full + full)),
+            make_response(200, text=_idl_levels_array_text(full + full)),
         )
 
         idl.fetch()
@@ -2017,11 +1957,11 @@ class TestIdlFetch:
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
             "insanedemonlist.com/main",
-            make_response(200, text=_idl_object_text(full[:149])),
+            make_response(200, text=_idl_levels_array_text(full[:149])),
         )
         stub_requests.get(
             "insanedemonlist.com/extended",
-            make_response(200, text=_idl_object_text(full)),
+            make_response(200, text=_idl_levels_array_text(full)),
         )
 
         idl.fetch()
@@ -2043,7 +1983,7 @@ class TestIdlFetch:
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
             "insanedemonlist.com/main",
-            make_response(200, text=_idl_object_text(levels)),
+            make_response(200, text=_idl_levels_array_text(levels)),
         )
 
         idl.fetch()
@@ -2061,11 +2001,11 @@ class TestIdlFetch:
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
             "insanedemonlist.com/main",
-            make_response(200, text=_idl_object_text([("Only", 1, "c")])),
+            make_response(200, text=_idl_levels_array_text([("Only", 1, "c")])),
         )
         stub_requests.get(
             "insanedemonlist.com/extended",
-            make_response(200, text=_idl_object_text([("Only", 1, "c")])),
+            make_response(200, text=_idl_levels_array_text([("Only", 1, "c")])),
         )
 
         with pytest.raises(RuntimeError, match="150"):
@@ -2083,18 +2023,18 @@ class TestIdlFetch:
         broken.append(("Duplicate #1", 1, "c"))
         monkeypatch.setattr(idl, "OUTPUT_PATH", data_dirs.staging / "idl.json")
         stub_requests.get(
-            "insanedemonlist.com/main", make_response(200, text=_idl_object_text(broken))
+            "insanedemonlist.com/main", make_response(200, text=_idl_levels_array_text(broken))
         )
         stub_requests.get(
             "insanedemonlist.com/extended",
-            make_response(200, text=_idl_object_text(broken)),
+            make_response(200, text=_idl_levels_array_text(broken)),
         )
 
         with pytest.raises(RuntimeError, match="150"):
             idl.fetch()
         assert not (data_dirs.staging / "idl.json").exists()
 
-    def test_所有格式都匹配不到_抛明确错误_不落盘(
+    def test_missing_array_logs_markers_without_publishing(
         self,
         data_dirs: SimpleNamespace,
         monkeypatch: pytest.MonkeyPatch,
@@ -2107,7 +2047,7 @@ class TestIdlFetch:
             make_response(200, text="<html>no levels here</html>"),
         )
 
-        with pytest.raises(RuntimeError, match="没有任何已知格式"):
+        with pytest.raises(RuntimeError, match="markers="):
             idl.fetch()
         assert not (data_dirs.staging / "idl.json").exists()
         assert stub_requests.urls == [idl.MAIN_URL]
