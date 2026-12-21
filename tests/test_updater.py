@@ -27,7 +27,6 @@ import requests
 import xiaozu_bot.plugins.gdlevelsearch.updater as updater_pkg
 from xiaozu_bot.plugins import gdlevelsearch
 from xiaozu_bot.plugins.gdlevelsearch import gdapi
-from xiaozu_bot.plugins.gdlevelsearch.api import http as http_transport
 from xiaozu_bot.plugins.gdlevelsearch.updater import notify, paths, runner
 from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     constants,
@@ -48,6 +47,7 @@ from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     sfh,
     tpl,
 )
+from xiaozu_bot.utils import http_client as http_transport
 from xiaozu_bot.utils.http_client import ServiceUnavailable
 
 pytestmark = pytest.mark.updater

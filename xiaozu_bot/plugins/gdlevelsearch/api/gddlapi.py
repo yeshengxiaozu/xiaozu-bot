@@ -4,34 +4,17 @@ from typing import Any
 import httpx
 from nonebot import logger
 
-try:
-    from ..constants import HTTP_BAD_REQUEST, HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
-    from . import gddl_store
-    from .gddl_fields import (
-        is_two_player_row,
-        normalize_difficulty,
-        normalize_length,
-        normalize_rarity,
-    )
-    from .http import GDDL_RETRY_POLICY, RetryPolicy
-    from .http import request as http_request
-except ImportError:  # standalone updater script mode
-    import gddl_store
-    from constants import HTTP_BAD_REQUEST, HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
+from xiaozu_bot.utils.http_client import GDDL_RETRY_POLICY, RetryPolicy
+from xiaozu_bot.utils.http_client import request as http_request
 
-    from xiaozu_bot.plugins.gdlevelsearch.api.gddl_fields import (
-        is_two_player_row,
-        normalize_difficulty,
-        normalize_length,
-        normalize_rarity,
-    )
-    from xiaozu_bot.plugins.gdlevelsearch.api.http import (
-        GDDL_RETRY_POLICY,
-        RetryPolicy,
-    )
-    from xiaozu_bot.plugins.gdlevelsearch.api.http import (
-        request as http_request,
-    )
+from ..constants import HTTP_BAD_REQUEST, HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
+from . import gddl_store
+from .gddl_fields import (
+    is_two_player_row,
+    normalize_difficulty,
+    normalize_length,
+    normalize_rarity,
+)
 
 # GDDL 的读接口不要求鉴权：/api/levels、/api/levels/<id>/submissions、/tags
 # 实测不带任何头也返回 200，所以**没有 key 是正常状态**，不是降级。

@@ -258,14 +258,7 @@ class TestRunUpdaterScript:
         assert (module.PLUGIN_DIR / "updater").is_dir()
 
     def test_import_does_not_make_the_plugin_dir_a_top_level_root(self) -> None:
-        """不要再把 gdlevelsearch/ 塞进 sys.path 当顶层包。
-
-        那样 `updater` 是个只有三层的包，jobs/metadata.py 的
-        `from ...api.http` 会 "attempted relative import beyond top-level
-        package"，在选择任务之前就 ImportError。现在走
-        xiaozu_bot.plugins.gdlevelsearch.updater，import 期只额外加上
-        scripts/（为了 import _bootstrap）。
-        """
+        """Only scripts/ may be added for the bootstrap module."""
         saved = list(sys.path)
         try:
             module = _load_script("run_updater", restore_syspath=False)

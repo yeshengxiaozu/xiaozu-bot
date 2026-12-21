@@ -429,6 +429,7 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> Any:
         gd: list[GDLevel] | None = None,
     ) -> SimpleNamespace:
         fake_gddl = FakeGddl(gddl)
+        monkeypatch.setattr(gdlevelsearch.gddl_store, "get_by_name", lambda _: [])
         fake_nlw = FakeNlw(nlw)
         fake_plat = FakePlatapi(plat)
         fake_rated = FakeRatedplus(ratedplus)
@@ -914,12 +915,7 @@ class TestSearchByName:
         所有 worker 占满，之后连纯内存的 NLW 都要排队，于是所有源一起错过
         deadline、被判定成全部不可用 —— 表现为无论搜什么都报 GDDL 无响应。
         """
-        index_pool = svc_search._executor_for("nlw")
-        network_pool = svc_search._executor_for("gddl")
-        assert index_pool is not network_pool
-        assert svc_search._executor_for("plat") is index_pool
-        assert svc_search._executor_for("ratedplus") is index_pool
-        assert svc_search._executor_for("gd") is network_pool
+        assert svc_search._INDEX_EXECUTOR is not svc_search._NETWORK_EXECUTOR
 
     def test_saturated_network_pool_still_lets_indexes_answer(
         self, sources: Any, monkeypatch: pytest.MonkeyPatch

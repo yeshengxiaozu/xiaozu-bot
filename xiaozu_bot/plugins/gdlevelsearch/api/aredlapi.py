@@ -10,11 +10,11 @@ from typing import Any
 import httpx
 from nonebot import logger
 
+from xiaozu_bot.utils.http_client import request as http_request
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from ..constants import HTTP_NOT_FOUND, HTTP_OK
 from ..paths import DATA_DIR as WORK_FOLDER
-from .http import request as http_request
 
 # 外网请求超时。不设的话客户端会一直等，
 # 而这个模块在 import 期就会去抓，等于能把 bot 卡死在启动阶段。

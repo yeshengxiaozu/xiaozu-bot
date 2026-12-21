@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from xiaozu_bot.utils.http_client import RequestSession
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
-from ...api.http import RequestSession
 from ...constants import USER_AGENT
 
 try:

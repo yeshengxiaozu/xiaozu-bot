@@ -25,7 +25,6 @@ import pytest
 import requests
 
 from xiaozu_bot.plugins.gdlevelsearch import aredlapi, gdapi
-from xiaozu_bot.plugins.gdlevelsearch.api import http as http_transport
 from xiaozu_bot.plugins.gdlevelsearch.api.aredlapi import Aredl, AREDLLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
     GDLevel,
@@ -35,6 +34,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import (
     parse_server_key_value_pairs,
     parse_song_object,
 )
+from xiaozu_bot.utils import http_client as http_transport
 
 # --------------------------------------------------------------------------
 # 常量 / 小工具

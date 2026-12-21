@@ -14,9 +14,9 @@ from typing import Any
 
 from nonebot import logger
 
+from xiaozu_bot.utils.http_client import request as http_request
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
-from ...api.http import request as http_request
 from ...constants import USER_AGENT
 
 try:

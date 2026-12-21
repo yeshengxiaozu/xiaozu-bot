@@ -13,6 +13,8 @@ import asyncio
 
 from nonebot import get_driver, logger, require
 
+from xiaozu_bot.utils.http_client import close_async_clients, close_sync_client
+
 from .api import (  # noqa: F401
     aredlapi,
     gdapi,
@@ -24,7 +26,6 @@ from .api import (  # noqa: F401
     ratedplusapi,
     unratedlevels,
 )
-from .api.http import close_async_clients, close_sync_client
 from .render import draw, iconrender, icons  # noqa: F401
 
 # Scheduled updates are an enhancement: a missing APScheduler must not take the

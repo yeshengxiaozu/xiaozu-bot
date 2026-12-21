@@ -22,12 +22,7 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
-# Load the updater through its real package name. Adding gdlevelsearch/ to
-# sys.path and importing a top-level `updater` used to break inside
-# jobs/metadata.py, whose `from ...api.http` needs a package that deep:
-# `updater.jobs.metadata` is only three levels, so the import fails before any
-# job is selected. _bootstrap installs the package shells so the import works
-# without executing gdlevelsearch/__init__.py (which needs the whole bot).
+# Keep package-relative imports valid without starting the bot.
 from _bootstrap import REPO_ROOT, load_env, load_gdlevelsearch
 
 # 必须在 import 下面的 jobs 之前：几个模块在 import 期就把 key 读进

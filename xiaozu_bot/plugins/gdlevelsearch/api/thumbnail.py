@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from nonebot import logger
 from PIL import Image
 
-from ..api.http import RetryPolicy, async_request
+from xiaozu_bot.utils.http_client import RetryPolicy, async_request
+
 from ..constants import (
     HTTP_NOT_FOUND,
     HTTP_OK,

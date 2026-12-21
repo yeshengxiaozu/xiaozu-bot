@@ -395,10 +395,7 @@ def fetch_all_levels() -> FetchResult | None:
     Page zero is required because it establishes the total page count. Data
     for failed later pages is merged back by ID during publication.
     """
-    try:
-        from .gddlapi import Gddl
-    except ImportError:  # standalone updater script mode
-        from gddlapi import Gddl
+    from .gddlapi import Gddl
 
     gate = _ScanGate()
 

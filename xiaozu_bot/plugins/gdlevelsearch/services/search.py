@@ -154,14 +154,6 @@ _NETWORK_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="gdlevelsearch-net",
 )
 
-# Sources served from in-memory indexes; the rest talk to the network.
-_INDEX_SOURCES = frozenset({"nlw", "plat", "ratedplus"})
-
-
-def _executor_for(source: str) -> ThreadPoolExecutor:
-    return _INDEX_EXECUTOR if source in _INDEX_SOURCES else _NETWORK_EXECUTOR
-
-
 def _collect_result(future, source: str, name: str):
     try:
         return future.result()

@@ -16,9 +16,10 @@ from urllib.parse import unquote
 import httpx
 from nonebot import logger
 
+from xiaozu_bot.utils.http_client import RetryPolicy
+from xiaozu_bot.utils.http_client import request as http_request
+
 from ..constants import HTTP_RETRY_STATUS_CODES
-from .http import RetryPolicy
-from .http import request as http_request
 
 if TYPE_CHECKING:
     from .gdapi import GDLevel, GDSongInfo, GDUser, SearchPage

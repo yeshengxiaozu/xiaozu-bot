@@ -27,7 +27,6 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from xiaozu_bot.plugins.gdlevelsearch import draw
-from xiaozu_bot.plugins.gdlevelsearch.api import http as http_transport
 from xiaozu_bot.plugins.gdlevelsearch.api.aredlapi import AREDLLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import GDLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import GDDLLevel
@@ -54,6 +53,7 @@ from xiaozu_bot.plugins.gdlevelsearch.render.draw import (
     rounded_image,
     wrap_text_by_width,
 )
+from xiaozu_bot.utils import http_client as http_transport
 
 # 整个文件都要 Pillow 合图 + 加载字体文件，63 个用例约 2.2s，是全套里最慢的一块。
 # 平时改别的插件可以 `-m "not slow"` 跳过；CI 和发版前照跑不误。

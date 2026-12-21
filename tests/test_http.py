@@ -1,4 +1,4 @@
-"""gdlevelsearch/api/http.py 的共享请求策略。"""
+"""Shared HTTP client request policy."""
 
 from __future__ import annotations
 
@@ -9,15 +9,15 @@ import httpx
 import pytest
 import requests
 
-from xiaozu_bot.plugins.gdlevelsearch.api.http import (
+from xiaozu_bot.utils import http_client
+from xiaozu_bot.utils.http_client import (
     RequestSession,
     RetryPolicy,
     ServiceUnavailable,
     async_request,
     request,
+    set_forbidden_listener,
 )
-from xiaozu_bot.utils import http_client
-from xiaozu_bot.utils.http_client import set_forbidden_listener
 
 
 class TestRequest:
