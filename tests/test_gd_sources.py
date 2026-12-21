@@ -82,61 +82,104 @@ GDDL_LEVEL_URL = "https://gdladder.com/api/levels/"
 GDDL_SEARCH_URL = "https://gdladder.com/api/levels"
 
 
-def make_song_payload(**over: Any) -> dict[str, Any]:
-    """SongDTO"""
+def make_v4_song_payload(**over: Any) -> dict[str, Any]:
     payload = {
-        "ID": -1,
-        "Name": "Stereo Madness",
-        "Author": "ForeverBound",
-        "Size": 1.5,
+        "id": -1,
+        "name": "Stereo Madness",
+        "author": "ForeverBound",
+        "size": "0MB",
     }
     payload.update(over)
     return payload
 
 
-def make_meta_payload(**over: Any) -> dict[str, Any]:
-    """LevelMetaDTO。Length 默认 4（Long），要测 plat 就传 6。"""
+def make_v4_meta_payload(**over: Any) -> dict[str, Any]:
     payload = {
-        "ID": 1000,
-        "Name": "Test Level",
-        "Description": "a description",
-        "SongID": -1,
-        "Length": 4,
-        "IsTwoPlayer": False,
-        "Difficulty": "Extreme",
-        "Rarity": 0,
-        "PublisherID": 7,
-        "UploadedAt": None,
-        "Song": make_song_payload(),
+        "id": 1000,
+        "name": "Test Level",
+        "description": "a description",
+        "songId": -1,
+        "length": "long",
+        "isTwoPlayer": False,
+        "difficulty": "extreme",
+        "rarity": "feature",
+        "publisherId": 7,
+        "showcase": "dQw4w9WgXcQ",
+        "flags": 0,
+        "seconds": 123.0,
+        "objects": 1000,
+        "uploadedAt": None,
+        "addedAt": "2025-11-29T20:38:00.000Z",
+        "Song": make_v4_song_payload(),
+        "Publisher": {"name": "Test Publisher"},
     }
     payload.update(over)
     return payload
 
 
-def make_level_payload(**over: Any) -> dict[str, Any]:
-    """LevelDTO，14 个字段一个不少（GDDLLevel 全是 jsondict[...] 硬取）。"""
+def make_v4_level_payload(**over: Any) -> dict[str, Any]:
     meta_over = over.pop("meta", {})
     payload = {
-        "ID": 1000,
-        "Rating": 20.5,
-        "Enjoyment": 7.5,
-        "Deviation": 1.25,
-        "RatingCount": 12,
-        "EnjoymentCount": 10,
-        "SubmissionCount": 15,
-        "TwoPlayerRating": None,
-        "TwoPlayerEnjoyment": None,
-        "TwoPlayerDeviation": None,
-        "DefaultRating": None,
-        "Showcase": "dQw4w9WgXcQ",
-        "Meta": make_meta_payload(**meta_over),
+        "id": "123e4567-e89b-12d3-a456-426614174000",
+        "levelId": 1000,
+        "mode": "solo",
+        "rating": 20.5,
+        "enjoyment": 7.5,
+        "deviation": 1.25,
+        "ratingCount": 12,
+        "enjoymentCount": 10,
+        "submissionCount": 15,
+        "defaultRating": None,
+        "popularity": 10.0,
+        "Meta": make_v4_meta_payload(**meta_over),
     }
     payload.update(over)
     return payload
 
 
-def make_search_payload(**over: Any) -> dict[str, Any]:
-    """The compact, lowercase DTO returned by the levels search endpoint."""
+def make_v4_search_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": "123e4567-e89b-12d3-a456-426614174000",
+        "levelId": 1000,
+        "mode": "solo",
+        "rating": 20.5,
+        "enjoyment": 7.5,
+        "showcase": "dQw4w9WgXcQ",
+        "name": "Test Level",
+        "difficulty": "extreme",
+        "rarity": "feature",
+        "publisherName": "Test Publisher",
+        "songName": "Stereo Madness",
+        "isInPack": False,
+        "isComplete": False,
+    }
+    payload.update(over)
+    return payload
+
+
+def make_v4_submission_payload(**over: Any) -> dict[str, Any]:
+    payload = {
+        "id": 7,
+        "rating": 21,
+        "enjoyment": 8,
+        "device": "pc",
+        "isSolo": True,
+        "progress": 100,
+        "attempts": 1234,
+        "refreshRate": 240,
+        "weight": 1.0,
+        "userId": 42,
+        "addedAt": "2026-01-02T03:04:05Z",
+        "proof": "https://youtu.be/p",
+        "User": {"id": 42, "name": "someone", "avatar": "a", "roles": []},
+        "SecondUser": {"id": None, "name": "partner", "avatar": None, "roles": []},
+    }
+    payload.update(over)
+    return payload
+
+
+def make_snapshot_row(**over: Any) -> dict[str, Any]:
+    """The normalized numeric-ID record shared with the snapshot reader."""
     payload = {
         "id": 1000,
         "rating": 20.5,
@@ -151,53 +194,30 @@ def make_search_payload(**over: Any) -> dict[str, Any]:
     return payload
 
 
-def make_submission_payload(**over: Any) -> dict[str, Any]:
-    """SubmissionDTO。上游改字段名时只改这一处，用例不用一条条跟着改。"""
-    payload = {
-        "ID": 7,
-        "Rating": 21,
-        "Enjoyment": 8.5,
-        "RefreshRate": 240,
-        "Device": "PC",
-        "Proof": "https://youtu.be/p",
-        "IsSolo": False,
-        "Progress": 100,
-        "Attempts": 1234,
-        "DateAdded": "2026-01-02T03:04:05Z",
-        "UserID": 42,
-        "User": {"Name": "someone"},
-        "SecondaryUser": {"Name": "partner"},
-    }
-    payload.update(over)
-    return payload
-
-
-# SubmissionDTO 的键 -> Submission 实例上的属性名。
-# User / SecondaryUser 是嵌套结构（只取里面的 Name），不在这张表里。
 SUBMISSION_FIELDS: dict[str, str] = {
-    "ID": "id",
-    "Rating": "rating",
-    "Enjoyment": "enjoyment",
-    "RefreshRate": "refresh_rate",
-    "Device": "device",
-    "Proof": "proof",
-    "IsSolo": "is_solo",
-    "Progress": "progress",
-    "Attempts": "attempts",
-    "DateAdded": "date_added",
-    "UserID": "user_id",
+    "id": "id",
+    "rating": "rating",
+    "enjoyment": "enjoyment",
+    "refreshRate": "refresh_rate",
+    "device": "device",
+    "proof": "proof",
+    "isSolo": "is_solo",
+    "progress": "progress",
+    "attempts": "attempts",
+    "addedAt": "date_added",
+    "userId": "user_id",
 }
 
 
 def make_submission_page_payload(
     ids: tuple[int, ...] = (1, 2, 3), **over: Any
 ) -> dict[str, Any]:
-    """/api/level/{id}/submissions 的一页，ids 决定这一页里有哪几条提交。"""
+    """/api/levels/{id}/submissions 的一页，ids 决定这一页里有哪几条提交。"""
     payload = {
         "total": len(ids),
         "limit": GDDL_SUBMISSION_LIMIT,
         "page": 0,
-        "data": [make_submission_payload(ID=i) for i in ids],
+        "data": [make_v4_submission_payload(id=i) for i in ids],
     }
     payload.update(over)
     return payload
@@ -320,7 +340,7 @@ class TestGddlConstants:
 class TestGddlModels:
     def test_song_info_only_keeps_three_fields(self) -> None:
         """SongDTO 有 Size，但 SongInfo 不收，to_dict 里不该冒出来"""
-        song = SongInfo(make_song_payload(Size=99.0))
+        song = SongInfo(make_v4_song_payload(size=99.0))
         assert (song.ID, song.Name, song.Author) == (
             -1,
             "Stereo Madness",
@@ -329,13 +349,13 @@ class TestGddlModels:
         assert set(song.to_dict()) == {"ID", "Name", "Author"}
 
     def test_song_info_str(self) -> None:
-        song = SongInfo(make_song_payload(ID=5, Name="N", Author="A"))
+        song = SongInfo(make_v4_song_payload(id=5, name="N", author="A"))
         assert str(song) == "ID: 5\nName: N\nAuthor: A"
 
     def test_song_info_requires_all_three_keys(self) -> None:
         """三个键全是硬取，缺任何一个都是 KeyError"""
-        for missing in ("ID", "Name", "Author"):
-            payload = make_song_payload()
+        for missing in ("id", "name", "author"):
+            payload = make_v4_song_payload()
             del payload[missing]
             with pytest.raises(KeyError, match=missing):
                 SongInfo(payload)
@@ -349,7 +369,7 @@ class TestGddlModels:
             (GDDL_PLAT_LENGTH, True),
             (7, False),
         ]:
-            meta = LevelMeta(make_meta_payload(Length=length))
+            meta = LevelMeta(make_v4_meta_payload(length=length))
             assert meta.is_pemon() is expected, length
 
     def test_level_meta_drops_publisher_and_uploaded_at(self) -> None:
@@ -358,7 +378,7 @@ class TestGddlModels:
         UploadedAt 因为类上有默认值 None 还能取到，PublisherID 只有类型注解，
         取它会 AttributeError —— 这是源码现状，不是笔误。
         """
-        meta = LevelMeta(make_meta_payload())
+        meta = LevelMeta(make_v4_meta_payload())
         assert set(meta.to_dict()) == {
             "ID",
             "Name",
@@ -372,39 +392,29 @@ class TestGddlModels:
             "Song",
         }
         assert meta.UploadedAt is None
-        assert meta.seconds is None
+        assert meta.seconds == 123.0
         assert not hasattr(meta, "PublisherID")
 
     def test_level_meta_preserves_rarity(self) -> None:
-        meta = LevelMeta(make_meta_payload(Rarity=4))
+        meta = LevelMeta(make_v4_meta_payload(rarity="mythic"))
         assert meta.Rarity == 4
         assert isinstance(meta.Rarity, int)
 
-    def test_gddl_level_every_key_lands_on_the_attribute_of_the_same_name(self) -> None:
-        """LevelDTO 的键名和属性名一一对应；number|null 的字段要原样保留 null 而不是变 0。
-
-        照着 make_level_payload 的键走，DTO 加字段时这里自动跟着校验。
-        """
-        for payload in (
-            make_level_payload(),
-            make_level_payload(Rating=None, Enjoyment=None, Deviation=None),
-        ):
-            level = GDDLLevel(payload)
-            for key, value in payload.items():
-                if key == "Meta":
-                    continue
-                assert getattr(level, key) == value, key
-            assert level.Meta.Song.Name == payload["Meta"]["Song"]["Name"]
-            assert level.Tags == []
+    def test_detail_null_ratings_and_counts(self) -> None:
+        level = GDDLLevel(make_v4_level_payload(rating=None, enjoyment=None, deviation=None))
+        assert (level.Rating, level.Enjoyment, level.Deviation) == (None, None, None)
+        assert (level.RatingCount, level.EnjoymentCount, level.SubmissionCount) == (12, 10, 15)
+        assert level.Meta.Song.Name == "Stereo Madness"
+        assert level.Tags == []
 
     def test_gddl_level_tags_default_and_passthrough(self) -> None:
         tags = [{"Name": "Timings", "Count": 3}]
-        assert GDDLLevel(make_level_payload(), tags).Tags == tags
-        assert GDDLLevel(make_level_payload(), []).Tags == []
+        assert GDDLLevel(make_v4_level_payload(), tags).Tags == tags
+        assert GDDLLevel(make_v4_level_payload(), []).Tags == []
 
     def test_gddl_level_is_pemon_delegates_to_meta(self) -> None:
-        assert GDDLLevel(make_level_payload(meta={"Length": 6})).is_pemon() is True
-        assert GDDLLevel(make_level_payload(meta={"Length": 5})).is_pemon() is False
+        assert GDDLLevel(make_v4_level_payload(meta={"length": "platformer"})).is_pemon() is True
+        assert GDDLLevel(make_v4_level_payload(meta={"length": "xl"})).is_pemon() is False
 
     def test_gddl_level_name_reads_through_to_meta(self) -> None:
         """详情 DTO 的关卡名藏在 Meta.Name 里，`Name` 属性把它提到和搜索 DTO 同级。
@@ -412,9 +422,9 @@ class TestGddlModels:
         `ratings.resolve_level` 对详情 DTO（按 id 查）和搜索 DTO（按名字查）
         都读 `level.Name`，所以两边必须同名同义 —— 详情这边以前没有这个属性。
         """
-        level = GDDLLevel(make_level_payload(meta={"Name": "Detail Level"}))
+        level = GDDLLevel(make_v4_level_payload(meta={"name": "Detail Level"}))
         assert level.Name == level.Meta.Name == "Detail Level"
-        assert GDDLSearchEntry(make_search_payload(name="Compact")).Name == "Compact"
+        assert GDDLSearchEntry(make_snapshot_row(name="Compact")).Name == "Compact"
 
         # Meta 被清掉时回 None 而不是 AttributeError，这就是属性里那个条件分支
         level.Meta = None
@@ -422,14 +432,14 @@ class TestGddlModels:
 
     def test_gddl_level_missing_key_raises(self) -> None:
         """所有字段都是硬取，少任何一个都是 KeyError（调用方得自己接住）"""
-        for missing in make_level_payload():
-            payload = make_level_payload()
+        for missing in make_v4_level_payload().keys() - {"id", "mode", "popularity"}:
+            payload = make_v4_level_payload()
             del payload[missing]
             with pytest.raises(KeyError):
                 GDDLLevel(payload)
 
     def test_search_entry_uses_the_compact_search_dto(self) -> None:
-        entry = GDDLSearchEntry(make_search_payload(id=42, name="Compact"))
+        entry = GDDLSearchEntry(make_snapshot_row(id=42, name="Compact"))
         assert entry.ID == 42
         assert entry.Name == "Compact"
         assert entry.Rating == 20.5
@@ -441,7 +451,7 @@ class TestGddlModels:
         assert entry.is_pemon() is False
 
     def test_search_entry_requires_lowercase_api_keys(self) -> None:
-        payload = make_search_payload()
+        payload = make_snapshot_row()
         del payload["name"]
         with pytest.raises(KeyError, match="name"):
             GDDLSearchEntry(payload)
@@ -454,13 +464,13 @@ class TestSubmission:
         IsSolo 在样例里是 False：`.get(key, True)` 的坑就在这，
         显式的 False 必须留住，不能被默认值顶掉。
         """
-        payload = make_submission_payload()
+        payload = make_v4_submission_payload(isSolo=False)
         sub = Submission(payload)
         for key, attr in SUBMISSION_FIELDS.items():
             assert getattr(sub, attr) == payload[key], key
         assert sub.is_solo is False
-        assert sub.user_name == payload["User"]["Name"]
-        assert sub.second_user_name == payload["SecondaryUser"]["Name"]
+        assert sub.user_name == payload["User"]["name"]
+        assert sub.second_user_name == payload["SecondUser"]["name"]
 
     def test_empty_payload_is_all_none_except_is_solo(self) -> None:
         """Submission 全用 .get，空 dict 也能构造出来，is_solo 默认 True"""
@@ -474,13 +484,13 @@ class TestSubmission:
         assert sub.is_solo is True
 
     def test_null_user_objects_do_not_explode(self) -> None:
-        """User / SecondaryUser 是 null 的时候要退化成空 dict，不能 AttributeError"""
-        sub = Submission(make_submission_payload(User=None, SecondaryUser=None))
+        """User / SecondUser 是 null 的时候要退化成空 dict，不能 AttributeError"""
+        sub = Submission(make_v4_submission_payload(User=None, SecondUser=None))
         assert sub.user_name is None
         assert sub.second_user_name is None
 
     def test_to_dict_is_a_copy(self) -> None:
-        sub = Submission(make_submission_payload(ID=1))
+        sub = Submission(make_v4_submission_payload(id=1))
         dumped = sub.to_dict()
         dumped["id"] = 999
         assert sub.id == 1
@@ -670,8 +680,8 @@ class TestGddlTags:
             "/tags",
             make_response(
                 json_data=[
-                    {"TagID": 1, "ReactCount": 9},
-                    {"TagID": 2, "ReactCount": 0},
+                    {"tagId": 1, "ReactCount": 9},
+                    {"tagId": 2, "ReactCount": 0},
                 ]
             ),
         )
@@ -710,8 +720,8 @@ class TestGddlTags:
             "/tags",
             make_response(
                 json_data=[
-                    {"TagID": 1, "ReactCount": 9},
-                    {"TagID": 99, "ReactCount": 40},
+                    {"tagId": 1, "ReactCount": 9},
+                    {"tagId": 99, "ReactCount": 40},
                 ]
             ),
         )
@@ -721,7 +731,7 @@ class TestGddlTags:
         "rows",
         [
             [{"ReactCount": 3}],
-            [{"TagID": "x", "ReactCount": 3}],
+            [{"tagId": "x", "ReactCount": 3}],
             ["junk", None],
             {"not": "a list"},
         ],
@@ -749,8 +759,8 @@ class TestGddlLevelLookup:
             make_response(
                 json_data={
                     "data": [
-                        make_search_payload(id=1),
-                        make_search_payload(id=2),
+                        make_v4_search_payload(levelId=1),
+                        make_v4_search_payload(levelId=2),
                     ]
                 }
             ),
@@ -759,7 +769,7 @@ class TestGddlLevelLookup:
         assert [lv.ID for lv in levels] == [1, 2]
         assert all(isinstance(level, GDDLSearchEntry) for level in levels)
         assert [lv.Name for lv in levels] == ["Test Level", "Test Level"]
-        assert stub_requests.calls[-1]["params"] == {"name": "Test Level"}
+        assert stub_requests.calls[-1]["params"] == {"name": "Test Level", "mode": "solo"}
 
     def test_getlevelsbyname_non_200(
         self,
@@ -795,13 +805,13 @@ class TestGddlLevelLookup:
             "/api/levels/123/tags",
             make_response(
                 json_data=[
-                    {"TagID": 1, "ReactCount": 4},
+                    {"tagId": 1, "ReactCount": 4},
                 ]
             ),
         )
         stub_requests.get(
             "/api/levels/123",
-            make_response(json_data=make_level_payload(ID=123)),
+            make_response(json_data=make_v4_level_payload(levelId=123)),
         )
         level = Gddl.getlevelbyid(123)
         assert level is not None
@@ -815,7 +825,7 @@ class TestGddlLevelLookup:
         """with_tags=False 时不该顺带去拉 tags，Tags 留空"""
         stub_requests.get(
             "/api/levels/123",
-            make_response(json_data=make_level_payload(ID=123)),
+            make_response(json_data=make_v4_level_payload(levelId=123)),
         )
         level = Gddl.getlevelbyid(123, with_tags=False)
         assert level is not None
@@ -832,7 +842,7 @@ class TestGddlLevelLookup:
         stub_requests.get("/api/levels/123/tags", make_response(500, json_data=[]))
         stub_requests.get(
             "/api/levels/123",
-            make_response(json_data=make_level_payload(ID=123)),
+            make_response(json_data=make_v4_level_payload(levelId=123)),
         )
         level = Gddl.getlevelbyid(123)
         assert level is not None
@@ -916,7 +926,7 @@ class TestGddlLevelLookup:
     ) -> None:
         responses = [
             make_response(500, json_data={}),
-            make_response(json_data=make_level_payload(ID=123)),
+            make_response(json_data=make_v4_level_payload(levelId=123)),
         ]
 
         def next_response(**__: Any):
@@ -972,7 +982,7 @@ class TestGddlLevelLookup:
         assert Gddl.getlevelbyid(123) is None
         logged = "\n".join(messages)
         assert "不是 LevelDTO" in logged
-        assert "error=KeyError('ID')" in logged
+        assert "levelId" in logged and "KeyError" in logged
         assert "body=" in logged
 
     @pytest.mark.parametrize(
@@ -1090,7 +1100,7 @@ class TestGddlLocalFallback:
         monkeypatch.setattr(
             gddl_store,
             "get_by_name",
-            lambda _name: [make_search_payload(id=123, name="Cached Level")],
+            lambda _name: [make_snapshot_row(id=123, name="Cached Level")],
         )
         levels = Gddl.getlevelsbyname("cached level")
         assert [level.ID for level in levels] == [123]
@@ -1168,7 +1178,7 @@ class TestGddlSearch:
             make_response(
                 json_data={
                     "total": 500,
-                    "data": [make_search_payload(id=777)],
+                    "data": [make_v4_search_payload(levelId=777)],
                 }
             ),
         )
@@ -1244,7 +1254,7 @@ class TestGddlSearch:
             make_response(
                 json_data={
                     "total": 1,
-                    "data": [make_search_payload(id=9)],
+                    "data": [make_v4_search_payload(levelId=9)],
                 }
             ),
         )
@@ -1264,7 +1274,7 @@ class TestGddlSearch:
             make_response(
                 json_data={
                     "total": 1,
-                    "data": [make_search_payload()],
+                    "data": [make_v4_search_payload()],
                 }
             ),
         )
@@ -1285,7 +1295,7 @@ class TestGddlSearch:
             make_response(
                 json_data={
                     "total": 1,
-                    "data": [make_search_payload()],
+                    "data": [make_v4_search_payload()],
                 }
             ),
         )
@@ -1318,20 +1328,20 @@ class TestGddlSearch:
     def test_random_by_tier_difficulty_reaches_the_request(
         self, stub_requests: Any, make_response: Any
     ) -> None:
-        """-d 换算出来的枚举值要原样作为 difficulty 查询参数发出去"""
+        """The wire enum is lowercase."""
         stub_requests.get(
             GDDL_SEARCH_URL,
-            make_response(json_data={"total": 1, "data": [make_search_payload()]}),
+            make_response(json_data={"total": 1, "data": [make_v4_search_payload()]}),
         )
         Gddl.getrandomlevelbytier(10, difficulty="Extreme")
-        assert stub_requests.calls[-1]["params"]["difficulty"] == "Extreme"
+        assert stub_requests.calls[-1]["params"]["difficulty"] == "extreme"
 
     def test_random_by_tier_omits_unset_difficulty(
         self, stub_requests: Any, make_response: Any
     ) -> None:
         stub_requests.get(
             GDDL_SEARCH_URL,
-            make_response(json_data={"total": 1, "data": [make_search_payload()]}),
+            make_response(json_data={"total": 1, "data": [make_v4_search_payload()]}),
         )
         Gddl.getrandomlevelbytier(10)
         assert "difficulty" not in stub_requests.calls[-1]["params"]
@@ -1353,8 +1363,8 @@ class TestGddlSearch:
         monkeypatch.setattr(gddl_store, "fetched_at", None)
         gddl_store._rebuild_indexes(
             [
-                make_search_payload(id=1, name="easy one", difficulty="Easy"),
-                make_search_payload(id=2, name="extreme one", difficulty="Extreme"),
+                make_snapshot_row(id=1, name="easy one", difficulty="Easy"),
+                make_snapshot_row(id=2, name="extreme one", difficulty="Extreme"),
             ],
             "test",
         )
@@ -1367,105 +1377,6 @@ class TestGddlSearch:
 
 
 # ==========================================================================
-# GDDL API v4 (4.0.0): camelCase, UUID id + levelId, mode / two_player split,
-# string enums for length / difficulty / rarity.
-# ==========================================================================
-def make_v4_song_payload(**over: Any) -> dict[str, Any]:
-    payload = {
-        "id": -1,
-        "name": "Stereo Madness",
-        "author": "ForeverBound",
-        "size": "0MB",
-    }
-    payload.update(over)
-    return payload
-
-
-def make_v4_meta_payload(**over: Any) -> dict[str, Any]:
-    payload = {
-        "id": 1000,
-        "name": "Test Level",
-        "description": "a description",
-        "songId": -1,
-        "length": "long",
-        "isTwoPlayer": False,
-        "difficulty": "extreme",
-        "rarity": "feature",
-        "publisherId": 7,
-        "showcase": "dQw4w9WgXcQ",
-        "flags": 0,
-        "seconds": 123.0,
-        "objects": 1000,
-        "uploadedAt": None,
-        "addedAt": "2025-11-29T20:38:00.000Z",
-        "Song": make_v4_song_payload(),
-        "Publisher": {"name": "Test Publisher"},
-    }
-    payload.update(over)
-    return payload
-
-
-def make_v4_level_payload(**over: Any) -> dict[str, Any]:
-    meta_over = over.pop("meta", {})
-    payload = {
-        "id": "123e4567-e89b-12d3-a456-426614174000",
-        "levelId": 1000,
-        "mode": "solo",
-        "rating": 20.5,
-        "enjoyment": 7.5,
-        "deviation": 1.25,
-        "ratingCount": 12,
-        "enjoymentCount": 10,
-        "submissionCount": 15,
-        "defaultRating": None,
-        "popularity": 10.0,
-        "Meta": make_v4_meta_payload(**meta_over),
-    }
-    payload.update(over)
-    return payload
-
-
-def make_v4_search_payload(**over: Any) -> dict[str, Any]:
-    payload = {
-        "id": "123e4567-e89b-12d3-a456-426614174000",
-        "levelId": 1000,
-        "mode": "solo",
-        "rating": 20.5,
-        "enjoyment": 7.5,
-        "showcase": "dQw4w9WgXcQ",
-        "name": "Test Level",
-        "difficulty": "extreme",
-        "rarity": "feature",
-        "publisherName": "Test Publisher",
-        "songName": "Stereo Madness",
-        "isInPack": False,
-        "isComplete": False,
-    }
-    payload.update(over)
-    return payload
-
-
-def make_v4_submission_payload(**over: Any) -> dict[str, Any]:
-    payload = {
-        "id": 7,
-        "rating": 21,
-        "enjoyment": 8,
-        "device": "pc",
-        "isSolo": True,
-        "progress": 100,
-        "attempts": 1234,
-        "refreshRate": 240,
-        "weight": 1.0,
-        "userId": 42,
-        "addedAt": "2026-01-02T03:04:05Z",
-        "proof": "https://youtu.be/p",
-        "User": {"id": 42, "name": "someone", "avatar": "a", "roles": []},
-        "SecondUser": {"id": None, "name": "partner", "avatar": None, "roles": []},
-    }
-    payload.update(over)
-    return payload
-
-
 class TestGddlV4Payloads:
     def test_v4_song_info(self) -> None:
         song = SongInfo(make_v4_song_payload())
@@ -1476,7 +1387,7 @@ class TestGddlV4Payloads:
         )
         assert set(song.to_dict()) == {"ID", "Name", "Author"}
 
-    def test_v4_meta_normalizes_enums_to_v3_shape(self) -> None:
+    def test_v4_meta_normalizes_enums_for_rendering(self) -> None:
         meta = LevelMeta(
             make_v4_meta_payload(
                 length="platformer", difficulty="insane", rarity="epic"
@@ -1543,17 +1454,14 @@ class TestGddlV4Payloads:
             with pytest.raises(KeyError):
                 GDDLLevel(payload)
 
-    def test_v4_search_entry_uses_level_id_not_uuid(self) -> None:
-        entry = GDDLSearchEntry(
-            make_v4_search_payload(
-                levelId=9876, difficulty="extreme", rarity="legendary"
-            )
-        )
-        assert entry.ID == 9876
-        assert entry.Difficulty == "Extreme"
-        assert entry.Rarity == 3
-        assert entry.Mode == "solo"
-        assert entry.Name == "Test Level"
+    def test_v4_search_page_replaces_uuid(self, stub_requests, make_response):
+        raw = make_v4_search_payload(levelId=9876, rarity="legendary")
+        stub_requests.get(GDDL_SEARCH_URL, make_response(json_data={"data": [raw]}))
+        row = Gddl.searchlevels()["data"][0]
+        assert row["id"] == 9876
+        assert not {"mode", "levelId", "isComplete", "isInPack"} & row.keys()
+        entry = GDDLSearchEntry(row)
+        assert (entry.ID, entry.Difficulty, entry.Rarity) == (9876, "Extreme", 3)
 
     def test_v4_submission_keys(self) -> None:
         sub = Submission(make_v4_submission_payload())
@@ -1571,15 +1479,41 @@ class TestGddlV4Payloads:
         assert sub.user_name == "someone"
         assert sub.second_user_name == "partner"
 
-    def test_v3_second_user_key_variants(self) -> None:
-        """Live v3 names the nested field SecondUser; old fixtures used SecondaryUser."""
-        live = Submission(make_submission_payload(SecondUser={"Name": "live"}))
-        assert live.second_user_name == "live"
-        legacy = Submission(make_submission_payload())
-        assert legacy.second_user_name == "partner"
-
 
 class TestGddlV4Http:
+    @pytest.mark.parametrize("invalid", [None, True, "123", -4])
+    def test_invalid_game_id_never_uses_internal_id(self, invalid, stub_requests, make_response):
+        row = make_v4_search_payload(levelId=invalid, id=123)
+        stub_requests.get(GDDL_SEARCH_URL, make_response(json_data={"data": [row]}))
+        assert Gddl._searchlevels_online() is None
+
+    def test_missing_game_id_discards_page(self, stub_requests, make_response):
+        row = make_v4_search_payload()
+        del row["levelId"]
+        stub_requests.get(GDDL_SEARCH_URL, make_response(json_data={"data": [row]}))
+        assert Gddl._searchlevels_online(scan=True) is None
+
+    def test_tombstones_only_survive_scans(self, stub_requests, make_response):
+        rows = [
+            make_v4_search_payload(levelId=0),
+            make_v4_search_payload(levelId=42),
+            make_v4_search_payload(levelId=42, mode="two_player"),
+        ]
+        stub_requests.get(GDDL_SEARCH_URL, lambda **_: make_response(json_data={"data": rows}))
+        assert [r["id"] for r in Gddl._searchlevels_online(scan=True)["data"]] == [0, 42]
+        assert [r["id"] for r in Gddl.searchlevels()["data"]] == [42]
+        assert [r.ID for r in Gddl.getlevelsbyname("Test Level")] == [42]
+
+    def test_missing_internal_uuid_does_not_matter(self):
+        payload = make_v4_level_payload()
+        del payload["id"]
+        assert GDDLLevel(payload).ID == payload["levelId"]
+
+    def test_mismatched_two_player_row_is_ignored(self, stub_requests, make_response):
+        raw = make_v4_level_payload(levelId=777, mode="two_player")
+        stub_requests.get("/api/levels/123_2p", make_response(json_data=raw))
+        assert Gddl._get_two_player_stats(123) is None
+
     def test_v4_tags_use_tag_id_key(
         self, stub_requests: Any, make_response: Any
     ) -> None:
@@ -1668,33 +1602,14 @@ class TestGddlV4Http:
         assert level.TwoPlayerRating is None
         assert len(stub_requests.calls) == 1
 
-    def test_difficulty_case_is_retried_after_400(
-        self,
-        empty_gddl_snapshot: None,
-        stub_requests: Any,
-        make_response: Any,
-    ) -> None:
-        """v3 wants "Extreme", v4 wants "extreme"; one 400 retry bridges both."""
-
-        def decide(**call: Any) -> Any:
-            if call["params"].get("difficulty") == "Extreme":
-                return make_response(400, json_data={"statusCode": 400})
-            return make_response(
-                json_data={"total": 1, "data": [make_v4_search_payload()]}
-            )
-
-        stub_requests.get(GDDL_SEARCH_URL, decide)
-        level = Gddl.getrandomlevelbytier(10, difficulty="Extreme")
-
-        assert level is not None
-        assert level.ID == 1000
-        assert [call["params"].get("difficulty") for call in stub_requests.calls] == [
-            "Extreme",
-            "extreme",
-        ]
+    def test_bad_filter_is_not_retried_with_another_case(
+        self, empty_gddl_snapshot, stub_requests, make_response
+    ):
+        stub_requests.get(GDDL_SEARCH_URL, make_response(400))
+        assert Gddl.getrandomlevelbytier(10, difficulty="Extreme") is None
+        assert [call["params"]["difficulty"] for call in stub_requests.calls] == ["extreme"]
 
 
-# ==========================================================================
 # nlwapi
 # ==========================================================================
 @pytest.fixture
@@ -3022,7 +2937,7 @@ def make_gddl_level(
     level_id: int,
     name: str = "Daily",
 ) -> GDDLSearchEntry:
-    return GDDLSearchEntry(make_search_payload(id=level_id, name=name))
+    return GDDLSearchEntry(make_snapshot_row(id=level_id, name=name))
 
 
 class TestDailyDemonPure:

@@ -2262,7 +2262,8 @@ class TestHandleGdrandom:
                 json_data={
                     "total": 1,
                     "data": [{
-                        "id": 1000,
+                        "id": "internal-uuid",
+                        "levelId": 1000,
                         "rating": 20.5,
                         "enjoyment": 7.5,
                         "name": "Random Pick",
@@ -2280,7 +2281,7 @@ class TestHandleGdrandom:
             arg="15 20 -d extreme",
         )
 
-        assert stub_requests.calls[-1]["params"]["difficulty"] == "Extreme"
+        assert stub_requests.calls[-1]["params"]["difficulty"] == "extreme"
         assert sent == [1000]
 
     async def test_no_match_replies_without_an_image(

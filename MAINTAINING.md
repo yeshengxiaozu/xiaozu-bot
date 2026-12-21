@@ -113,7 +113,7 @@ python scripts/run_updater.py tpl  # 安全试跑：仅 1 个请求，产出中�
 
 - **查看上次更新状态**：查 `data/.updater_last_run.json` 或发 `*gdsearch_status`。主定时任务启动日志须见 `[UPDATER] daily update job registered`。
 - **上游非 200 静默 return**：`sfh.py` / `tpl.py` / `pemonlist.py` 非 200 时不写文件；runner 会报 `MissingOutputError` 并跳过下游，具体原因看 job 日志。
-- **GDDL v4 与快照兼容**：`api/gddl_fields.py` 同时解析 v3/v4，**`data/gddl_levels.json` 的行结构必须维持 v3 schema 不变**（有下游项目直接消费）；双人评分由 `getlevelbyid` 按需再查 `<id>_2p` 补回。
+- **GDDL v4** 只调用 `/api/levels`。在线关卡的 `id` 是 UUID，`levelId` 才是游戏 ID。搜索与扫描入口把 `levelId` 映射到数值 `id`，不向业务层传递 UUID。缺少游戏 ID 的页面走失败回退，0 仅保留在扫描快照。保留网站使用的 `data/gddl_levels.json` 字段结构。上游难度筛选用小写，详情中的 `Meta.Song`、标签 `tagId/ReactCount` 和提交 `User/SecondUser` 大小写混用。双人评分按需查 `<id>_2p`，只合并相同关卡的双人记录。
 - **IDL 抓站改版**（`updater/jobs/idl.py`）：读取 RSC 的 `"levels":[...]` 数组（通常 `/main` 1..75 + `/extended` 76..150），按排名去重并校验 1..150 连续。缺字段或页面改版时对照异常中的 `markers=` 与实际页面排查，保留旧快照。
 - **`platdiff` 表格特殊值**：`---`（未出占位）、`See "X"`（继承主词条，缺失时查 GDDL 快照兜底）、`Main Level`（映射官方负 ID）均由 `updater/jobs/platbatch.py` 处理，改表一般无需动代码。
 - **凭据 / `.env` 不生效**：真实系统环境变量优先于 `.env`（Windows 可查 `[Environment]::GetEnvironmentVariable("GOOGLE_SHEETS_API_KEY", "User")`）。`bot.py` 与 `scripts/_bootstrap.py` 共用 `utils/env.py::load_env()`，**只导出 `PLUGIN_ENV_KEYS`**——不能把整个 `.env` 注入 `os.environ`，否则 `QQ_BOTS=''` 会导致 QQ 适配器启动时 pydantic 解析失败。改 `.env` 后需重启进程。

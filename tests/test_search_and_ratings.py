@@ -79,28 +79,24 @@ def _gddl_detail(level_id: int, name: str) -> GDDLLevel:
     """The detail endpoint still returns the full, nested DTO."""
     return GDDLLevel(
         {
-            "ID": level_id,
-            "Rating": None,
-            "Enjoyment": None,
-            "Deviation": None,
-            "RatingCount": 0,
-            "EnjoymentCount": 0,
-            "SubmissionCount": 0,
-            "TwoPlayerRating": None,
-            "TwoPlayerEnjoyment": None,
-            "TwoPlayerDeviation": None,
-            "DefaultRating": None,
-            "Showcase": None,
+            "levelId": level_id,
+            "rating": None,
+            "enjoyment": None,
+            "deviation": None,
+            "ratingCount": 0,
+            "enjoymentCount": 0,
+            "submissionCount": 0,
+            "defaultRating": None,
             "Meta": {
-                "ID": level_id,
-                "Name": name,
-                "Description": None,
-                "SongID": -1,
-                "Length": 3,
-                "IsTwoPlayer": False,
-                "Difficulty": "Extreme",
-                "Rarity": 0,
-                "Song": {"ID": -1, "Name": "Stereo Madness", "Author": "Foreverbound"},
+                "id": level_id,
+                "name": name,
+                "description": None,
+                "songId": -1,
+                "length": "medium",
+                "isTwoPlayer": False,
+                "difficulty": "extreme",
+                "rarity": "star",
+                "Song": {"id": -1, "name": "Stereo Madness", "author": "Foreverbound"},
             },
         }
     )
@@ -116,14 +112,14 @@ def _sub(
 ) -> dict[str, Any]:
     """一条 SubmissionDTO 的原始 json"""
     payload: dict[str, Any] = {
-        "ID": 1,
-        "Rating": rating,
-        "Enjoyment": enjoyment,
-        "UserID": user_id,
-        "User": {"Name": name} if name is not None else None,
+        "id": 1,
+        "rating": rating,
+        "enjoyment": enjoyment,
+        "userId": user_id,
+        "User": {"name": name} if name is not None else None,
     }
     if second is not None:
-        payload["SecondaryUser"] = {"Name": second}
+        payload["SecondUser"] = {"name": second}
     return payload
 
 
@@ -1202,7 +1198,7 @@ class TestRatingsAgainstStubbedHttp:
                 "limit": 10,
                 "page": 0,
                 "data": [
-                    {"ID": 1, "Rating": 21, "Enjoyment": 8, "User": {"Name": "Riot"}}
+                    {"id": 1, "rating": 21, "enjoyment": 8, "User": {"name": "Riot"}}
                 ],
             },
         )

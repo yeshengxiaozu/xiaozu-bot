@@ -807,30 +807,26 @@ class TestCreateImageFromGdlevelRemoteFailures:
     ) -> None:
         gddl = GDDLLevel(
             {
-                "ID": 123,
-                "Rating": 20.5,
-                "Enjoyment": 7.5,
-                "Deviation": 1.0,
-                "RatingCount": 10,
-                "EnjoymentCount": 11,
-                "SubmissionCount": 12,
-                "TwoPlayerRating": None,
-                "TwoPlayerEnjoyment": None,
-                "TwoPlayerDeviation": None,
-                "DefaultRating": None,
-                "Showcase": None,
+                "levelId": 123,
+                "rating": 20.5,
+                "enjoyment": 7.5,
+                "deviation": 1.0,
+                "ratingCount": 10,
+                "enjoymentCount": 11,
+                "submissionCount": 12,
+                "defaultRating": None,
                 "Meta": {
-                    "ID": 123,
-                    "Name": "GDDL Level",
-                    "Description": "GDDL description",
-                    "SongID": 456,
-                    "Length": 4,
-                    "IsTwoPlayer": False,
-                    "Difficulty": difficulty,
-                    "Rarity": 4,
-                    "PublisherID": None,
-                    "UploadedAt": None,
-                    "Song": {"ID": 456, "Name": "GDDL Song", "Author": "GDDL Artist"},
+                    "id": 123,
+                    "name": "GDDL Level",
+                    "description": "GDDL description",
+                    "songId": 456,
+                    "length": "long",
+                    "isTwoPlayer": False,
+                    "difficulty": difficulty,
+                    "rarity": "mythic",
+                    "publisherId": None,
+                    "uploadedAt": None,
+                    "Song": {"id": 456, "name": "GDDL Song", "author": "GDDL Artist"},
                 },
             }
         )
@@ -866,30 +862,26 @@ class TestCreateImageFromGdlevelRemoteFailures:
     ) -> None:
         gddl = GDDLLevel(
             {
-                "ID": 123,
-                "Rating": None,
-                "Enjoyment": None,
-                "Deviation": None,
-                "RatingCount": 0,
-                "EnjoymentCount": 0,
-                "SubmissionCount": 0,
-                "TwoPlayerRating": None,
-                "TwoPlayerEnjoyment": None,
-                "TwoPlayerDeviation": None,
-                "DefaultRating": None,
-                "Showcase": None,
+                "levelId": 123,
+                "rating": None,
+                "enjoyment": None,
+                "deviation": None,
+                "ratingCount": 0,
+                "enjoymentCount": 0,
+                "submissionCount": 0,
+                "defaultRating": None,
                 "Meta": {
-                    "ID": 123,
-                    "Name": "Level",
-                    "Description": None,
-                    "SongID": 456,
-                    "Length": 4,
-                    "IsTwoPlayer": False,
-                    "Difficulty": "Extreme",
-                    "Rarity": 0,
-                    "PublisherID": None,
-                    "UploadedAt": None,
-                    "Song": {"ID": 456, "Name": "GDDL Song", "Author": "GDDL Artist"},
+                    "id": 123,
+                    "name": "Level",
+                    "description": None,
+                    "songId": 456,
+                    "length": "long",
+                    "isTwoPlayer": False,
+                    "difficulty": "extreme",
+                    "rarity": "star",
+                    "publisherId": None,
+                    "uploadedAt": None,
+                    "Song": {"id": 456, "name": "GDDL Song", "author": "GDDL Artist"},
                 },
             }
         )
@@ -1498,31 +1490,27 @@ def _gddl_with_song(name: str = "GDDL Song", author: str = "GDDL Artist", song_i
                     seconds: float | None = None, length: int = 4) -> GDDLLevel:
     return GDDLLevel(
         {
-            "ID": 123,
-            "Rating": 20.5,
-            "Enjoyment": 7.5,
-            "Deviation": 1.0,
-            "RatingCount": 10,
-            "EnjoymentCount": 11,
-            "SubmissionCount": 12,
-            "TwoPlayerRating": None,
-            "TwoPlayerEnjoyment": None,
-            "TwoPlayerDeviation": None,
-            "DefaultRating": None,
-            "Showcase": None,
+            "levelId": 123,
+            "rating": 20.5,
+            "enjoyment": 7.5,
+            "deviation": 1.0,
+            "ratingCount": 10,
+            "enjoymentCount": 11,
+            "submissionCount": 12,
+            "defaultRating": None,
             "Meta": {
-                "ID": 123,
-                "Name": "GDDL Level",
-                "Description": None,
-                "SongID": song_id,
-                "Length": length,
-                "IsTwoPlayer": False,
-                "Difficulty": "Extreme",
-                "Rarity": 0,
-                "PublisherID": None,
-                "UploadedAt": None,
+                "id": 123,
+                "name": "GDDL Level",
+                "description": None,
+                "songId": song_id,
+                "length": length,
+                "isTwoPlayer": False,
+                "difficulty": "extreme",
+                "rarity": "star",
+                "publisherId": None,
+                "uploadedAt": None,
                 "seconds": seconds,
-                "Song": {"ID": song_id, "Name": name, "Author": author},
+                "Song": {"id": song_id, "name": name, "author": author},
             },
         }
     )
@@ -2008,30 +1996,26 @@ class TestEnjoymentZero:
     @staticmethod
     def _gddl(**overrides: Any) -> Any:
         payload = {
-            "ID": 123,
-            "Rating": 20.5,
-            "Enjoyment": 0,
-            "Deviation": 1.0,
-            "RatingCount": 10,
-            "EnjoymentCount": 3,
-            "SubmissionCount": 12,
-            "TwoPlayerRating": None,
-            "TwoPlayerEnjoyment": None,
-            "TwoPlayerDeviation": None,
-            "DefaultRating": None,
-            "Showcase": None,
+            "levelId": 123,
+            "rating": 20.5,
+            "enjoyment": 0,
+            "deviation": 1.0,
+            "ratingCount": 10,
+            "enjoymentCount": 3,
+            "submissionCount": 12,
+            "defaultRating": None,
             "Meta": {
-                "ID": 123,
-                "Name": "Zero Level",
-                "Description": "",
-                "SongID": 456,
-                "Length": 4,
-                "IsTwoPlayer": False,
-                "Difficulty": "Extreme",
-                "Rarity": 4,
-                "PublisherID": None,
-                "UploadedAt": None,
-                "Song": {"ID": 456, "Name": "Song", "Author": "Artist"},
+                "id": 123,
+                "name": "Zero Level",
+                "description": "",
+                "songId": 456,
+                "length": "long",
+                "isTwoPlayer": False,
+                "difficulty": "extreme",
+                "rarity": "mythic",
+                "publisherId": None,
+                "uploadedAt": None,
+                "Song": {"id": 456, "name": "Song", "author": "Artist"},
             },
         }
         payload.update(overrides)
@@ -2069,7 +2053,7 @@ class TestEnjoymentZero:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         rendered = await self._render(
-            monkeypatch, self._gddl(Enjoyment=None, EnjoymentCount=0)
+            monkeypatch, self._gddl(enjoyment=None, enjoymentCount=0)
         )
 
         assert rendered["line2"] == "Enj: N/A"
@@ -2077,7 +2061,8 @@ class TestEnjoymentZero:
     async def test_zero_two_player_enjoyment_keeps_its_suffix(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        gddl = self._gddl(TwoPlayerEnjoyment=0, TwoPlayerRating=0)
+        gddl = self._gddl()
+        gddl.TwoPlayerEnjoyment = gddl.TwoPlayerRating = 0
         gddl.Meta.IsTwoPlayer = True
 
         rendered = await self._render(monkeypatch, gddl)

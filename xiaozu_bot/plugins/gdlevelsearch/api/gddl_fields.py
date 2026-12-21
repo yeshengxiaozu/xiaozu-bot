@@ -1,26 +1,10 @@
-"""Translation between GDDL API v3/v4 payloads and the shapes the bot uses.
-
-GDDL API 4.0.0 (v4) changes several things at once:
-
-- every DTO switches from PascalCase to camelCase;
-- the in-game level id is renamed from ``id`` to ``levelId`` while ``id``
-  becomes an internal UUID string; a new ``mode`` field is added;
-- two-player levels are split into separate rows (``mode="two_player"``) and
-  the ``twoPlayerRating`` family is removed from the solo payload;
-- ``length`` / ``difficulty`` / ``rarity`` become string enums instead of
-  ints / capitalised strings.
-
-Downstream code (render, search, commands) and the local snapshot
-``gddl_levels.json`` both expect the v3 shapes, so all normalisation lives
-here. This module must not import any other plugin module: ``gddl_store``
-uses it during its own import-time ``reload()``.
-"""
+"""Normalize GDDL responses to the shared game-ID snapshot schema."""
 
 from __future__ import annotations
 
 from typing import Any
 
-# v4 string enum -> the values v3 used internally.
+# Length numbers match the renderer and the platformer filter.
 LENGTH_VALUES = {
     "tiny": 1,
     "short": 2,
@@ -37,7 +21,7 @@ DIFFICULTY_VALUES = {
     "insane": "Insane",
     "extreme": "Extreme",
 }
-# v3 rarity ints 1..4 map to featured_1..featured_4 assets in resources/.
+# Rarity ints 1..4 map to featured_1..featured_4 assets in resources/.
 RARITY_VALUES = {
     "star": 0,
     "feature": 1,
@@ -49,7 +33,7 @@ RARITY_VALUES = {
 
 
 def normalize_length(value: Any) -> Any:
-    """Map v4 length strings ("xl", "platformer") to the v3 ints 1..6."""
+    """Map v4 length strings ("xl", "platformer") to the internal ints 1..6."""
     if isinstance(value, str):
         key = value.strip().lower()
         if key in LENGTH_VALUES:
@@ -62,14 +46,14 @@ def normalize_length(value: Any) -> Any:
 
 
 def normalize_difficulty(value: Any) -> Any:
-    """Map v4 lowercase difficulty names to the v3 TitleCase spelling."""
+    """Map v4 lowercase difficulty names to the internal TitleCase spelling."""
     if isinstance(value, str):
         return DIFFICULTY_VALUES.get(value.strip().lower(), value)
     return value
 
 
 def normalize_rarity(value: Any) -> Any:
-    """Map v4 rarity names to the v3 ints used to pick featured icons."""
+    """Map v4 rarity names to the internal ints used to pick featured icons."""
     if isinstance(value, str):
         return RARITY_VALUES.get(value.strip().lower(), 0)
     return value
@@ -81,11 +65,11 @@ def is_two_player_row(row: Any) -> bool:
 
 
 def normalize_snapshot_row(row: Any) -> dict[str, Any] | None:
-    """Return one GDDL search row in the v3 shape used by gddl_levels.json.
+    """Return one GDDL search row in the shared shape used by gddl_levels.json.
 
     v4 rows carry ``levelId`` (the in-game id), a UUID ``id`` and a ``mode``.
     The snapshot file is read by a separate project that keys rows by ``id``,
-    so rows are stored as ``id`` = in-game id with the v3 field spellings and
+    so rows are stored as ``id`` = in-game id with the established field spellings and
     two-player duplicates dropped. Returns None when a row has no usable id.
     """
     if not isinstance(row, dict) or is_two_player_row(row):
@@ -108,3 +92,30 @@ def normalize_snapshot_row(row: Any) -> dict[str, Any] | None:
     if "rarity" in out:
         out["rarity"] = normalize_rarity(out["rarity"])
     return out
+
+
+def api_level_id(row: dict[str, Any]) -> int:
+    """The API id is a UUID. Only levelId may identify a game level."""
+    value = row["levelId"]
+    if type(value) is not int or value < 0:
+        raise ValueError("Invalid game level ID")
+    return value
+
+
+def normalize_api_rows(rows: Any, *, keep_tombstones: bool = False) -> list[dict[str, Any]]:
+    """Reject malformed pages instead of silently losing snapshot entries."""
+    if not isinstance(rows, list):
+        raise TypeError("Expected a levels array")
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise TypeError("Expected a level object")
+        if is_two_player_row(row):
+            continue
+        if not api_level_id(row) and not keep_tombstones:
+            continue
+        normalized = normalize_snapshot_row(row)
+        if normalized is None:
+            raise ValueError("Invalid GDDL search row")
+        result.append(normalized)
+    return result

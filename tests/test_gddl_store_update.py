@@ -187,7 +187,7 @@ def test_scan_handles_429_once_per_attempt(monkeypatch):
         assert policy.attempts == 1 and 429 not in policy.retry_statuses
         if len(calls) == 1:
             return httpx.Response(429, headers={"Retry-After": "19"})
-        return httpx.Response(200, json={"total": 1, "data": [{"id": 7}]})
+        return httpx.Response(200, json={"total": 1, "data": [{"levelId": 7, "id": "uuid"}]})
 
     monkeypatch.setattr(gddl_store.time, "monotonic", lambda: now)
     monkeypatch.setattr(gddl_store.time, "sleep", sleep)
@@ -519,7 +519,7 @@ def test_offline_search_still_filters_on_fields_it_has(
 
 # --------------------------------------------------------------------------
 # GDDL API v4 (4.0.0): rows arrive as UUID id + levelId + mode with string
-# enums. The snapshot file schema must stay as v3 because a downstream
+# enums. Keep the shared snapshot schema stable because a downstream
 # project reads gddl_levels.json and keys rows by the in-game id ("id").
 # --------------------------------------------------------------------------
 def test_fetch_all_levels_normalizes_v4_rows_and_drops_two_player(
@@ -583,7 +583,7 @@ def test_fetch_all_levels_normalizes_v4_rows_and_drops_two_player(
     ]
 
 
-def test_refresh_publishes_v4_rows_in_v3_snapshot_shape(
+def test_refresh_publishes_game_ids_in_shared_snapshot(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -203,10 +203,9 @@ def _rebuild_indexes(
     fresh_by_id: dict[int, dict[str, Any]] = {}
     fresh_by_name: dict[str, list[dict[str, Any]]] = {}
     for level in new_levels:
-        # Accept both the v3 snapshot rows and raw v4 rows (levelId + UUID id)
-        # so an older or newer file on disk always loads into one shape.
+        # Never index tombstones even when the published file retains them.
         row = level if normalized else normalize_snapshot_row(level)
-        if row is None:
+        if row is None or not _valid_id(row):
             continue
         level_id = row["id"]
         fresh_levels.append(row)

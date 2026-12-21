@@ -262,7 +262,7 @@ def test_stub_requests_routes_and_records(stub_requests, make_response) -> None:
     assert stub_requests.urls == ["https://api.aredl.net/v2/api/aredl/levels"]
 
     with pytest.raises(NetworkBlocked):
-        requests.get("https://gdladder.com/api/level/128", timeout=1)
+        requests.get("https://gdladder.com/api/levels/128", timeout=1)
 
 
 def test_stub_requests_can_raise_to_exercise_error_paths(stub_requests) -> None:
