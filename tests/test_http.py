@@ -378,6 +378,41 @@ class TestForbiddenListener:
         finally:
             set_forbidden_listener(None)
 
+    @pytest.mark.parametrize("route", ["direct", "proxy"])
+    def test_gddl_403_logs_once_without_retry(
+        self, stub_httpx: Any, monkeypatch: Any, forbidden_calls: list[str], route: str
+    ) -> None:
+        logs: list[str] = []
+        monkeypatch.setattr(http_client.logger, "warning", logs.append)
+        monkeypatch.setattr(http_client, "_SYSTEM_PROXY", "http://localhost:7897")
+        monkeypatch.setattr(http_client, "_transport_memory", {})
+        http_client._remember_transport("gdladder.com", route == "proxy")
+        url = "https://gdladder.com/api/levels/116407082/tags?token=secret"
+        stub_httpx.get(
+            url, status_code=403, headers={"CF-Ray": "abc-HKG", "CF-Mitigated": "challenge"},
+            text="<html>Just a moment...\nBearer private</html>",
+        )
+        response = request("GET", url, timeout=8, policy=http_client.GDDL_RETRY_POLICY)
+        assert response.status_code == 403
+        assert len(stub_httpx.requests) == len(logs) == 1
+        assert forbidden_calls == []
+        assert http_client._recall_transport("gdladder.com") is (route == "proxy")
+        for field in ("403", "/116407082/tags", f"transport={route}", "cf-ray=abc-HKG",
+                      "cf-mitigated=challenge", "body=just-a-moment"):
+            assert field in logs[0]
+        assert "secret" not in logs[0] and "private" not in logs[0]
+
+    async def test_gddl_403_without_cf_headers(self, stub_httpx: Any, monkeypatch: Any) -> None:
+        logs: list[str] = []
+        monkeypatch.setattr(http_client.logger, "warning", logs.append)
+        monkeypatch.setattr(http_client, "_transport_memory", {})
+        url = "https://gdladder.com/api/levels"
+        stub_httpx.get(url, status_code=403, text="Error code: 1020")
+        await async_request("GET", url, timeout=8)
+        assert len(logs) == 1
+        assert "cf-ray=-" in logs[0] and "cf-mitigated=-" in logs[0]
+        assert "body=error-1020" in logs[0]
+
     def test_boomlings_403_notifies(
         self, stub_httpx: Any, forbidden_calls: list[str]
     ) -> None:

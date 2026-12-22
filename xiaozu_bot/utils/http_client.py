@@ -210,9 +210,42 @@ def set_forbidden_listener(listener: Callable[[str], None] | None) -> None:
     _forbidden_listener = listener
 
 
-def _notify_forbidden(method: str, url: str, response: httpx.Response) -> None:
-    """Alert on a boomlings 403 (usually a blocked egress node)."""
-    if response.status_code != 403 or "boomlings.com" not in url:
+def _gddl_body_summary(response: httpx.Response) -> str:
+    # A denial page can echo credentials, query terms or the client IP.
+    try:
+        body = response.content[:8192].lower()
+    except httpx.ResponseNotRead:
+        return "unread"
+    if not body.strip():
+        return "empty"
+    code = re.search(rb"error(?: code)?[:\s]+(1[0-9]{3})\b", body)
+    if code:
+        return f"error-{code[1].decode('ascii')}"
+    for marker in (
+        "just a moment", "challenge-platform", "access denied", "you have been blocked",
+        "invalid api key", "unauthorized", "rate limit", "forbidden",
+    ):
+        if marker.encode() in body:
+            return marker.replace(" ", "-")
+    return "html" if b"<html" in body else "unknown"
+
+
+def _notify_forbidden(
+    method: str, url: str, response: httpx.Response, *, use_proxy: bool | None
+) -> None:
+    if response.status_code != 403:
+        return
+    if _host_of(url) == "gdladder.com":
+        route = "custom" if use_proxy is None else ("proxy" if use_proxy else "direct")
+        path = urlparse(url).path
+        ray = response.headers.get("cf-ray", "-")[:64]
+        mitigated = response.headers.get("cf-mitigated", "-")[:32]
+        logger.warning(
+            f"[gddl] HTTP 403 {method} {path} transport={route} "
+            f"cf-ray={ray} cf-mitigated={mitigated} body={_gddl_body_summary(response)}"
+        )
+        return
+    if "boomlings.com" not in url:
         return
     listener = _forbidden_listener
     if listener is None:
@@ -337,7 +370,7 @@ def request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
-            _notify_forbidden(method, url, response)
+            _notify_forbidden(method, url, response, use_proxy=None if client else use_proxy)
             if response.status_code not in policy.retry_statuses:
                 # Never overwrite global transport memory from custom clients
                 # or retryable error responses.
@@ -394,7 +427,7 @@ async def async_request(
                 f"{attempt}/{attempts}: {type(exc).__name__}"
             )
         else:
-            _notify_forbidden(method, url, response)
+            _notify_forbidden(method, url, response, use_proxy=use_proxy)
             retry_response = response.status_code in policy.retry_statuses or (
                 retry_if is not None and retry_if(response)
             )
