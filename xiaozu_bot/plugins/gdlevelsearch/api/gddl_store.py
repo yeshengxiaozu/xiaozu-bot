@@ -110,6 +110,19 @@ def _snapshot() -> list[dict[str, Any]]:
         return list(levels)
 
 
+def random_uncompleted(excluded, **filters):
+    rows = _snapshot()
+    if not rows:
+        return None, "本地快照不可用，请稍后再试"
+    matched = {int(row["id"]) for row in rows if _valid_id(row) and _matches(row, filters)}
+    if not matched:
+        return None, "本地快照中没有符合条件的关卡"
+    available = matched - excluded
+    if not available:
+        return None, "本地快照中符合条件的关卡均已被排除"
+    return random.choice(tuple(available)), None
+
+
 def search_levels(
     page: int = 0,
     limit: int = 1,

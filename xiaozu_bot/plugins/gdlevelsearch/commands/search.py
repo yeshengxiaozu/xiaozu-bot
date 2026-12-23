@@ -15,6 +15,7 @@ from ..services.performance import measure, tracked
 from ..services.search import (
     SearchResults,
     _clear_all_sessions,
+    account_read,
     get_difficulty,
     getlevelinfo,
     search_by_name,
@@ -128,6 +129,12 @@ def _render_results(results: SearchResults, query: str) -> str:
     return text + "\n输入序号以选中关卡,输入“结束”以中止搜索"
 
 
+async def _send_personal(bot, event, level_id, *args):
+    mark = await asyncio.to_thread(account_read, "status", bot, event, level_id)
+    kwargs = {"personal": mark} if mark else {}
+    await send_result(bot, event, level_id, *args, **kwargs)
+
+
 async def _show_name_results(
     bot: Bot,
     event: Event,
@@ -138,7 +145,7 @@ async def _show_name_results(
 ) -> None:
     """Show name-search hits: a lone hit is rendered, several become a picker."""
     if len(results) == 1:
-        await send_result(bot, event, int(results[0].id))
+        await _send_personal(bot, event, int(results[0].id))
         await gdsearch.finish()
 
     # A handler that lost the race must not publish: writing here would
@@ -214,7 +221,7 @@ async def handle_gdsearch(
             sources_available=results.sources_available,
         )
         # 官方记录已经拿到，交给出图复用，别再打一次 boomlings
-        await send_result(bot, event, level_id, id_level)
+        await _send_personal(bot, event, level_id, id_level)
         if extra:
             await _show_name_results(bot, event, session_key, generation, name, extra)
         await gdsearch.finish()
@@ -256,5 +263,5 @@ async def handle_choice(bot: Bot, event: Event) -> None:
     # 清理缓存
     _drop_search(session_key)
 
-    await send_result(bot, event, int(result.id))
+    await _send_personal(bot, event, int(result.id))
     await gdsearchselect.finish()

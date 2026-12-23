@@ -86,6 +86,9 @@ COMMANDS: dict[str, Cmd] = {
         examples=("*gdratings Sky Mirage", "*gdratings 137369971 -s enj -asc"),
         constraints="2 分钟不操作自动结束搜索",
     ),
+    "gdimport": Cmd("*gdimport", "私聊导入 GD 存档", "QQ 好友私聊，阅读说明并同意后再发送 Windows 存档。", "gd"),
+    "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看导入时间、统计及公开对账结果。", "gd"),
+    "gdlogout": Cmd("*gdlogout", "删除个人档案", "私聊确认后删除个人进度档案。", "gd"),
     "gduser": Cmd(
         usage="*gduser 用户名",
         summary="查 GD 玩家资料",
@@ -124,11 +127,11 @@ COMMANDS: dict[str, Cmd] = {
         examples=("*gdsong 467339",),
     ),
     "gd随机推关": Cmd(
-        usage="*gd随机推关 (最低)tier [最高tier] [最低enj] [最高enj] [-d 难度]",
+        usage="*gd随机推关 (最低)tier [最高tier] [最低enj] [最高enj] [-d 难度] [-u]",
         summary="按 tier / enjoyment / 难度 随机推一关",
         category="gd",
         detail=(
-            "在指定条件里随机挑一关推给你。\n"
+            "在指定条件里随机挑一关推给你。加 -u 排除档案中已通关的关卡。\n"
             "第 1 个是 tier 下限（1-39），必填；只给一个参数时视为上下界相同。\n"
             "第 2 个是 tier 上限\n"
             "第 3、4 个是 enjoyment 的下限和上限（0-10，可选）\n"

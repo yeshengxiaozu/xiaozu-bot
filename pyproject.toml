@@ -33,6 +33,7 @@ dependencies = [
     "nonebot-plugin-localstore>=0.7.4",
     "nonebot-plugin-htmlkit>=0.1.0rc5",
     "requests>=2.31.0",
+    "defusedxml>=0.7.1",
     "emoji>=2.0.0",
     "certifi>=2024.2.2",
     "urllib3>=2.0.0",

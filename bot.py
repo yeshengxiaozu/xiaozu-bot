@@ -3,11 +3,11 @@ from pathlib import Path
 
 import nonebot
 from nonebot.adapters.onebot.v11 import Adapter as ONEBOT_V11Adapter
-from nonebot.adapters.qq import Adapter as QQAdapter
 from nonebot.log import default_format, logger
 
 from xiaozu_bot.utils.adapter_compat import install_qq_rich_media_compat
 from xiaozu_bot.utils.env import PLUGIN_ENV_KEYS, load_env
+from xiaozu_bot.utils.gdaccount_ingress import AccountQQAdapter as QQAdapter
 
 # Plugins read keys with os.getenv(); nonebot.init() only fills its own config
 # and leaves os.environ untouched. Export only plugin keys: pushing NoneBot's

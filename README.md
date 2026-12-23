@@ -64,6 +64,7 @@ python bot.py
 | --- | --- |
 | `ai <文本>` | 和本地 LLM 聊 |
 | `say <文本>` | 文本转语音发出去 |
+| `gdimport` / `gdaccinfo` / `gdlogout` | [GD 个人档案](xiaozu_bot/plugins/gdaccount/README.md)（QQ 好友私聊导入），搜关显示进度，随机推关可加 `-u` 排除已通关 |
 | `gdsearch <id/name>` | 查关卡（本地榜单 + GD 官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
 | `gdfullsearch <关键词> [-a] [-d 难度] [-u 难度]` | 直连 GD 服务器搜；`-a` 连未评级，`-d` 只搜 demon，`-u` 只搜非 demon |
 | `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment。数字既是 ID 又是另一关的名字时会列出候选，用 `id:关卡ID` 指定按 ID 查 |

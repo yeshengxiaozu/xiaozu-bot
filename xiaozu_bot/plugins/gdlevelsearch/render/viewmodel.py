@@ -33,6 +33,7 @@ class LevelRenderData:
     level_line: str = ""
     creator_line: str = ""
     id_line: str = ""
+    personal: int | None = None
     rank_line: str = ""
     tier_prefix: str = ""
     tier_category_line: str = ""

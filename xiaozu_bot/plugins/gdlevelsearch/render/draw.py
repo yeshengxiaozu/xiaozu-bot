@@ -26,7 +26,7 @@ from ..api.platapi import Platapi
 from ..api.ratedplusapi import Ratedplus
 from ..api.thumbnail import fetch_thumbnail
 from ..api.unratedlevels import UnratedLevels
-from ..paths import PLUGIN_DIR
+from ..paths import PLUGIN_DIR, RES_DIR
 from ..services import prefetch
 from ..services.performance import measure
 from .theme import (
@@ -207,6 +207,31 @@ def _draw_background(data: LevelRenderData) -> Image.Image:
     return _base_background(data.left_bg_path).copy()
 
 
+def _draw_personal(img, draw, data, font, x, y, right, badge):
+    mark = data.personal
+    if not mark or not data.id_line or not 1 <= mark <= 100:
+        return
+    _, top, end, bottom = draw.textbbox((x, y), data.id_line, font=font, stroke_width=OUTLINE_SUB)
+    left = end + SPACING_SMALL
+    if mark == 100:
+        with Image.open(RES_DIR / "GJ_completesIcon_001.png") as source:
+            height = bottom - top
+            width = max(1, round(height * source.width / source.height))
+            icon = source.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
+        box = (left, top, left + width, bottom)
+    else:
+        text = f"{mark}%"
+        start = (left + OUTLINE_SUB, y)
+        box = draw.textbbox(start, text, font=font, stroke_width=OUTLINE_SUB)
+    if box[2] > right or (badge and box[2] + SPACING_SMALL > badge[0]
+            and box[1] < badge[3] and box[3] > badge[1]):
+        return
+    if mark == 100:
+        _alpha_composite_at(img, icon, (int(left), int(top)))
+    else:
+        draw_outlined_text(draw, start, text, font, fill="#FFD700", outline_width=OUTLINE_SUB)
+
+
 def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
     draw = ImageDraw.Draw(img)
     font_title = _load_font(data.pusab_font_path, FONT_PUSAB_TITLE)
@@ -230,6 +255,7 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
     )
     title_y = y
 
+    badge = None
     if data.derived_suffix or data.derived_difficulty:
         derived_lines: list[tuple[str, str | tuple[int, int, int]]] = []
         if data.derived_suffix:
@@ -256,6 +282,7 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
         panel_inner_w = (panel[2] - panel[0]) - 2 * PANEL_PAD
         if title_w + SPACING_SMALL + card_w > panel_inner_w:
             card_y += title_h
+        badge = (card_x, card_y, card_x + card_w, card_y + card_h)
         badge_tile = Image.new("RGBA", (max(1, int(card_w)), max(1, int(card_h))), (0, 0, 0, 51))
         _alpha_composite_at(img, badge_tile, (int(card_x), int(card_y)))
         draw = ImageDraw.Draw(img)
@@ -273,7 +300,9 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
             text_y += derived_line_h + SPACING_SMALL
 
     y += title_h + SPACING_SMALL
-    for text in (data.creator_line, data.id_line, data.rank_line):
+    for index, text in enumerate((data.creator_line, data.id_line, data.rank_line)):
+        if index == 1:
+            _draw_personal(img, draw, data, font_sub, x, y, panel[2] - PANEL_PAD, badge)
         draw_outlined_text(
             draw,
             (x, y),
@@ -714,10 +743,14 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
 
 
 async def create_image_from_gdlevel(
-    level_id: int, gdlevel: GDLevel | None = None
+    level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
 ) -> Image.Image:
     """Render one level card on a worker thread so the event loop stays free."""
     fetched = await _fetch_all_data(level_id, gdlevel)
-    return await measure("draw", asyncio.to_thread(
-        create_level_image, _build_render_data(fetched)
-    ))
+    data = _build_render_data(fetched)
+    if personal:
+        platform = (fetched.plat_info or (fetched.gdlevel and fetched.gdlevel.is_plat())
+                    or (fetched.gddl_info and fetched.gddl_info.is_pemon()))
+        if personal == 100 or not platform:
+            data.personal = personal
+    return await measure("draw", asyncio.to_thread(create_level_image, data))
