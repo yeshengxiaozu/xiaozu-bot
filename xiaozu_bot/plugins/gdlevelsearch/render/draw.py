@@ -742,10 +742,10 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
     )
 
 
-async def create_image_from_gdlevel(
+async def create_level_card(
     level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
-) -> Image.Image:
-    """Render one level card on a worker thread so the event loop stays free."""
+) -> tuple[Image.Image, LevelRenderData]:
+    """Render a card and return the data needed to render it again."""
     fetched = await _fetch_all_data(level_id, gdlevel)
     data = _build_render_data(fetched)
     if personal:
@@ -753,4 +753,13 @@ async def create_image_from_gdlevel(
                     or (fetched.gddl_info and fetched.gddl_info.is_pemon()))
         if personal == 100 or not platform:
             data.personal = personal
-    return await measure("draw", asyncio.to_thread(create_level_image, data))
+    image = await measure("draw", asyncio.to_thread(create_level_image, data))
+    return image, data
+
+
+async def create_image_from_gdlevel(
+    level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
+) -> Image.Image:
+    """Render a standalone level card without sending it."""
+    image, _ = await create_level_card(level_id, gdlevel, personal=personal)
+    return image

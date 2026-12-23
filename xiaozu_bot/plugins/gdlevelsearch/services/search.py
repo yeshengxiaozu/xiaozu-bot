@@ -8,10 +8,12 @@ from concurrent.futures import (
     as_completed,
 )
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
+from typing import TYPE_CHECKING
 
 from nonebot import logger
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
 from nonebot.internal.adapter import Bot, Event
 
 from xiaozu_bot.utils.adapter_compat import get_user_context_id, send_image
@@ -28,8 +30,13 @@ from ..constants import (
     SEARCH_NETWORK_WORKERS,
     SOURCE_LOOKUP_TIMEOUT,
 )
-from ..render.draw import create_image_from_gdlevel
+from ..render.draw import create_level_card, create_level_image
 from .performance import measure
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
+
+_QQ_CONTENT_REJECTED = 40034006
 
 # Kill switch for the official GD server in *name* search. While it is off,
 # neither the fuzzy name endpoint nor the per-result difficulty lookup calls
@@ -412,8 +419,28 @@ async def send_result(
     ``gdlevel`` is forwarded to the renderer so callers that already hold the
     official record do not pay for a second boomlings request.
     """
-    kwargs = {"personal": personal} if personal else {}
-    image = await measure("card", create_image_from_gdlevel(level_id, gdlevel, **kwargs))
+    image, data = await measure(
+        "card", create_level_card(level_id, gdlevel, personal=personal)
+    )
+    try:
+        await _send_card_png(bot, event, image)
+    except QQActionFailed as exc:
+        if exc.code != _QQ_CONTENT_REJECTED or not data.thumb_bytes:
+            raise
+        logger.warning(
+            "[gdsearch] QQ rejected card for level {} ({}); sending placeholder",
+            level_id,
+            exc.code,
+        )
+    else:
+        return
+
+    placeholder = replace(data, thumb_bytes=None)
+    image = await measure("draw", asyncio.to_thread(create_level_image, placeholder))
+    await _send_card_png(bot, event, image)
+
+
+async def _send_card_png(bot: Bot, event: Event, image: "Image") -> None:
     buffer = BytesIO()
     # PNG encoding of a full-size card is another few hundred milliseconds of
     # pure CPU; keep it off the event loop too.

@@ -6,7 +6,7 @@
 命令 handler 也和别的插件一样能用 `run_handler` 直接调。
 
 约定：
-- 所有会出图的分支只把 `create_image_from_gdlevel` 换成「返回一张 1x1 图」，
+- 所有会出图的分支只把 `create_level_card` 换成「返回一张 1x1 图及其出图数据」，
   `send_result` 本体（BytesIO 存盘 + MessageSegment.image + bot.send）照真跑，
   断言的是真会发出去的那条消息里有没有 image 段。
 - 模块级的 `search_cache` / `timeout_tasks` 等几个字典是进程全局的，
@@ -16,12 +16,19 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from nonebot.adapters.qq import Bot as QQBot
+from nonebot.adapters.qq import GroupMessageCreateEvent
+from nonebot.adapters.qq.exception import ActionFailed as QQActionFailed
+from nonebot.drivers import Response
 from PIL import Image
 
 from tests.conftest import DEFAULT_USER_ID, FakeBot, only_text, run_handler, sent_texts
@@ -71,6 +78,7 @@ from xiaozu_bot.plugins.gdlevelsearch.commands import (
     search as cmd_search,
 )
 from xiaozu_bot.plugins.gdlevelsearch.render import icons
+from xiaozu_bot.plugins.gdlevelsearch.render.viewmodel import LevelRenderData
 from xiaozu_bot.plugins.gdlevelsearch.services import search as svc_search
 from xiaozu_bot.plugins.gdlevelsearch.services.search import (
     SearchResult,
@@ -303,11 +311,11 @@ def stub_image(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """出图那一步换成返回一张 1x1 图，send_result 本体照真跑"""
     drawn: list[int] = []
 
-    async def _fake(level_id: int, *a: Any, **k: Any) -> Image.Image:
+    async def _fake(level_id: int, *a: Any, **k: Any) -> tuple[Image.Image, LevelRenderData]:
         drawn.append(level_id)
-        return Image.new("RGB", (1, 1), (7, 8, 9))
+        return Image.new("RGB", (1, 1), (7, 8, 9)), LevelRenderData()
 
-    monkeypatch.setattr(svc_search, "create_image_from_gdlevel", _fake)
+    monkeypatch.setattr(svc_search, "create_level_card", _fake)
     return drawn
 
 
@@ -1228,17 +1236,71 @@ class TestSendResult:
         """
         event = make_group_event("随便")
         level = gd_level(name="X")
-        seen: list[tuple[int, Any]] = []
+        seen: list[tuple[int, GDLevel | None, int | None]] = []
 
-        async def _fake(level_id: int, gdlevel: Any = None) -> Image.Image:
-            seen.append((level_id, gdlevel))
-            return Image.new("RGB", (1, 1), (7, 8, 9))
+        async def _fake(
+            level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
+        ) -> tuple[Image.Image, LevelRenderData]:
+            seen.append((level_id, gdlevel, personal))
+            return Image.new("RGB", (1, 1), (7, 8, 9)), LevelRenderData()
 
-        monkeypatch.setattr(svc_search, "create_image_from_gdlevel", _fake)
+        monkeypatch.setattr(svc_search, "create_level_card", _fake)
 
-        await svc_search.send_result(fake_bot, event, level.level_id, level)
+        await svc_search.send_result(fake_bot, event, level.level_id, level, personal=30)
 
-        assert seen == [(level.level_id, level)]
+        assert seen == [(level.level_id, level, 30)]
+
+    @pytest.mark.parametrize(
+        ("thumbnail", "codes", "should_retry"),
+        [
+            (b"thumbnail", (40034006, None), True),
+            (b"thumbnail", (40034006, 40034006), True),
+            (b"thumbnail", (40034007,), False),
+            (b"thumbnail", (None,), False),
+            (None, (40034006,), False),
+        ],
+    )
+    async def test_qq_retries_only_content_rejection_with_thumbnail(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        thumbnail: bytes | None,
+        codes: tuple[int | None, ...],
+        should_retry: bool,
+    ) -> None:
+        bot = Mock(spec=QQBot)
+        event = GroupMessageCreateEvent.model_construct(
+            id="group-message-1", group_openid="group-openid-1"
+        )
+        data = LevelRenderData(thumb_bytes=thumbnail, personal=30)
+        image = Image.new("RGB", (1, 1))
+        build = AsyncMock(return_value=(image, data))
+        rendered: list[LevelRenderData] = []
+
+        def draw_placeholder(placeholder: LevelRenderData) -> Image.Image:
+            rendered.append(placeholder)
+            return image
+
+        send = AsyncMock(side_effect=[
+            QQActionFailed(Response(400, content=json.dumps({"code": code})))
+            if code is not None else None
+            for code in codes
+        ])
+        bot.send = send
+        monkeypatch.setattr(svc_search, "create_level_card", build)
+        monkeypatch.setattr(svc_search, "create_level_image", draw_placeholder)
+
+        if codes[-1] is None:
+            await svc_search.send_result(bot, event, 81148582, personal=30)
+        else:
+            with pytest.raises(QQActionFailed) as failure:
+                await svc_search.send_result(bot, event, 81148582, personal=30)
+            assert failure.value.code == codes[-1]
+
+        build.assert_awaited_once_with(81148582, None, personal=30)
+        assert send.await_count == 1 + should_retry
+        assert all(call.args[1][0].type == "file_image" for call in send.await_args_list)
+        assert rendered == ([replace(data, thumb_bytes=None)] if should_retry else [])
+        assert data.thumb_bytes == thumbnail
 
 
 # ==========================================================================
