@@ -51,7 +51,21 @@ def download(url):
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "grouptalk.c2c.qq.com" or "\\" in url:
         raise ValueError("Unknown attachment origin")
-    return parse(request(url, limit=MAX_FILE))
+    try:
+        raw = request(url, limit=MAX_FILE)
+    except Exception as exc:
+        exc._gdaccount_phase = "download"
+        raise
+    try:
+        return parse(raw)
+    except Exception as exc:
+        exc._gdaccount_phase = "parse"
+        exc._gdaccount_encoded_bytes = len(raw)
+        position = getattr(exc, "position", None)
+        if isinstance(position, tuple) and len(position) == 2:
+            exc._gdaccount_parse_line = position[0]
+            exc._gdaccount_parse_col = position[1]
+        raise
 
 
 def compare(profile):

@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from nonebot import on_command, on_message
+from nonebot import logger, on_command, on_message
 from nonebot.internal.adapter import Bot, Event
 from nonebot.plugin import PluginMetadata
 from pydantic import BaseModel
@@ -219,6 +219,10 @@ async def process_reply(s, key, event, text):
         if not url or datetime.fromisoformat(
             event.timestamp.replace("Z", "+00:00")
         ).timestamp() < int(s.started):
+            logger.warning(
+                "[gdaccount] import rejected reason="
+                + ("missing_upload" if not url else "stale_upload")
+            )
             return "未收到有效输入，请重新发送或取消。"
         discard_uploads(s.key, s)
         advance(s, "downloading")
@@ -232,6 +236,53 @@ async def process_reply(s, key, event, text):
     return "请按上一步提示操作或回复「取消」。"
 
 
+_SAFE_REASONS = frozenset(
+    {
+        "Invalid XML size or encoding",
+        "Invalid dictionary",
+        "Invalid key",
+        "Excessive XML nesting",
+        "Invalid plist",
+        "Invalid root dictionary",
+        "Invalid table key",
+        "Invalid table",
+        "Invalid size",
+        "Invalid username",
+        "Missing save data",
+        "Invalid response",
+        "Response deadline exceeded",
+        "Response exceeds limit",
+        "Unknown attachment origin",
+    }
+)
+
+
+def _log_import_failure(session, exc):
+    """Log only structural metadata; never save content, URLs, or identifiers."""
+    fields = [f"stage={session.stage}"]
+    phase = getattr(exc, "_gdaccount_phase", None)
+    if isinstance(phase, str):
+        fields.append(f"phase={phase}")
+    fields.append(f"error={type(exc).__name__}")
+    reason = str(exc)
+    if type(exc) in (ValueError, TimeoutError) and reason in _SAFE_REASONS:
+        fields.append(f"reason={reason}")
+    size = getattr(exc, "_gdaccount_encoded_bytes", None)
+    if isinstance(size, int) and size >= 0:
+        fields.append(f"encoded_bytes={size}")
+    for name, attr in (
+        ("parse_line", "_gdaccount_parse_line"),
+        ("parse_col", "_gdaccount_parse_col"),
+    ):
+        position = getattr(exc, attr, None)
+        if isinstance(position, int) and position >= 0:
+            fields.append(f"{name}={position}")
+    levels = session.profile.get("levels") if session.profile else None
+    if isinstance(levels, dict):
+        fields.append(f"levels={len(levels)}")
+    logger.warning("[gdaccount] import failed " + " ".join(fields))
+
+
 @account_reply.handle()
 async def handle_account_reply(bot: Bot, event: Event):
     session = sessions.get(session_key(bot, event))
@@ -242,9 +293,10 @@ async def handle_account_reply(bot: Bot, event: Event):
         reply = await process_reply(
             session, owner(bot, event), event, event.get_plaintext().strip()
         )
-    except Exception:
+    except Exception as exc:
         if not current(session):
             return
+        _log_import_failure(session, exc)
         close(session)
         reply = "操作失败，请检查文件、网络或存储状态，使用 *gdaccinfo 核对档案。"
     if reply:

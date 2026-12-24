@@ -84,6 +84,21 @@ def test_sources(tmp_path):
     assert db.exclusions("a") == frozenset()
 
 
+def test_invalid_utf8_bytes_are_tolerated():
+    data = (
+        b'<?xml version="1.0"?><plist><dict><k>GJA_001</k><s>Demo</s>'
+        b"<k>GJA_003</k><i>123</i><k>GS_value</k><d><k>6</k><s>1</s></d>"
+        b"<k>GLM_03</k><d><k>11</k><d><k>k1</k><i>11</i><k>k18</k><i>2</i>"
+        b"<k>k19</k><i>50</i></d></d><k>MDLM_001</k><d><k>1</k><d>"
+        b"<k>2</k><s>\xab (Rainbow Express)</s></d></d></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(data)).translate(save.XOR)
+    profile = save.parse(raw)
+    assert profile["account"]["username"] == "Demo"
+    assert profile["stats"]["stars"] == 1
+    assert profile["levels"]["online:11"]["normal_percent"] == 50
+
+
 def test_guardrails(monkeypatch):
     with pytest.raises(ValueError):
         save.parse(b"")
@@ -183,6 +198,85 @@ def test_compare(stars, moons, outcome, monkeypatch):
         lambda *_: f"16:123:3:{stars}:52:{moons}:4:3:13:0:17:0:46:0".encode(),
     )
     assert outcome in network.compare(save.parse(packed()))
+
+
+@pytest.mark.asyncio
+async def test_import_failure_logs_safe_metadata(tmp_path, monkeypatch):
+    from nonebot import logger
+
+    monkeypatch.setattr(ga, "store", state.AccountStore(tmp_path))
+    monkeypatch.setattr(network, "request", lambda *args, **kwargs: b"x" * 7)
+
+    def fail(raw):
+        raise ValueError("Missing save data")
+
+    monkeypatch.setattr(network, "parse", fail)
+    messages = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        bot, ev = event("*gdimport")
+        await ga.handle_gdimport(bot, ev)
+        await ga.handle_account_reply(bot, event("同意")[1])
+        _, file = event("", "https://grouptalk.c2c.qq.com/test-sensitive")
+        await ga.handle_account_reply(bot, file)
+    finally:
+        logger.remove(sink_id)
+    line = next(line for line in messages if "[gdaccount]" in line)
+    assert "stage=downloading" in line
+    assert "phase=parse" in line
+    assert "error=ValueError" in line
+    assert "reason=Missing save data" in line
+    assert "encoded_bytes=7" in line
+    assert "cached=" not in line
+    assert "test-sensitive" not in line
+
+
+@pytest.mark.asyncio
+async def test_import_missing_upload_logs_reason(tmp_path, monkeypatch):
+    from nonebot import logger
+
+    monkeypatch.setattr(ga, "store", state.AccountStore(tmp_path))
+    messages = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        bot, ev = event("*gdimport")
+        await ga.handle_gdimport(bot, ev)
+        await ga.handle_account_reply(bot, event("同意")[1])
+        await ga.handle_account_reply(bot, event("[gdaccount-upload]")[1])
+    finally:
+        logger.remove(sink_id)
+    line = next(line for line in messages if "[gdaccount]" in line)
+    assert "import rejected reason=missing_upload" in line
+
+
+def test_parse_error_logs_position():
+    from xml.etree.ElementTree import ParseError
+
+    from defusedxml import ElementTree as DefusedET
+    from nonebot import logger
+
+    session = SimpleNamespace(stage="downloading", profile=None)
+    exc = None
+    try:
+        DefusedET.fromstring("<x>\x01</x>")
+    except ParseError as error:
+        exc = error
+    assert exc is not None
+    exc._gdaccount_phase = "parse"
+    exc._gdaccount_encoded_bytes = 9
+    exc._gdaccount_parse_line, exc._gdaccount_parse_col = exc.position
+    messages = []
+    sink_id = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        ga._log_import_failure(session, exc)
+    finally:
+        logger.remove(sink_id)
+    line = next(line for line in messages if "[gdaccount]" in line)
+    assert "phase=parse" in line
+    assert "error=ParseError" in line
+    assert "parse_line=1" in line
+    assert "parse_col=3" in line
+    assert "encoded_bytes=9" in line
 
 
 def test_failed_write_and_corrupt_save(monkeypatch, tmp_path):
@@ -373,3 +467,31 @@ async def test_stale_attachment_allows_fresh_upload(monkeypatch, tmp_path):
     await ga.handle_account_reply(bot, fresh)
     assert ga.status(bot, ev, 59075347) == 100
     assert not ingress.pending and not ga.sessions
+
+
+def test_large_save_keeps_unrated_and_late_completion():
+    # The old parser rejected even shallow XML with over three million '<' bytes.
+    filler = b"<k>7</k><d><k>k1</k><i>7</i><k>k18</k><i>0</i></d>" * 250001
+    xml = (
+        b"<plist><dict><k>GS_value</k><d><k>5</k><s>1</s></d>"
+        b"<k>GLM_03</k><d><k>11</k><d><k>k18</k><i>1</i><k>k26</k><i>0</i></d>"
+        + filler
+        + b"<k>12</k><d><k>k18</k><i>1001</i><k>k19</k><i>10</i></d></d>"
+        b"<k>GS_completed</k><d><k>c_11</k><s>1</s></d></dict></plist>"
+    )
+    assert xml.count(b"<") > 3_000_000
+    raw = base64.urlsafe_b64encode(gzip.compress(xml, compresslevel=1)).translate(
+        save.XOR
+    )
+    levels = save.parse(raw)["levels"]
+    assert set(levels) == {"online:11", "online:12"}
+    assert levels["online:11"]["completed"]
+    assert levels["online:12"]["normal_percent"] == 10
+
+
+def test_deep_xml_rejected():
+    xml = (
+        b"<plist><dict><k>other</k>" + b"<d>" * 130 + b"</d>" * 130 + b"</dict></plist>"
+    )
+    with pytest.raises(ValueError):
+        save.parse(base64.urlsafe_b64encode(gzip.compress(xml)).translate(save.XOR))
