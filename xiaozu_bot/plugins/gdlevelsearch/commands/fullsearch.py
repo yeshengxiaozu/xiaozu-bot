@@ -14,7 +14,16 @@ from nonebot.rule import Rule
 
 from xiaozu_bot.utils.args import Flag
 from xiaozu_bot.utils.async_tools import await_thread_completion
-from xiaozu_bot.utils.gd_args import (
+
+from ..api.gdapi import (
+    DEMON_STARS,
+    GD_PAGE_SIZE,
+    GDAPIUnavailable,
+    GDLevel,
+    SearchPage,
+    search_levels_page,
+)
+from ..args import (
     DEMON_DIFFICULTIES,
     DIFF_DEMON,
     NEXT_WORDS,
@@ -26,15 +35,6 @@ from xiaozu_bot.utils.gd_args import (
     parse_demon_filter,
     parse_diff,
     parse_flags,
-)
-
-from ..api.gdapi import (
-    DEMON_STARS,
-    GD_PAGE_SIZE,
-    GDAPIUnavailable,
-    GDLevel,
-    SearchPage,
-    search_levels_page,
 )
 from ..services.search import _clear_all_sessions, send_result
 from .session import SessionStore, parse_choice

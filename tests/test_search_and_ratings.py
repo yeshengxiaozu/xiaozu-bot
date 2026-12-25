@@ -38,11 +38,11 @@ from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import (
     Submission,
     SubmissionPage,
 )
+from xiaozu_bot.plugins.gdlevelsearch.args import SORT_ALIASES
 from xiaozu_bot.plugins.gdlevelsearch.commands import fullsearch, ratings
 from xiaozu_bot.plugins.gdlevelsearch.commands import search as cmd_search
 from xiaozu_bot.plugins.gdlevelsearch.services.search import SearchResult, SearchResults
 from xiaozu_bot.utils.adapter_compat import get_user_context_id
-from xiaozu_bot.utils.gd_args import SORT_ALIASES
 
 # ---------------------------------------------------------------------------
 # 公共小工具

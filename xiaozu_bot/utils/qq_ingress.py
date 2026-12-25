@@ -1,12 +1,15 @@
-"""Guard account messages before QQ dispatch, tracing and event validation."""
+"""Redact sensitive QQ attachments before dispatch, tracing and validation."""
+
+from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from nonebot.adapters.qq import Adapter
 
-FILE_MARKER = "[gdaccount-upload]"
+FILE_MARKER = "[redacted-upload]"
 
 
 @dataclass(repr=False)
@@ -15,8 +18,34 @@ class Delivery:
     session: object
 
 
-pending = {}
-_waiting = {}
+@dataclass(frozen=True)
+class SensitiveUploadRule:
+    """Filename matching policy for redacting and delivering QQ uploads."""
+
+    exact_filenames: frozenset[str] = frozenset()
+    redact_suffixes: frozenset[str] = frozenset()
+    redact_element_terms: frozenset[str] = frozenset()
+
+
+pending: dict[tuple, Delivery] = {}
+_waiting: dict[tuple, object] = {}
+_rules: list[SensitiveUploadRule] = []
+
+
+def register_sensitive_upload_rule(
+    *,
+    exact_filenames: Iterable[str] = (),
+    redact_suffixes: Iterable[str] = (),
+    redact_element_terms: Iterable[str] = (),
+) -> None:
+    """Register filenames or suffixes to redact and optionally deliver at ingress."""
+    rule = SensitiveUploadRule(
+        exact_filenames=frozenset(name for name in exact_filenames if name),
+        redact_suffixes=frozenset(s.lower() for s in redact_suffixes if s),
+        redact_element_terms=frozenset(t.lower() for t in redact_element_terms if t),
+    )
+    if rule not in _rules:
+        _rules.append(rule)
 
 
 def expect_upload(key, session):
@@ -36,6 +65,30 @@ def take_upload(key, message_id, session):
     if not item or item.session is not session:
         return None
     return item.value
+
+
+def _matches_redacted_file(filename: str) -> bool:
+    lower = filename.lower()
+    return any(
+        filename in rule.exact_filenames
+        or any(lower.endswith(suffix) for suffix in rule.redact_suffixes)
+        for rule in _rules
+    )
+
+
+def _matches_exact_delivery(filename: str) -> bool:
+    return any(filename in rule.exact_filenames for rule in _rules)
+
+
+def _matches_element_terms(raw_elements: str) -> bool:
+    if not raw_elements:
+        return False
+    lower = raw_elements.lower()
+    return any(
+        term in lower
+        for rule in _rules
+        for term in rule.redact_element_terms
+    )
 
 
 def _hide(data, marker):
@@ -69,16 +122,16 @@ def sanitize(bot_id, kind, data):
     value = None
     if files and (
         session
-        or any(str(f.get("filename", "")).lower().endswith(".dat") for f in files)
+        or any(_matches_redacted_file(str(f.get("filename", ""))) for f in files)
     ):
         if (
             session is not None
             and len(files) == 1
-            and files[0].get("filename") == "CCGameManager.dat"
+            and _matches_exact_delivery(str(files[0].get("filename", "")))
         ):
             value = files[0].get("url")
         _hide(data, FILE_MARKER)
-    elif "ccgamemanager.dat" in str(data.get("msg_elements") or "").lower():
+    elif _matches_element_terms(str(data.get("msg_elements") or "")):
         _hide(data, FILE_MARKER)
     if value and data.get("id"):
         token = (*key, data["id"])
@@ -87,7 +140,7 @@ def sanitize(bot_id, kind, data):
             asyncio.get_running_loop().call_later(30, pending.pop, token, None)
 
 
-class AccountQQAdapter(Adapter):
+class SanitizingQQAdapter(Adapter):
     @staticmethod
     def data_to_payload(bot, data):
         try:

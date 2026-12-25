@@ -4,21 +4,25 @@ import asyncio
 
 from nonebot import get_driver, logger
 
-from xiaozu_bot.utils.http_client import set_forbidden_listener
+from xiaozu_bot.utils.http_client import (
+    ForbiddenEvent,
+    register_forbidden_listener,
+    safe_url,
+)
 
 from .runner import run_all_async
 
 
-def _flag_gd_forbidden(request: str) -> None:
+def _flag_gd_forbidden(event: ForbiddenEvent) -> None:
     # Import lazily: notify pulls in the QQ adapter, and standalone updater
     # scripts must be able to import this package without a bot.
     from .notify import flag_gd_forbidden
 
-    flag_gd_forbidden(request)
+    flag_gd_forbidden(f"{event.method} {safe_url(event.url)}")
 
 
 # The HTTP layer calls this from worker threads; it only enqueues.
-set_forbidden_listener(_flag_gd_forbidden)
+register_forbidden_listener("boomlings.com", _flag_gd_forbidden)
 
 # GDDL 是独立于主 updater 的后台更新任务。
 #

@@ -1,4 +1,4 @@
-"""`xiaozu_bot/utils/gd_args.py` 的测试。
+"""`xiaozu_bot/plugins/gdlevelsearch/args.py` 的测试。
 
 这个模块是「用户能打的词」和「后端要的值」之间唯一的一张翻译表：GD 服务器要
 int、GDDL 搜索接口要自己的枚举字符串，命令只从这里取词表。所以这里钉的是表的
@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from xiaozu_bot.plugins.gdlevelsearch.commands import fullsearch, ratings
-from xiaozu_bot.utils.args import Flag
-from xiaozu_bot.utils.gd_args import (
+from xiaozu_bot.plugins.gdlevelsearch.args import (
     DEMON_DIFFICULTIES,
     DIFF_DEMON,
     GDDL_DIFFICULTIES,
@@ -28,6 +26,8 @@ from xiaozu_bot.utils.gd_args import (
     parse_number,
     parse_sort,
 )
+from xiaozu_bot.plugins.gdlevelsearch.commands import fullsearch, ratings
+from xiaozu_bot.utils.args import Flag
 
 
 class TestArgError:

@@ -28,7 +28,7 @@ class FlagError(ArgError):
     """A flag-level problem, expressed as a reason code plus the flag names.
 
     `str()` is a debug string on purpose: user-facing wording is the caller's
-    job (see `xiaozu_bot.utils.gd_args.format_arg_error`).
+    job.
     """
 
     def __init__(self, reason: str, flag: str, other: str = "") -> None:

@@ -13,7 +13,7 @@ import pytest
 from xiaozu_bot.plugins import gdaccount as ga
 from xiaozu_bot.plugins.gdaccount import network, save, state
 from xiaozu_bot.plugins.gdlevelsearch.commands import random as rnd
-from xiaozu_bot.utils import gdaccount_ingress as ingress
+from xiaozu_bot.utils import qq_ingress as ingress
 
 
 def packed():
@@ -157,14 +157,14 @@ def event(text="同意", attachment=None):
     from nonebot.adapters.qq import Bot as QQBot
 
     bot = QQBot(
-        object.__new__(ingress.AccountQQAdapter),
+        object.__new__(ingress.SanitizingQQAdapter),
         "bot",
         SimpleNamespace(use_websocket=True),
     )
-    payload = ingress.AccountQQAdapter.data_to_payload(
+    payload = ingress.SanitizingQQAdapter.data_to_payload(
         bot, json.dumps({"op": 0, "s": 1, "t": "C2C_MESSAGE_CREATE", "d": data})
     )
-    ev = ingress.AccountQQAdapter.payload_to_event(payload)
+    ev = ingress.SanitizingQQAdapter.payload_to_event(payload)
     assert "test-sensitive" not in repr(payload) + repr(
         ev
     ) + ev.get_event_description() + str(ev.get_message())
@@ -242,7 +242,7 @@ async def test_import_missing_upload_logs_reason(tmp_path, monkeypatch):
         bot, ev = event("*gdimport")
         await ga.handle_gdimport(bot, ev)
         await ga.handle_account_reply(bot, event("同意")[1])
-        await ga.handle_account_reply(bot, event("[gdaccount-upload]")[1])
+        await ga.handle_account_reply(bot, event(ingress.FILE_MARKER)[1])
     finally:
         logger.remove(sink_id)
     line = next(line for line in messages if "[gdaccount]" in line)

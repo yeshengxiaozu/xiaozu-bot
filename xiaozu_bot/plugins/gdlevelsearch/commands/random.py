@@ -9,15 +9,15 @@ from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.params import CommandArg
 
 from xiaozu_bot.utils.args import Flag
-from xiaozu_bot.utils.gd_args import (
+
+from ..api import gddl_store
+from ..api.gddlapi import Gddl
+from ..args import (
     ArgError,
     parse_difficulty,
     parse_flags,
     parse_number,
 )
-
-from ..api import gddl_store
-from ..api.gddlapi import Gddl
 from ..services.search import _coerce_level_id, account_read, send_result
 
 gdrandom = on_command("gd随机推关")

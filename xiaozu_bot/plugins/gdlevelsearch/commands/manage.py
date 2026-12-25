@@ -25,10 +25,10 @@ from nonebot.params import CommandArg
 from nonebot.permission import SUPERUSER
 from nonebot.rule import Rule
 
-from xiaozu_bot.utils.gd_args import NEXT_WORDS, PREV_WORDS, STOP_WORDS
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from .. import paths, reload_all
+from ..args import NEXT_WORDS, PREV_WORDS, STOP_WORDS
 
 try:
     from ..updater import runner

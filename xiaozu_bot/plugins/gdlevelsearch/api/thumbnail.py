@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from nonebot import logger
 from PIL import Image
 
-from xiaozu_bot.utils.http_client import RetryPolicy, async_request
+from xiaozu_bot.utils.http_client import (
+    RetryPolicy,
+    async_request,
+    register_proxy_host,
+)
 
 from ..constants import (
     HTTP_NOT_FOUND,
@@ -22,6 +26,8 @@ from ..constants import (
 from . import cache
 
 THUMB_RETRIES = HTTP_RETRY_ATTEMPTS
+# levelthumbs fails on direct/TUN paths in production, so prefer the proxy first.
+register_proxy_host("levelthumbs.prevter.me")
 THUMB_BACKOFF = 0.6
 THUMB_CACHE_KIND = "thumbnails"
 THUMB_CACHE_SUFFIX = ".webp"

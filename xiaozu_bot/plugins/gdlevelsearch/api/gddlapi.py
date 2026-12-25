@@ -1,10 +1,16 @@
 import os
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from nonebot import logger
 
-from xiaozu_bot.utils.http_client import GDDL_RETRY_POLICY, RetryPolicy
+from xiaozu_bot.utils.http_client import (
+    ForbiddenEvent,
+    RetryPolicy,
+    register_forbidden_listener,
+)
 from xiaozu_bot.utils.http_client import request as http_request
 
 from ..constants import HTTP_NOT_FOUND, HTTP_OK, USER_AGENT
@@ -34,7 +40,53 @@ GDDL_TIMEOUT = 8
 # 连函数末尾那份本地快照兜底都没机会执行。因此这里单独给一套更紧的预算，
 # 且不重试（重试会成倍放大耗时）。
 GDDL_SEARCH_TIMEOUT = 4
+GDDL_RETRY_POLICY = RetryPolicy(attempts=2)
 GDDL_SEARCH_RETRY_POLICY = RetryPolicy(attempts=1)
+
+
+def _gddl_body_summary(response: httpx.Response) -> str:
+    # A denial page can echo credentials, query terms or the client IP.
+    try:
+        body = response.content[:8192].lower()
+    except httpx.ResponseNotRead:
+        return "unread"
+    if not body.strip():
+        return "empty"
+    code = re.search(rb"error(?: code)?[:\s]+(1[0-9]{3})\b", body)
+    if code:
+        return f"error-{code[1].decode('ascii')}"
+    for marker in (
+        "just a moment",
+        "challenge-platform",
+        "access denied",
+        "you have been blocked",
+        "invalid api key",
+        "unauthorized",
+        "rate limit",
+        "forbidden",
+    ):
+        if marker.encode() in body:
+            return marker.replace(" ", "-")
+    return "html" if b"<html" in body else "unknown"
+
+
+def _log_gddl_forbidden(event: ForbiddenEvent) -> None:
+    route = (
+        "custom"
+        if event.use_proxy is None
+        else ("proxy" if event.use_proxy else "direct")
+    )
+    path = urlparse(event.url).path
+    ray = event.response.headers.get("cf-ray", "-")[:64]
+    mitigated = event.response.headers.get("cf-mitigated", "-")[:32]
+    logger.warning(
+        f"[gddl] HTTP 403 {event.method} {path} transport={route} "
+        f"cf-ray={ray} cf-mitigated={mitigated} "
+        f"body={_gddl_body_summary(event.response)}"
+    )
+
+
+register_forbidden_listener("gdladder.com", _log_gddl_forbidden)
 # 接口限制 limit 只能 1-30，超了直接 400
 GDDL_LIMIT_MIN = 1
 GDDL_LIMIT_MAX = 30

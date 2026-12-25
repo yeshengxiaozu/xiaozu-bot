@@ -1,10 +1,7 @@
 """Shared HTTP clients and bounded retry policies.
 
-Deliberately lives in utils: importing this from a plugin must not pull in
-gdlevelsearch.__init__ (data loading, updater setup, APScheduler). The values
-below mirror gdlevelsearch/constants.py; that module is inside the plugin
-package, so importing it here would trigger exactly the package init this
-module exists to avoid.
+Deliberately lives in utils so plugins can share HTTP clients without pulling
+in each other's package initialization side effects.
 """
 
 from __future__ import annotations
@@ -53,13 +50,26 @@ def _shield_plain_clients_from_system_socks() -> None:
 
 _SYSTEM_PROXY = _detect_system_proxy()
 _shield_plain_clients_from_system_socks()
-# Hosts that are known to fail on the direct/TUN path, so the proxy is tried
-# first. Everything else starts direct: plain HTTP hosts such as boomlings are
-# measurably slower through Clash, and the updater's bulk traffic has no reason
-# to share the proxy's connection pool.
-_PROXY_HOSTS = frozenset({
-    "levelthumbs.prevter.me",
-})
+# Hosts registered by callers as preferring the proxy on AUTO mode. Everything
+# else starts direct so bulk traffic does not needlessly share the proxy pool.
+_proxy_hosts: set[str] = set()
+_proxy_hosts_lock = threading.Lock()
+
+
+def register_proxy_host(host: str) -> None:
+    """Prefer the system proxy first for ``host`` under TransportMode.AUTO."""
+    normalized = host.strip().lower()
+    if normalized:
+        with _proxy_hosts_lock:
+            _proxy_hosts.add(normalized)
+
+
+def unregister_proxy_host(host: str) -> None:
+    """Remove ``host`` from the proxy-preferred set."""
+    normalized = host.strip().lower()
+    if normalized:
+        with _proxy_hosts_lock:
+            _proxy_hosts.discard(normalized)
 
 # How long a host keeps the transport that last worked for it. Prevents a dead
 # path from costing a full connect timeout on every request for minutes after
@@ -136,7 +146,8 @@ def _transport_plan(url: str, mode: str) -> tuple[bool, ...]:
         return (False,)
 
     host = _host_of(url)
-    preferred = host in _PROXY_HOSTS
+    with _proxy_hosts_lock:
+        preferred = host in _proxy_hosts
     remembered = _recall_transport(host)
     if remembered is not None:
         preferred = remembered
@@ -192,7 +203,6 @@ class RetryPolicy:
 
 
 DEFAULT_POLICY = RetryPolicy()
-GDDL_RETRY_POLICY = RetryPolicy(attempts=2)
 
 _sync_client_lock = threading.Lock()
 _sync_clients: dict[bool, httpx.Client] = {}
@@ -200,34 +210,54 @@ _sync_custom_clients: set[httpx.Client] = set()
 _async_clients: dict[tuple[int, bool], httpx.AsyncClient] = {}
 _async_client_lock = asyncio.Lock()
 
-# Set by the GD plugin; called from worker threads, so it must only enqueue.
-_forbidden_listener: Callable[[str], None] | None = None
+
+@dataclass(frozen=True)
+class ForbiddenEvent:
+    """Context delivered to registered HTTP 403 listeners."""
+
+    method: str
+    url: str
+    response: httpx.Response
+    use_proxy: bool | None
 
 
-def set_forbidden_listener(listener: Callable[[str], None] | None) -> None:
-    """Register a thread-safe callback for a boomlings 403 response."""
-    global _forbidden_listener
-    _forbidden_listener = listener
+ForbiddenListener = Callable[[ForbiddenEvent], None]
+_forbidden_listeners_lock = threading.Lock()
+_forbidden_listeners: dict[str, list[ForbiddenListener]] = {}
 
 
-def _gddl_body_summary(response: httpx.Response) -> str:
-    # A denial page can echo credentials, query terms or the client IP.
-    try:
-        body = response.content[:8192].lower()
-    except httpx.ResponseNotRead:
-        return "unread"
-    if not body.strip():
-        return "empty"
-    code = re.search(rb"error(?: code)?[:\s]+(1[0-9]{3})\b", body)
-    if code:
-        return f"error-{code[1].decode('ascii')}"
-    for marker in (
-        "just a moment", "challenge-platform", "access denied", "you have been blocked",
-        "invalid api key", "unauthorized", "rate limit", "forbidden",
-    ):
-        if marker.encode() in body:
-            return marker.replace(" ", "-")
-    return "html" if b"<html" in body else "unknown"
+def register_forbidden_listener(host: str, listener: ForbiddenListener) -> None:
+    """Register a thread-safe callback for HTTP 403 responses from ``host``.
+
+    Matching is by exact host or subdomain suffix (e.g. ``example.com`` matches
+    ``www.example.com``). Listeners may be invoked from worker threads.
+    """
+    key = host.strip().lower().lstrip(".")
+    if not key:
+        return
+    with _forbidden_listeners_lock:
+        bucket = _forbidden_listeners.setdefault(key, [])
+        if listener not in bucket:
+            bucket.append(listener)
+
+
+def unregister_forbidden_listener(host: str, listener: ForbiddenListener) -> None:
+    """Remove a previously registered HTTP 403 listener for ``host``."""
+    key = host.strip().lower().lstrip(".")
+    if not key:
+        return
+    with _forbidden_listeners_lock:
+        bucket = _forbidden_listeners.get(key)
+        if not bucket:
+            return
+        if listener in bucket:
+            bucket.remove(listener)
+        if not bucket:
+            _forbidden_listeners.pop(key, None)
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    return host == pattern or host.endswith("." + pattern)
 
 
 def _notify_forbidden(
@@ -235,25 +265,26 @@ def _notify_forbidden(
 ) -> None:
     if response.status_code != 403:
         return
-    if _host_of(url) == "gdladder.com":
-        route = "custom" if use_proxy is None else ("proxy" if use_proxy else "direct")
-        path = urlparse(url).path
-        ray = response.headers.get("cf-ray", "-")[:64]
-        mitigated = response.headers.get("cf-mitigated", "-")[:32]
-        logger.warning(
-            f"[gddl] HTTP 403 {method} {path} transport={route} "
-            f"cf-ray={ray} cf-mitigated={mitigated} body={_gddl_body_summary(response)}"
-        )
+    host = _host_of(url)
+    if not host:
         return
-    if "boomlings.com" not in url:
+    with _forbidden_listeners_lock:
+        matched = [
+            listener
+            for pattern, bucket in _forbidden_listeners.items()
+            if _host_matches(host, pattern)
+            for listener in bucket
+        ]
+    if not matched:
         return
-    listener = _forbidden_listener
-    if listener is None:
-        return
-    try:
-        listener(f"{method} {safe_url(url)}")
-    except Exception:
-        logger.exception("[http] forbidden listener failed")
+    event = ForbiddenEvent(
+        method=method, url=url, response=response, use_proxy=use_proxy
+    )
+    for listener in matched:
+        try:
+            listener(event)
+        except Exception:
+            logger.exception("[http] forbidden listener failed")
 
 
 def _new_sync_client(

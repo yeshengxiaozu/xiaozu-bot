@@ -9,9 +9,9 @@ from nonebot.params import CommandArg
 
 from xiaozu_bot.utils.adapter_compat import send_image
 from xiaozu_bot.utils.args import Flag
-from xiaozu_bot.utils.gd_args import ArgError, parse_flags
 
 from ..api.gdapi import GDAPIBlocked, get_user_by_name
+from ..args import ArgError, parse_flags
 from ..render import icons
 
 # 单独一条命令，不塞进 *gduser —— 九个 gamemode 就是九次本地渲染，

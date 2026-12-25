@@ -5,7 +5,7 @@
 基于 NoneBot 2 的 Python 机器人。`bot.py` 注册 OneBot V11 和 QQ 适配器，并从 `pyproject.toml` 加载 `xiaozu_bot/plugins/` 下的插件。
 
 - `xiaozu_bot/plugins/`：各机器人插件。核心 `gdlevelsearch` 的 GD 社区术语、官方关 ID 约定与各数据源定位见 `xiaozu_bot/plugins/gdlevelsearch/DOMAIN.md`。
-- `xiaozu_bot/utils/`：适配器兼容层（`adapter_compat.py`）、JSON 持久化（`json_storage.py`）、HTTP 客户端（`http_client.py`）、共享配置与 `.env` 加载。
+- `xiaozu_bot/utils/`：适配器兼容层（`adapter_compat.py`）、QQ 入口脱敏（`qq_ingress.py`）、JSON 持久化（`json_storage.py`）、HTTP 客户端（`http_client.py`）、共享配置与 `.env` 加载。
 - `scripts/`：不依赖 QQ 连接的本地更新和搜图脚本（必须从仓库根目录运行）。
 - `tests/`：使用 NoneBot `~none` driver 的离线单元测试（脚手架见 `tests/README.md`）。
 - 配套文档：测试、CI 与线上排障手册见 `MAINTAINING.md`。
@@ -96,6 +96,7 @@ ruff check .                             # CI 阻塞门禁（自动修用 --fix�
 - 改动保持聚焦，修改命令、插件、适配器或更新器时同步更新相关测试和文档。
 - 插件持久化统一用 `PluginState` 与独立的 JSON 数据模型。不要跨 await 持有 `change()`，不重新引入 Redis 运行时依赖；不恢复已下线的 `game` 插件或 roulette 轮盘/蓝莓功能。
 - 新插件放 `xiaozu_bot/plugins/<name>/`，沿用 `__plugin_meta__`、`Config`（必填项给默认值）和 `adapter_compat.py`。
+- **`xiaozu_bot/utils/` 严禁耦合具体插件**：`utils/` 只放跨插件共用或启动期基础设施，禁止出现以具体插件命名的模块/符号，禁止硬编码单一插件的域名、文件名、词表、重试策略或诊断逻辑。仅单插件使用的工具直接归入对应插件目录；必须在插件加载前驻留 `utils/` 的能力（如 `qq_ingress.py`、`http_client.py`）必须采用通用命名，并通过注册接口（`register_sensitive_upload_rule`、`register_proxy_host`、`register_forbidden_listener` 等）由插件在 import 期注入自身规则。
 - 提交前查 `git status`，确保无 `.env`、临时文件或 `data/` 运行产物（`gdlevelsearch/data/unrated_levels.json` 为手写入库白名单，除外）。
 
 ## 注释规范

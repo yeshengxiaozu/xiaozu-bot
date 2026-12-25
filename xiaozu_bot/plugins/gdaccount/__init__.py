@@ -13,11 +13,12 @@ from xiaozu_bot.utils.adapter_compat import (
     QQC2CMessageCreateEvent,
     is_group_event,
 )
-from xiaozu_bot.utils.gdaccount_ingress import (
+from xiaozu_bot.utils.qq_ingress import (
     FILE_MARKER,
-    AccountQQAdapter,
+    SanitizingQQAdapter,
     discard_uploads,
     expect_upload,
+    register_sensitive_upload_rule,
     take_upload,
 )
 
@@ -40,6 +41,12 @@ gdimport = on_command("gdimport", force_whitespace=True, block=True)
 gdaccinfo = on_command("gdaccinfo", force_whitespace=True, block=True)
 gdlogout = on_command("gdlogout", force_whitespace=True, block=True)
 
+register_sensitive_upload_rule(
+    exact_filenames=("CCGameManager.dat",),
+    redact_suffixes=(".dat",),
+    redact_element_terms=("ccgamemanager.dat",),
+)
+
 PRIVATE_ONLY = "这条指令只能私聊使用，记得别把存档发到群里哦。"
 
 NOTICE = (
@@ -52,7 +59,7 @@ def prepare_command(bot, event):
     if is_group_event(event):
         return PRIVATE_ONLY
     if not isinstance(event, QQC2CMessageCreateEvent) or not isinstance(
-        bot.adapter, AccountQQAdapter
+        bot.adapter, SanitizingQQAdapter
     ):
         return "此版本仅支持 QQ 官方机器人好友私聊。请勿发送存档。"
     previous = sessions.get(session_key(bot, event))

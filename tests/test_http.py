@@ -11,12 +11,16 @@ import requests
 
 from xiaozu_bot.utils import http_client
 from xiaozu_bot.utils.http_client import (
+    ForbiddenEvent,
     RequestSession,
     RetryPolicy,
     ServiceUnavailable,
     async_request,
+    register_forbidden_listener,
+    register_proxy_host,
     request,
-    set_forbidden_listener,
+    unregister_forbidden_listener,
+    unregister_proxy_host,
 )
 
 
@@ -327,13 +331,28 @@ class TestTransportFailover:
         import xiaozu_bot.utils.http_client as hc
 
         monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
+        register_proxy_host("proxy-first.example")
+        try:
+            assert hc._transport_plan(
+                "https://proxy-first.example/resource/1", hc.TransportMode.AUTO
+            ) == (True, False)
+            assert hc._transport_plan(
+                "http://direct-first.example/resource/1", hc.TransportMode.AUTO
+            ) == (False, True)
+        finally:
+            unregister_proxy_host("proxy-first.example")
+
+    def test_thumbnail_registers_levelthumbs_as_proxy_host(
+        self, monkeypatch: Any
+    ) -> None:
+        import xiaozu_bot.plugins.gdlevelsearch.api.thumbnail  # noqa: F401
+        import xiaozu_bot.utils.http_client as hc
+
+        monkeypatch.setattr(hc, "_SYSTEM_PROXY", "http://127.0.0.1:7897")
 
         assert hc._transport_plan(
             "https://levelthumbs.prevter.me/thumbnail/1", hc.TransportMode.AUTO
         ) == (True, False)
-        assert hc._transport_plan(
-            "http://www.boomlings.com/database/x", hc.TransportMode.AUTO
-        ) == (False, True)
 
     def test_proxy_only_never_falls_back(self, monkeypatch: Any) -> None:
         """Sheets 请求必须永远走代理，断掉也不能改走直连。"""
@@ -372,18 +391,24 @@ class TestForbiddenListener:
     @pytest.fixture
     def forbidden_calls(self) -> Any:
         calls: list[str] = []
-        set_forbidden_listener(calls.append)
+
+        def _capture(event: ForbiddenEvent) -> None:
+            calls.append(f"{event.method} {http_client.safe_url(event.url)}")
+
+        register_forbidden_listener("boomlings.com", _capture)
         try:
             yield calls
         finally:
-            set_forbidden_listener(None)
+            unregister_forbidden_listener("boomlings.com", _capture)
 
     @pytest.mark.parametrize("route", ["direct", "proxy"])
     def test_gddl_403_logs_once_without_retry(
         self, stub_httpx: Any, monkeypatch: Any, forbidden_calls: list[str], route: str
     ) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.api import gddlapi
+
         logs: list[str] = []
-        monkeypatch.setattr(http_client.logger, "warning", logs.append)
+        monkeypatch.setattr(gddlapi.logger, "warning", logs.append)
         monkeypatch.setattr(http_client, "_SYSTEM_PROXY", "http://localhost:7897")
         monkeypatch.setattr(http_client, "_transport_memory", {})
         http_client._remember_transport("gdladder.com", route == "proxy")
@@ -392,7 +417,7 @@ class TestForbiddenListener:
             url, status_code=403, headers={"CF-Ray": "abc-HKG", "CF-Mitigated": "challenge"},
             text="<html>Just a moment...\nBearer private</html>",
         )
-        response = request("GET", url, timeout=8, policy=http_client.GDDL_RETRY_POLICY)
+        response = request("GET", url, timeout=8, policy=gddlapi.GDDL_RETRY_POLICY)
         assert response.status_code == 403
         assert len(stub_httpx.requests) == len(logs) == 1
         assert forbidden_calls == []
@@ -403,8 +428,10 @@ class TestForbiddenListener:
         assert "secret" not in logs[0] and "private" not in logs[0]
 
     async def test_gddl_403_without_cf_headers(self, stub_httpx: Any, monkeypatch: Any) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.api import gddlapi
+
         logs: list[str] = []
-        monkeypatch.setattr(http_client.logger, "warning", logs.append)
+        monkeypatch.setattr(gddlapi.logger, "warning", logs.append)
         monkeypatch.setattr(http_client, "_transport_memory", {})
         url = "https://gdladder.com/api/levels"
         stub_httpx.get(url, status_code=403, text="Error code: 1020")

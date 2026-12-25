@@ -12,7 +12,7 @@ vocabulary, the value converters and the wording that goes back to users.
 
 from typing import Any
 
-from .args import ArgError, Flag, FlagError, split_flags
+from xiaozu_bot.utils.args import ArgError, Flag, FlagError, split_flags
 
 NEXT_WORDS = {"n", "next", "下一页", "下页"}
 PREV_WORDS = {"p", "prev", "上一页", "上页"}
