@@ -115,14 +115,14 @@ def supplement(header):
     name = header.get("username") or ""
     account = header.get("account_id")
     stats = dict(header.get("stats") or {})
-    icons = dict(header.get("icons") or {})
+    icons = read_model.normalize_icons(header.get("icons") or {})
     fields = {"stars": "stars", "moons": "moons", "demons": "demons_count"}
     forms = {form.key: form.attr for form in FORMS}
     forms.update(color1="color", color2="color2", glow="acc_glow", glowColor="color3")
     if all(stats.get(k) is not None for k in fields) and all(
         icons.get(k) is not None for k in forms if k != "glowColor"
     ):
-        return header
+        return {**header, "icons": icons}
     try:
         user = (
             gdapi.get_user_by_name(name)

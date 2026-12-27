@@ -1399,25 +1399,70 @@ async def test_homepage_local_or_missing(monkeypatch):
     assert (await command.generate("synthetic")).startswith(b"\x89PNG")
 
 
-async def test_online_avatar_replaces_complete_save_palette(monkeypatch):
+async def test_complete_save_icons_preserved_and_incomplete_falls_back(monkeypatch):
     from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdlevelsearch.render.icons import FORMS
 
-    user = SimpleNamespace(user_name="DEMO", account_id=12, color=0, color2=15,
-                           color3=7, acc_glow=True, acc_icon=18)
+    user = SimpleNamespace(
+        user_name="DEMO",
+        account_id=12,
+        stars=100,
+        moons=10,
+        demons_count=5,
+        color=0,
+        color2=15,
+        color3=7,
+        acc_glow=True,
+        acc_icon=18,
+    )
     monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: user)
-    header = SimpleNamespace(username="demo", account_id=12,
-                             icons={"cube": 2, "color1": 50, "color2": 25})
-    icons = await command._avatar(header)
+
+    full_wire_icons = {form.key: idx + 1 for idx, form in enumerate(FORMS)}
+    full_wire_icons.update(color=19, color2=12, color3=51, glow=True)
+    complete_header = pm.HeaderModel(
+        username="demo",
+        source_kind="service",
+        profile_mode="merged",
+        stars=100,
+        moons=10,
+        demons=5,
+        stats={"stars": 100, "moons": 10, "demons": 5},
+        icons=full_wire_icons,
+        account_id=12,
+    )
+    assert command._has_complete_icons(complete_header.icons)
+    kept = command._apply_online_header(complete_header, user)
+    assert kept.icons["color1"] == 19
+    assert kept.icons["color2"] == 12
+    assert kept.icons["glowColor"] == 51
+    assert kept.icons["cube"] == 1
+    assert "color1" not in full_wire_icons
+
+    # Incomplete save icons fall back to online avatar when available.
+    partial_header = pm.HeaderModel(
+        username="demo",
+        source_kind="service",
+        profile_mode="merged",
+        stars=100,
+        moons=10,
+        demons=5,
+        stats={"stars": 100, "moons": 10, "demons": 5},
+        icons={"cube": 2, "color": 50, "color2": 25},
+        account_id=12,
+    )
+    assert not command._has_complete_icons(partial_header.icons)
+    icons = await command._avatar(partial_header)
     assert (icons["cube"], icons["color1"], icons["color2"]) == (18, 0, 15)
     assert icons["glow"] and icons["glowColor"] == 7
-    assert header.icons["color1"] == 50
+    assert partial_header.icons["color"] == 50
+
     user.account_id = 13
-    assert not await command._avatar(header)
+    assert not await command._avatar(partial_header)
     user.account_id = 12
     user.user_name = "DemoTwo"
-    assert not await command._avatar(header)
+    assert not await command._avatar(partial_header)
     monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
-    assert not await command._avatar(header)
+    assert not await command._avatar(partial_header)
 
 
 async def test_online_non_demon_split_fallback_in_profile_command(monkeypatch):

@@ -111,3 +111,46 @@ def test_apply_changes():
         model.apply_changes(result, patch)
     with pytest.raises(ValueError):
         model.apply_changes(view, dict(patch, profile="another"))
+
+
+def test_normalize_icons_wire_and_legacy_keys():
+    wire = {
+        "cube": 141,
+        "color": 19,
+        "color2": 12,
+        "color3": 51,
+        "glow": True,
+    }
+    normalized = model.normalize_icons(wire)
+    assert normalized["color1"] == 19
+    assert normalized["color2"] == 12
+    assert normalized["glowColor"] == 51
+    assert normalized["color"] == 19
+    assert normalized["color3"] == 51
+    assert "color1" not in wire and "glowColor" not in wire
+
+    # Zero is a valid color index and must not be overwritten by the wire alias.
+    legacy_zero = {"cube": 1, "color1": 0, "color": 19, "glowColor": 0, "color3": 51}
+    assert model.normalize_icons(legacy_zero)["color1"] == 0
+    assert model.normalize_icons(legacy_zero)["glowColor"] == 0
+
+    # Wire color=0 must be copied to color1=0.
+    wire_zero = {"cube": 1, "color": 0, "color2": 12, "color3": 0}
+    assert model.normalize_icons(wire_zero)["color1"] == 0
+    assert model.normalize_icons(wire_zero)["glowColor"] == 0
+
+    assert model.normalize_icons(None) == {}
+
+    summary = model.service_summary(
+        {
+            "profile": "p",
+            "schemaVersion": 1,
+            "username": "Demo",
+            "stats": {"stars": 1},
+            "icons": wire,
+            "manualHardest": None,
+        },
+        "p",
+    )
+    assert summary["icons"]["color1"] == 19
+    assert summary["icons"]["glowColor"] == 51

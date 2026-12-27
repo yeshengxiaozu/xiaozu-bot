@@ -166,3 +166,27 @@ def test_synced_profile_fills_only_missing_fields(monkeypatch):
     assert player["icons"]["cube"] == 3
     assert player["icons"]["ship"] == 6
     assert player["icons"]["color1"] == 0
+
+
+def test_synced_complete_wire_icons_skip_network(monkeypatch):
+    full_icons = {
+        form.key: idx + 1 for idx, form in enumerate(b50.FORMS)
+    }
+    full_icons.update(color=19, color2=12, color3=51, glow=True)
+    header = {
+        "username": "yeshengxiaozu",
+        "account_id": 123,
+        "stats": {"stars": 100, "moons": 20, "demons": 5},
+        "icons": full_icons,
+    }
+
+    def fail_fetch(*args, **kwargs):
+        raise AssertionError("Should not query online profile when wire icons are complete")
+
+    monkeypatch.setattr(b50.gdapi, "get_user_by_name", fail_fetch)
+    monkeypatch.setattr(b50.gdapi, "get_user_info", fail_fetch)
+    player = b50.supplement(header)
+    assert player["icons"]["color1"] == 19
+    assert player["icons"]["color2"] == 12
+    assert player["icons"]["glowColor"] == 51
+    assert player["icons"]["glow"] is True

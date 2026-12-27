@@ -13,7 +13,7 @@ from xiaozu_bot.utils.plugin_state import remaining
 
 from ..gdlevelsearch.api import gdapi
 from ..gdlevelsearch.render.icons import FORMS
-from . import b50, profile_model, profile_render, profile_source, remote
+from . import b50, profile_model, profile_render, profile_source, read_model, remote
 from .profile_model import (
     DEMON_DIFFICULTIES,
     NON_DEMON_BUCKETS,
@@ -500,8 +500,20 @@ def _online_user(header):
         return None
 
 
+def _has_complete_icons(icons) -> bool:
+    normalized = read_model.normalize_icons(icons)
+    return (
+        all(normalized.get(form.key) for form in FORMS)
+        and _non_neg_int(normalized.get("color1")) is not None
+        and _non_neg_int(normalized.get("color2")) is not None
+    )
+
+
+def _needs_online_stats(header) -> bool:
+    return any(getattr(header, field) is None for field in ("stars", "moons", "demons"))
+
+
 def _extract_icons(user):
-    # Never mix save palette indices with the public GD avatar.
     if user is None or user.color is None or user.color2 is None:
         return {}
     icons = {form.key: max(1, getattr(user, form.attr, 1) or 1) for form in FORMS}
@@ -511,7 +523,10 @@ def _extract_icons(user):
 
 
 def _apply_online_header(header, user):
-    icons = _extract_icons(user)
+    if _has_complete_icons(header.icons):
+        icons = read_model.normalize_icons(header.icons)
+    else:
+        icons = _extract_icons(user)
     if user is None:
         return replace(header, icons=icons)
     username = header.username
@@ -719,9 +734,19 @@ async def generate(
                 for entry in section.entries
                 if entry.namespace == "online"
             ]
-            images, user = await asyncio.gather(
-                b50.covers(entries), _fetch_online_user(model.header)
+            need_online = (
+                not _has_complete_icons(model.header.icons)
+                or _needs_online_stats(model.header)
+                or _needs_online_demon(model)
+                or _needs_online_non_demon(model.non_demon_split)
             )
+            if need_online:
+                images, user = await asyncio.gather(
+                    b50.covers(entries), _fetch_online_user(model.header)
+                )
+            else:
+                images = await b50.covers(entries)
+                user = None
             header = _apply_online_header(model.header, user)
             demon_split = model.demon_split
             if _needs_online_demon(model):

@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from ..gdlevelsearch.render import iconrender
 from ..gdlevelsearch.render.icons import FORMS
 from ..gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
+from . import read_model
 
 W, H = 1600, 1710
 INK = "#322963"
@@ -117,7 +118,7 @@ def card(canvas, draw, x, y, rank, entry, images):
 def player_bar(canvas, draw, player):
     draw.rounded_rectangle((194, 12, W - 194, 164), 28, "#fffcfd", "#f8d1e1", 4)
     stats = player.get("stats") or {}
-    icons = player.get("icons") or {}
+    icons = read_model.normalize_icons(player.get("icons") or {})
     ink = "#201b23"
     x = W - 222
     for key in ("demons", "moons", "stars"):

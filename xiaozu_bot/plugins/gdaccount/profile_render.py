@@ -12,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from ..gdlevelsearch.render import iconrender
 from ..gdlevelsearch.render.icons import FORMS
 from ..gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
+from . import read_model
 from .profile_model import (
     DEMON_DIFFICULTIES,
     NON_DEMON_BUCKETS,
@@ -120,7 +121,7 @@ def _header(canvas, draw, player, height):
         _label(draw, x - 68, 86, number, size, 300, INK, "rm")
         x -= 90 + ceil(_font(size, True, False).getlength(number))
     _label(draw, 65, 84, player.username or "GD Player", 54, max(160, x - 85), "white", outline=6)
-    icons = player.icons
+    icons = read_model.normalize_icons(player.icons)
     if height < 200:
         return
     for i, form in enumerate(FORMS):

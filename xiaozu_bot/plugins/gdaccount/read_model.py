@@ -1,6 +1,7 @@
 """Shared read operations for local imports and authorized service responses."""
 
 import re
+from collections.abc import Mapping
 
 OFFICIAL = {1: 14, 2: 18, 3: 20}
 SOURCE = re.compile(
@@ -37,9 +38,23 @@ def service_exclusions(view, expected_profile):
     return frozenset(result)
 
 
+def normalize_icons(icons):
+    """Copy an icons dict, filling legacy color1/glowColor aliases from wire color/color3."""
+    if not isinstance(icons, Mapping):
+        return {}
+    out = dict(icons)
+    if out.get("color1") is None and out.get("color") is not None:
+        out["color1"] = out["color"]
+    if out.get("glowColor") is None and out.get("color3") is not None:
+        out["glowColor"] = out["color3"]
+    return out
+
+
 def service_summary(view, expected_profile):
     _check_view(view, expected_profile)
-    return {k: view[k] for k in ("username", "stats", "icons", "manualHardest")}
+    result = {k: view[k] for k in ("username", "stats", "icons", "manualHardest")}
+    result["icons"] = normalize_icons(result["icons"])
+    return result
 
 
 def _status(completed, percent):
@@ -129,7 +144,7 @@ def from_query(view, expected_profile):
         "username": view["username"],
         "levels": levels,
         "stats": display.get("stats", {}),
-        "icons": display.get("icons", {}),
+        "icons": normalize_icons(display.get("icons", {})),
         "unresolved_slots": current.get("unresolvedSlots", []),
         "excluded": view["excluded"],
         "manual_hardest": view["manualHardest"],
