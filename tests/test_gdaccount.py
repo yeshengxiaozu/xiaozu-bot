@@ -109,6 +109,97 @@ def test_guardrails(monkeypatch):
         save.parse(packed())
 
 
+def test_illegal_xml_control_chars_tolerated():
+    import io
+
+    data = (
+        b"<plist><dict><k>GJA_001</k><s>Demo</s>"
+        b"<k>GJA_003</k><i>123</i><k>GS_value</k><d><k>6</k><s>1</s></d>"
+        b"<k>GLM_03</k><d><k>11</k><d><k>k1</k><i>11</i><k>k18</k><i>2</i>"
+        b"<k>k19</k><i>50</i><k>k2</k><s>Bad\x0bName&#26;&#x1a;&#0;&#38;\x0c\x1b\xef\xbf\xbe</s>"
+        b"</d></d></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(data)).translate(save.XOR)
+    profile = save.parse(raw)
+    assert profile["account"]["username"] == "Demo"
+    assert profile["levels"]["online:11"]["normal_percent"] == 50
+
+    # Verify numeric reference split across read() boundaries never causes EOF or ParseError.
+    bounded = save._BoundedXML(io.BytesIO(b"<a>&#26;&amp;&#38;</a>"))
+    pieces = []
+    while part := bounded.read(3):
+        pieces.append(part)
+    assert b"".join(pieces).decode("utf-8") == "<a>\ufffd&amp;&#38;</a>"
+
+
+def test_parse_error_summary_masks_content_and_redacts_gja(monkeypatch, tmp_path):
+    cache_dir = tmp_path / "failed_imports"
+    monkeypatch.setattr(network, "FAILED_IMPORTS_DIR", cache_dir)
+    bad = (
+        b'<?xml version="1.0"?>\n'
+        b"<plist><dict><k>k2</k><s>SecretTitle & Boom</s></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(bad)).translate(save.XOR)
+    col = bad.splitlines()[1].index(b"&")
+    summary = save.parse_error_summary(raw, 2, col)
+    assert summary is not None
+    assert "SecretTitle" not in summary
+    assert "Boom" not in summary
+    assert "[&]" in summary
+    assert summary.startswith("key=k2 window=")
+
+    gja_bad = (
+        b'<?xml version="1.0"?>\n'
+        b"<plist><dict><k>GJA_002</k><s>Pass&Word123</s></dict></plist>"
+    )
+    gja_raw = base64.urlsafe_b64encode(gzip.compress(gja_bad)).translate(save.XOR)
+    gja_col = gja_bad.splitlines()[1].index(b"&")
+    assert (
+        save.parse_error_summary(gja_raw, 2, gja_col)
+        == "key=GJA_002 window=redacted"
+    )
+
+    monkeypatch.setattr(network, "request", lambda *a, **kw: raw)
+    with pytest.raises(Exception) as exc_info:
+        network.download("https://grouptalk.c2c.qq.com/file")
+    exc = exc_info.value
+    assert isinstance(exc._gdaccount_parse_code, int)
+    assert "SecretTitle" not in exc._gdaccount_parse_shape
+    assert "&[_]" in exc._gdaccount_parse_shape
+    cached = cache_dir / exc._gdaccount_failed_file
+    assert cached.read_bytes() == raw
+    assert "SecretTitle" not in cached.name
+
+
+def test_failed_import_cache_prunes_old_and_excess(monkeypatch, tmp_path):
+    import os
+    import time
+
+    cache_dir = tmp_path / "failed_imports"
+    cache_dir.mkdir()
+    monkeypatch.setattr(network, "FAILED_IMPORTS_DIR", cache_dir)
+    monkeypatch.setattr(network, "FAILED_IMPORTS_MAX", 2)
+    monkeypatch.setattr(network, "FAILED_IMPORTS_TTL_SECONDS", 60)
+
+    expired = cache_dir / "expired.dat"
+    expired.write_bytes(b"old")
+    stale_time = time.time() - 120
+    os.utime(expired, (stale_time, stale_time))
+
+    names = []
+    for idx in range(3):
+        name = network._cache_failed_import(f"payload-{idx}".encode())
+        assert name is not None
+        names.append(name)
+        stamp = time.time() - (3 - idx)
+        os.utime(cache_dir / name, (stamp, stamp))
+    # Re-prune after explicit mtimes so ordering is deterministic on fast disks.
+    network._prune_failed_imports(cache_dir, time.time())
+    remaining = sorted(p.name for p in cache_dir.glob("*.dat"))
+    assert not expired.exists()
+    assert remaining == sorted(names[-2:])
+
+
 def test_random(monkeypatch):
     query = rnd.parse_args("-u 15 20 7 -d extreme")
     assert query.uncompleted and not rnd.parse_args("15").uncompleted

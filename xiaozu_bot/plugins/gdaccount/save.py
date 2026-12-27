@@ -12,6 +12,30 @@ from defusedxml import ElementTree
 # Generous caps sized for a 16 GB host: raw decode peaks ~3-4x MAX_FILE, while XML is streamed.
 MAX_FILE = 128 << 20
 MAX_XML = 1 << 30
+# XML 1.0 forbids C0 controls (except tab/LF/CR) and noncharacters U+FFFE/U+FFFF.
+_ILLEGAL_XML_CHARS = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_INVALID_NUM_REF = re.compile(r"&#(x[0-9a-fA-F]+|[0-9]+);")
+# Hold back an incomplete numeric reference across read() boundaries.
+_TRAILING_NUM_REF = re.compile(r"&(?:#(?:x[0-9a-fA-F]{0,8}|[0-9]{0,10})?)?$")
+
+
+def _replace_invalid_num_ref(match):
+    token = match.group(1)
+    try:
+        cp = int(token[1:], 16) if token.startswith(("x", "X")) else int(token, 10)
+    except ValueError:
+        return "\ufffd"
+    if (
+        cp in (0x09, 0x0A, 0x0D)
+        or 0x20 <= cp <= 0xD7FF
+        or 0xE000 <= cp <= 0xFFFD
+        or 0x10000 <= cp <= 0x10FFFF
+    ):
+        return match.group(0)
+    return "\ufffd"
+_XML_SYNTAX_CHARS = frozenset('<>/&;="\'\x09\x0a\x0d#?!')
+_KEY_TAG = re.compile(r"<(?:k|key)>([A-Za-z0-9_]{1,32})</(?:k|key)>")
+_SAFE_DEBUG_KEY = re.compile(r"k[0-9]{1,3}|[A-Za-z]+_[0-9]{1,3}")
 STATS = {
     "stars": "6",
     "moons": "28",
@@ -46,14 +70,28 @@ class _BoundedXML:
         self.stream = stream
         self.remaining = MAX_XML
         self.decoder = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+        self.tail = ""
 
     def read(self, size):
-        chunk = self.stream.read(min(size, self.remaining + 1))
-        self.remaining -= len(chunk)
-        if self.remaining < 0 or b"\0" in chunk:
-            raise ValueError("Invalid XML size or encoding")
-        text = self.decoder.decode(chunk, final=not chunk)
-        return text.encode("utf-8")
+        while True:
+            chunk = self.stream.read(min(size, self.remaining + 1))
+            self.remaining -= len(chunk)
+            if self.remaining < 0 or b"\0" in chunk:
+                raise ValueError("Invalid XML size or encoding")
+            final = not chunk
+            text = self.tail + self.decoder.decode(chunk, final=final)
+            self.tail = ""
+            if not final:
+                trailing = _TRAILING_NUM_REF.search(text)
+                if trailing:
+                    self.tail = trailing.group(0)
+                    text = text[: trailing.start()]
+            if not text and not final:
+                continue
+            text = _ILLEGAL_XML_CHARS.sub("\ufffd", text)
+            if "&#" in text:
+                text = _INVALID_NUM_REF.sub(_replace_invalid_num_ref, text)
+            return text.encode("utf-8")
 
 
 def _value(node):
@@ -128,6 +166,102 @@ def _entries(stream):
         node.clear()
     if not root_seen or section is not None:
         raise ValueError("Invalid plist")
+
+
+def _mask_xml_char(ch):
+    if ch in _XML_SYNTAX_CHARS:
+        return {"\t": "\\t", "\n": "\\n", "\r": "\\r"}.get(ch, ch)
+    if ch == " ":
+        return "_"
+    code = ord(ch)
+    if code < 0x20 or code >= 0x7F:
+        return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
+    if "0" <= ch <= "9":
+        return "0"
+    if ch.isalpha():
+        return "a"
+    return ch
+
+
+def parse_error_summary(raw, line, col, radius=16):
+    """Return a masked structural window around an XML ParseError position.
+
+    Never returns raw user text or credential fields; masks letters/digits and
+    withholds the window entirely when the preceding key looks like an account field.
+    """
+    if (
+        not raw
+        or len(raw) > MAX_FILE
+        or type(line) is not int
+        or type(col) is not int
+        or line < 1
+        or col < 0
+    ):
+        return None
+    try:
+        encoded = raw.rstrip(b"\0").translate(XOR).rstrip(b"=\0\r\n")
+        packed = base64.b64decode(
+            encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True
+        )
+        with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream:
+            bounded = _BoundedXML(stream)
+            cur_line = 1
+            cur_col = 0
+            recent = ""
+            start_col = max(0, col - radius)
+            end_col = col + radius + 1
+            window = []
+            while cur_line <= line and cur_col < end_col:
+                chunk = bounded.read(65536)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", errors="replace")
+                pos = 0
+                if cur_line < line:
+                    while cur_line < line:
+                        nl = text.find("\n", pos)
+                        if nl == -1:
+                            recent = (recent + text[pos:])[-2048:]
+                            pos = len(text)
+                            break
+                        recent = (recent + text[pos : nl + 1])[-2048:]
+                        pos = nl + 1
+                        cur_line += 1
+                        cur_col = 0
+                if cur_line == line and pos < len(text):
+                    seg = text[pos:]
+                    nl = seg.find("\n")
+                    if nl != -1:
+                        seg = seg[: nl + 1]
+                    seg_start = cur_col
+                    seg_end = cur_col + len(seg)
+                    if seg_end > start_col and seg_start < end_col:
+                        lo = max(0, start_col - seg_start)
+                        hi = min(len(seg), end_col - seg_start)
+                        window.append(seg[lo:hi])
+                    # Track keys up to the error column so short values right after
+                    # a sensitive key (e.g. GJA_002) are still recognized and redacted.
+                    prefix_end = max(0, min(len(seg), col - seg_start))
+                    recent = (recent + seg[:prefix_end])[-2048:]
+                    cur_col = seg_end
+            keys = _KEY_TAG.findall(recent)
+            last_key = keys[-1] if keys else None
+            if last_key and last_key.startswith("GJA_"):
+                return f"key={last_key} window=redacted"
+            key_label = (
+                last_key if last_key and _SAFE_DEBUG_KEY.fullmatch(last_key) else "?"
+            )
+            joined = "".join(window)
+            caret = col - start_col
+            masked = []
+            for idx, ch in enumerate(joined):
+                token = _mask_xml_char(ch)
+                masked.append(f"[{token}]" if idx == caret else token)
+            if caret >= len(joined):
+                masked.append("[EOF]")
+            return f"key={key_label} window={''.join(masked)}"
+    except Exception:
+        return None
 
 
 def decode(raw):

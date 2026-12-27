@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from xml.parsers.expat import errors as expat_errors
 
 from nonebot import logger, on_command, on_message
 from nonebot.internal.adapter import Bot, Event, Message
@@ -145,7 +146,8 @@ async def handle_gdimport(bot: Bot, event: Event):
         return
     begin(session_key(bot, event), "consent")
     await gdimport.finish(
-        NOTICE + "原文件不落盘，不提取登录凭据。回复「同意」开始，或「取消」。"
+        NOTICE
+        + "正常导入原文件不落盘；若解析失败，仅私密暂存原文件最多 24 小时（上限 3 份）供排查，不提取登录凭据。回复「同意」开始，或「取消」。"
     )
 
 
@@ -375,10 +377,20 @@ def _log_import_failure(session, exc):
     for name, attr in (
         ("parse_line", "_gdaccount_parse_line"),
         ("parse_col", "_gdaccount_parse_col"),
+        ("parse_code", "_gdaccount_parse_code"),
     ):
         position = getattr(exc, attr, None)
         if isinstance(position, int) and position >= 0:
             fields.append(f"{name}={position}")
+    parse_code = getattr(exc, "_gdaccount_parse_code", None)
+    if isinstance(parse_code, int) and parse_code in expat_errors.messages:
+        fields.append(f"parse_msg={expat_errors.messages[parse_code]!r}")
+    parse_shape = getattr(exc, "_gdaccount_parse_shape", None)
+    if isinstance(parse_shape, str):
+        fields.append(f"parse_shape={parse_shape!r}")
+    failed_file = getattr(exc, "_gdaccount_failed_file", None)
+    if isinstance(failed_file, str):
+        fields.append(f"failed_file={failed_file}")
     levels = session.profile.get("levels") if session.profile else None
     if isinstance(levels, dict):
         fields.append(f"levels={len(levels)}")

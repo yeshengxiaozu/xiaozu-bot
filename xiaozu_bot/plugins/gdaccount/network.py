@@ -1,15 +1,84 @@
 """Read-only account transport. Never log request or response data."""
 
+import os
 import time
+import uuid
+from contextlib import suppress
+from datetime import datetime, timezone
 from http.client import HTTPSConnection
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+from defusedxml import ElementTree
 from nonebot import logger
 
-from .save import MAX_FILE, parse
+from .save import MAX_FILE, parse, parse_error_summary
 
 DATABASE = "https://www.boomlings.com/database"
 DOWNLOAD_DEADLINE = 180
+FAILED_IMPORTS_DIR = Path(__file__).resolve().parent / "data" / "failed_imports"
+FAILED_IMPORTS_MAX = 3
+FAILED_IMPORTS_TTL_SECONDS = 24 * 3600
+
+
+def _prune_failed_imports(directory: Path, now: float) -> None:
+    entries = []
+    try:
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                if entry.name.startswith(".") or not entry.name.endswith(".dat"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if now - mtime > FAILED_IMPORTS_TTL_SECONDS:
+                    with suppress(OSError):
+                        Path(entry.path).unlink()
+                else:
+                    entries.append((mtime, Path(entry.path)))
+    except OSError:
+        return
+    if len(entries) <= FAILED_IMPORTS_MAX:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _, path in entries[:-FAILED_IMPORTS_MAX]:
+        with suppress(OSError):
+            path.unlink()
+
+
+def _cache_failed_import(raw: bytes) -> str | None:
+    """Persist a failed raw save temporarily with owner-only permissions.
+
+    Used so users do not need to re-upload during parser debugging. Filenames
+    are opaque (timestamp + random hex) to avoid storing user identifiers.
+    """
+    try:
+        FAILED_IMPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        with suppress(OSError):
+            FAILED_IMPORTS_DIR.chmod(0o700)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        name = f"{stamp}-{uuid.uuid4().hex[:8]}.dat"
+        target = FAILED_IMPORTS_DIR / name
+        tmp = FAILED_IMPORTS_DIR / f".{name}.{os.getpid()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+            os.replace(tmp, target)
+            with suppress(OSError):
+                target.chmod(0o600)
+        finally:
+            if tmp.exists():
+                with suppress(OSError):
+                    tmp.unlink()
+        _prune_failed_imports(FAILED_IMPORTS_DIR, time.time())
+        return name
+    except OSError as exc:
+        logger.warning(f"[gdaccount] failed import cache write error={type(exc).__name__}")
+        return None
 
 
 def request(url, form=None, limit=4096, deadline_seconds=45):
@@ -73,6 +142,20 @@ def download(url):
         if isinstance(position, tuple) and len(position) == 2:
             exc._gdaccount_parse_line = position[0]
             exc._gdaccount_parse_col = position[1]
+        code = getattr(exc, "code", None)
+        if type(code) is int:
+            exc._gdaccount_parse_code = code
+        if (
+            isinstance(exc, ElementTree.ParseError)
+            and isinstance(position, tuple)
+            and len(position) == 2
+        ):
+            shape = parse_error_summary(raw, position[0], position[1])
+            if shape:
+                exc._gdaccount_parse_shape = shape
+        failed_file = _cache_failed_import(raw)
+        if failed_file:
+            exc._gdaccount_failed_file = failed_file
         raise
     parse_s = time.monotonic() - parse_started
     logger.info(
