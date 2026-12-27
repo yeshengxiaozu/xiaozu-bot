@@ -1,0 +1,133 @@
+from io import BytesIO
+from types import SimpleNamespace
+
+import pytest
+from PIL import Image
+
+from xiaozu_bot.plugins import gdaccount
+from xiaozu_bot.plugins.gdaccount import b50
+
+
+@pytest.fixture
+def charts(monkeypatch):
+    rows, ranks, two_player_aredl, two_player_gddl = {}, {}, set(), set()
+    monkeypatch.setattr(b50.gddl_store, "get_by_id", rows.get)
+    monkeypatch.setattr(b50.gddl_store, "fetched_at", "test")
+    monkeypatch.setattr(
+        b50.gddl_store, "is_two_player", lambda k: k in two_player_gddl
+    )
+    monkeypatch.setattr(
+        b50.Aredl,
+        "getrankpair",
+        lambda k: (
+            ranks.get(k),
+            SimpleNamespace(name="2P") if k in two_player_aredl else None,
+        ),
+    )
+    monkeypatch.setattr(b50.Aredl, "getmaxposition", lambda: 100)
+    return rows, ranks
+
+
+def test_b50_excludes_two_player_levels(monkeypatch):
+    rows = {
+        1: {"name": "BothAredl", "difficulty": "Extreme", "rating": 36},
+        2: {"name": "Gddl2pExtreme", "difficulty": "Extreme", "rating": 30},
+        3: {"name": "Gddl2pInsane", "difficulty": "Insane", "rating": 18},
+        4: {"name": "Gddl2pUnrated", "difficulty": "Hard", "rating": None},
+        5: {"name": "SoloMain", "difficulty": "Extreme", "rating": 25},
+        6: {"name": "SoloInsane", "difficulty": "Insane", "rating": 16},
+        7: {"name": "SoloUnrated", "difficulty": "Easy", "rating": None},
+    }
+    ranks = {
+        1: SimpleNamespace(name="BothAredl", position=85, status="MainList"),
+        5: SimpleNamespace(name="SoloMain", position=200, status="MainList"),
+    }
+    aredl_2p = {1}
+    gddl_2p = {2, 3, 4}
+    monkeypatch.setattr(b50.gddl_store, "get_by_id", rows.get)
+    monkeypatch.setattr(b50.gddl_store, "fetched_at", "test")
+    monkeypatch.setattr(b50.gddl_store, "is_two_player", lambda k: k in gddl_2p)
+    monkeypatch.setattr(
+        b50.Aredl,
+        "getrankpair",
+        lambda k: (
+            ranks.get(k),
+            SimpleNamespace(name="2P") if k in aredl_2p else None,
+        ),
+    )
+    monkeypatch.setattr(b50.Aredl, "getmaxposition", lambda: 1000)
+
+    old, new, skipped = b50.select(set(rows))
+    assert [e.level_id for e in old] == [5, 6]
+    assert not new
+    assert skipped == 1
+
+
+def test_b50_limits_and_boundary(charts):
+    rows, _ = charts
+    start = b50.FIRST_22
+    for k in range(start - 40, start + 20):
+        rows[k] = {"name": "Test", "difficulty": "Easy", "rating": 2}
+    old, new, skipped = b50.select(set(rows) | {0, -4, None, "---"})
+    assert [e.level_id for e in old] == list(range(start - 40, start - 5))
+    assert [e.level_id for e in new] == list(range(start, start + 15))
+    assert skipped == 0
+    old, new, _ = b50.select({start - 1, *range(start, start + 20)})
+    assert len(old) == 1 and len(new) == 15
+
+
+def test_b50_solo_then_unlisted_extremes_then_tiers(charts):
+    rows, ranks = charts
+    for k, tier in enumerate([3, 14, 19, 10, None, 34], 1):
+        rows[k] = {
+            "name": "Test",
+            "difficulty": "Extreme" if k >= 4 else "Hard",
+            "rating": tier,
+        }
+    for k, rank in [(6, 9), (7, 2)]:
+        ranks[k] = SimpleNamespace(name="EX", position=rank, status="MainList")
+    old, new, skipped = b50.select(frozenset(range(1, 9)))
+    assert [e.level_id for e in old] == [7, 6, 4, 3, 2, 1]
+    assert not new and skipped == 1
+
+
+async def test_b50_group_image(monkeypatch, charts):
+    rows, _ = charts
+    rows[1] = {"name": "Clubstep", "difficulty": "Easy", "rating": 2.8}
+    rows[2] = {"name": "Theory" * 12, "difficulty": "Easy", "rating": 3}
+    sent = []
+
+    async def fetch(k):
+        if k == 1:
+            raise OSError
+        return b"bad image"
+
+    async def send(bot, event, image):
+        sent.append((bot, event, image))
+
+    monkeypatch.setattr(b50.thumbnail, "fetch_thumbnail", fetch)
+    monkeypatch.setattr(gdaccount, "owner", lambda bot, event: "test")
+    local = {
+        "account": {"username": "Demo"},
+        "stats": {"stars": 0},
+        "levels": {
+            "official:14": {"completed": True},
+            "official:18": {"completed": True},
+        },
+    }
+    monkeypatch.setattr(
+        b50.store,
+        "profiles",
+        SimpleNamespace(read_only=False, lookup=lambda key: local),
+    )
+    monkeypatch.setattr(
+        b50.gdapi, "get_user_by_name", lambda name: SimpleNamespace(acc_bird=4, moons=5)
+    )
+    monkeypatch.setattr(gdaccount, "send_image", send)
+    await gdaccount.handle_gdb50("bot", "group")
+    assert sent[0][:2] == ("bot", "group")
+    with Image.open(BytesIO(sent[0][2])) as image:
+        assert image.size == (1600, 1710)
+        image.load()
+    assert isinstance(await b50.generate(set(), {}), str)
+    assert isinstance(await b50.generate({999}, {}), str)

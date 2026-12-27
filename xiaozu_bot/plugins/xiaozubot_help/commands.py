@@ -89,6 +89,7 @@ COMMANDS: dict[str, Cmd] = {
     "gdimport": Cmd("*gdimport", "私聊导入 GD 存档", "QQ 好友私聊，阅读说明并同意后再发送 Windows 存档。", "gd"),
     "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看导入时间、统计及公开对账结果。", "gd"),
     "gdlogout": Cmd("*gdlogout", "删除个人档案", "私聊确认后删除个人进度档案。", "gd"),
+    "gdb50": Cmd("*gdb50", "Demon 娱乐成绩单", "按 AREDL 名次和 GDDL Tier 取本人通关的旧版 35 关和 2.2 起 15 关。版本按 ID 估算，群内可见昵称和成绩。", "gd"),
     "gduser": Cmd(
         usage="*gduser 用户名",
         summary="查 GD 玩家资料",

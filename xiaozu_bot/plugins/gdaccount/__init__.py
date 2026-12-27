@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from xiaozu_bot.utils.adapter_compat import (
     QQC2CMessageCreateEvent,
     is_group_event,
+    send_image,
 )
 from xiaozu_bot.utils.qq_ingress import (
     FILE_MARKER,
@@ -33,13 +34,14 @@ class Config(BaseModel):
 __plugin_meta__ = PluginMetadata(
     name="GD 个人档案",
     description="私聊管理个人存档",
-    usage="*gdimport / *gdaccinfo / *gdlogout",
+    usage="*gdimport / *gdaccinfo / *gdlogout / *gdb50",
     config=Config,
 )
 
 gdimport = on_command("gdimport", force_whitespace=True, block=True)
 gdaccinfo = on_command("gdaccinfo", force_whitespace=True, block=True)
 gdlogout = on_command("gdlogout", force_whitespace=True, block=True)
+gdb50 = on_command("gdb50", force_whitespace=True, block=True)
 
 register_sensitive_upload_rule(
     exact_filenames=("CCGameManager.dat",),
@@ -121,6 +123,24 @@ def status(bot, event, level_id):
 
 def exclusions(bot, event):
     return store.exclusions(owner(bot, event))
+
+
+@gdb50.handle()
+async def handle_gdb50(bot: Bot, event: Event):
+    from . import b50
+
+    data = await asyncio.to_thread(b50.profile, owner(bot, event))
+    if isinstance(data, str):
+        await gdb50.finish(data)
+        return
+    if data is None:
+        await gdb50.finish("当前档案不可用。请私聊 *gdimport 导入。")
+        return
+    result = await b50.generate(*data)
+    if isinstance(result, str):
+        await gdb50.finish(result)
+        return
+    await send_image(bot, event, result)
 
 
 @dataclass(eq=False, repr=False)
