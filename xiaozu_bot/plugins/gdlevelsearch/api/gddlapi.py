@@ -685,6 +685,56 @@ class Gddl:
         return payload
 
     @staticmethod
+    def _search_two_player_online(
+        page: int = 0,
+        limit: int = 25,
+        sort: str = "ID",
+        sort_direction: str = "asc",
+        *,
+        scan: bool = False,
+    ) -> dict[str, Any] | None:
+        """Fetch raw GDDL v4 rows filtered to two-player variants.
+
+        Keeps raw rows because normalize_api_rows() drops mode="two_player"
+        entries to preserve the shared gddl_levels.json schema.
+        """
+        url = "https://gdladder.com/api/levels"
+        params: dict[str, Any] = {
+            "page": max(0, page),
+            "limit": limit,
+            "sort": sort,
+            "sortDirection": sort_direction,
+            "twoPlayer": "two_player",
+        }
+        try:
+            response = http_request(
+                "GET",
+                url,
+                headers=_headers(),
+                params=params,
+                timeout=GDDL_TIMEOUT,
+                policy=RetryPolicy(attempts=1, retry_statuses=frozenset()) if scan else GDDL_RETRY_POLICY,
+                allow_retry=True,
+            )
+            if scan and response.status_code == 429:
+                raise gddl_store.ScanRateLimit(response.headers.get("Retry-After"))
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning(f"[gddl] 2P 搜索失败: {e}")
+            return None
+        if response.status_code != HTTP_OK:
+            logger.warning(f"[gddl] 2P 搜索接口返回 {response.status_code}，参数 {params}")
+            return None
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            logger.warning("[gddl] 2P 搜索接口返回了无法解析的 JSON")
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            logger.warning("[gddl] 2P 搜索接口返回了无效的 payload")
+            return None
+        return payload
+
+    @staticmethod
     def searchlevels(
         page: int = 0,
         limit: int = 1,

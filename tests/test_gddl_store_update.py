@@ -711,3 +711,104 @@ def test_snapshot_streak_and_shrink_guard(tmp_path, monkeypatch):
     del result.levels[1:]
     assert not gddl_store.refresh(path, False)
     assert path.read_bytes() == before
+
+
+def test_fetch_two_player_ids_validates_mode_and_requires_all_pages(monkeypatch):
+    monkeypatch.setattr(gddl_store, "FETCH_INTERVAL", 0)
+    monkeypatch.setattr(gddl_store.time, "sleep", lambda _seconds: None)
+    calls = []
+
+    def fake_two_player(page=0, **kwargs):
+        calls.append((page, kwargs))
+        if page == 0:
+            return {
+                "total": 26,
+                "data": [
+                    {"levelId": 62556400, "mode": "two_player"},
+                    {"levelId": 23298409, "mode": "two_player"},
+                ],
+            }
+        return {"total": 26, "data": [{"levelId": 23298409, "mode": "two_player"}]}
+
+    monkeypatch.setattr(
+        gddlapi.Gddl, "_search_two_player_online", staticmethod(fake_two_player)
+    )
+    ids, stamp = gddl_store.fetch_two_player_ids()
+    assert ids == [23298409, 62556400]
+    assert isinstance(stamp, str)
+    assert [page for page, _ in calls] == [0, 1]
+
+    # If upstream ignores the filter and returns solo rows, reject the scan.
+    monkeypatch.setattr(
+        gddlapi.Gddl,
+        "_search_two_player_online",
+        staticmethod(
+            lambda page=0, **_: {"total": 1, "data": [{"levelId": 1, "mode": "solo"}]}
+        ),
+    )
+    assert gddl_store.fetch_two_player_ids() is None
+
+    # A missing later page must abort instead of publishing a partial list.
+    monkeypatch.setattr(
+        gddlapi.Gddl,
+        "_search_two_player_online",
+        staticmethod(
+            lambda page=0, **_: (
+                {"total": 26, "data": [{"levelId": 10, "mode": "two_player"}]}
+                if page == 0
+                else None
+            )
+        ),
+    )
+    assert gddl_store.fetch_two_player_ids() is None
+
+
+def test_refresh_and_reload_two_player_ids(tmp_path, monkeypatch):
+    path = tmp_path / "gddl_two_player_ids.json"
+    saved_ids = set(gddl_store._two_player_ids)
+    saved_stamp = gddl_store.two_player_fetched_at
+    try:
+        path.write_text(
+            json.dumps({"fetchedAt": "old", "total": 4, "levelIds": [1, 2, 3, 4]}),
+            encoding="utf-8",
+        )
+        # Shrink guard refuses a list smaller than half the previous count.
+        monkeypatch.setattr(
+            gddl_store, "fetch_two_player_ids", lambda: ([1], "too-small")
+        )
+        assert not gddl_store.refresh_two_player_ids(path, reload_after=False)
+        assert json.loads(path.read_text(encoding="utf-8"))["levelIds"] == [1, 2, 3, 4]
+
+        monkeypatch.setattr(
+            gddl_store, "fetch_two_player_ids", lambda: ([10, 20, 30], "fresh")
+        )
+        assert gddl_store.refresh_two_player_ids(path, reload_after=False)
+        gddl_store.reload_two_player_ids(path)
+        assert gddl_store.is_two_player(10)
+        assert gddl_store.is_two_player("20")
+        assert not gddl_store.is_two_player(1)
+        assert not gddl_store.is_two_player(True)
+        assert gddl_store.two_player_fetched_at == "fresh"
+    finally:
+        gddl_store._two_player_ids.clear()
+        gddl_store._two_player_ids.update(saved_ids)
+        gddl_store.two_player_fetched_at = saved_stamp
+
+
+def test_refresh_default_path_updates_sidecar_best_effort(tmp_path, monkeypatch):
+    main_path = tmp_path / "gddl_levels.json"
+    monkeypatch.setattr(gddl_store, "DATA_FILE", main_path)
+    monkeypatch.setattr(
+        gddl_store,
+        "fetch_all_levels",
+        lambda: gddl_store.FetchResult([{"id": 1}, {"id": 2}], [], "now"),
+    )
+    called = []
+
+    def fake_sidecar(reload_after=True):
+        called.append(reload_after)
+        return False
+
+    monkeypatch.setattr(gddl_store, "refresh_two_player_ids", fake_sidecar)
+    assert gddl_store.refresh(reload_after=False) is True
+    assert called == [False]

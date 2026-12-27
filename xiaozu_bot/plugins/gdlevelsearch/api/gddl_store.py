@@ -18,9 +18,11 @@ from nonebot import logger
 from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from ..paths import DATA_DIR
-from .gddl_fields import is_two_player_row, normalize_snapshot_row
+from .gddl_fields import api_level_id, is_two_player_row, normalize_snapshot_row
 
 DATA_FILE = DATA_DIR / "gddl_levels.json"
+# Separate sidecar keeps gddl_levels.json unchanged for downstream readers.
+TWO_PLAYER_DATA_FILE = DATA_DIR / "gddl_two_player_ids.json"
 
 PAGE_SIZE = 25
 FETCH_INTERVAL = 1.25
@@ -35,7 +37,9 @@ PARTIAL_ERROR_THRESHOLD = 10
 levels: list[dict[str, Any]] = []
 by_id: dict[int, dict[str, Any]] = {}
 _by_name: dict[str, list[dict[str, Any]]] = {}
+_two_player_ids: set[int] = set()
 fetched_at: str | None = None
+two_player_fetched_at: str | None = None
 
 # Readers run on search/render worker threads while the updater reloads the
 # snapshot on its own thread. Rebuilding "clear then refill" in place would let
@@ -65,6 +69,49 @@ def get_by_id(level_id: str | int) -> dict[str, Any] | None:
 def get_by_name(name: str) -> list[dict[str, Any]]:
     with _lock:
         return list(_by_name.get(name.strip().lower(), ()))
+
+
+def is_two_player(level_id: str | int) -> bool:
+    """Return whether the local GDDL 2P sidecar lists this game level id."""
+    if isinstance(level_id, bool):
+        return False
+    try:
+        key = int(level_id)
+    except (TypeError, ValueError):
+        return False
+    if key <= 0:
+        return False
+    with _lock:
+        return key in _two_player_ids
+
+
+def _parse_two_player_id_list(raw: Any) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    return sorted({item for item in raw if type(item) is int and item > 0})
+
+
+def reload_two_player_ids(path: Path | None = None) -> None:
+    """Load the GDDL two-player game ID sidecar into memory."""
+    global two_player_fetched_at
+    if path is None:
+        path = TWO_PLAYER_DATA_FILE
+    try:
+        with path.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        logger.info(f"[gddl_store] no usable 2P snapshot at {path}")
+        return
+    if not isinstance(payload, dict) or not isinstance(payload.get("levelIds"), list):
+        logger.warning(f"[gddl_store] malformed 2P snapshot at {path}")
+        return
+    ids = _parse_two_player_id_list(payload["levelIds"])
+    stamp = payload.get("fetchedAt")
+    with _lock:
+        _two_player_ids.clear()
+        _two_player_ids.update(ids)
+        two_player_fetched_at = stamp if isinstance(stamp, str) else None
+    logger.info(f"[gddl_store] loaded {len(ids)} 2P level ids ({two_player_fetched_at})")
 
 
 def _number(value: Any) -> float | None:
@@ -238,6 +285,7 @@ def _rebuild_indexes(
 
 def reload(path: Path | None = None) -> None:
     """Load a usable local snapshot and rebuild its in-memory indexes."""
+    load_sidecar = path is None
     if path is None:
         path = DATA_FILE
     try:
@@ -245,9 +293,13 @@ def reload(path: Path | None = None) -> None:
             payload = json.load(handle)
     except (OSError, ValueError):
         logger.info(f"[gddl_store] no usable snapshot at {path}")
+        if load_sidecar:
+            reload_two_player_ids()
         return
     new_levels = payload.get("levels") if isinstance(payload, dict) else None
     if not isinstance(new_levels, list) or not new_levels:
+        if load_sidecar:
+            reload_two_player_ids()
         return
     usable_levels = []
     for level in new_levels:
@@ -255,6 +307,8 @@ def reload(path: Path | None = None) -> None:
         if row is not None and _valid_id(row):
             usable_levels.append(row)
     if not usable_levels:
+        if load_sidecar:
+            reload_two_player_ids()
         return
     _rebuild_indexes(
         usable_levels, payload.get("fetchedAt"), normalized=True
@@ -262,6 +316,8 @@ def reload(path: Path | None = None) -> None:
     with _lock:
         count, stamp = len(levels), fetched_at
     logger.info(f"[gddl_store] loaded {count} levels ({stamp})")
+    if load_sidecar:
+        reload_two_player_ids()
 
 
 def _merge_old_data_for_failed_pages(
@@ -486,7 +542,138 @@ def fetch_all_levels() -> FetchResult | None:
     )
 
 
+def _valid_two_player_page(payload: dict[str, Any], number: int) -> bool:
+    if number == 0:
+        total = payload.get("total")
+        if type(total) is not int or total <= 0:
+            return False
+    rows = payload.get("data")
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        # Reject solo rows so an ignored query filter can never pollute the list.
+        if not is_two_player_row(row):
+            return False
+        try:
+            api_level_id(row)
+        except (KeyError, ValueError):
+            return False
+    return True
+
+
+def fetch_two_player_ids() -> tuple[list[int], str] | None:
+    """Fetch every GDDL v4 two-player game level id. Requires all pages."""
+    from .gddlapi import Gddl
+
+    gate = _ScanGate()
+
+    def fetch_with_retry(number: int) -> dict[str, Any] | None:
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            if not gate.acquire():
+                return None
+            try:
+                payload = Gddl._search_two_player_online(
+                    page=number,
+                    limit=PAGE_SIZE,
+                    sort="ID",
+                    sort_direction="asc",
+                    scan=True,
+                )
+            except ScanRateLimit as exc:
+                delay = max(exc.delay, RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
+                gate.defer(delay)
+                logger.warning(f"[gddl_store] 2P 429 page={number} cooldown={delay:.1f}s")
+                continue
+            if payload and _valid_two_player_page(payload, number):
+                return payload
+            if attempt < len(RETRY_DELAYS):
+                time.sleep(RETRY_DELAYS[attempt])
+        return None
+
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
+        first = executor.submit(fetch_with_retry, 0).result()
+        if not first or not first.get("data"):
+            logger.warning("[gddl_store] 2P first page was empty or invalid; abandoning scan")
+            return None
+        total = int(first["total"])
+        pages = max(1, -(-total // PAGE_SIZE))
+        seen: set[int] = set()
+        for row in first["data"]:
+            level_id = api_level_id(row)
+            if level_id > 0:
+                seen.add(level_id)
+
+        for batch_start in range(1, pages, FETCH_WORKERS):
+            batch = range(batch_start, min(batch_start + FETCH_WORKERS, pages))
+            futures = {
+                executor.submit(fetch_with_retry, number): number for number in batch
+            }
+            for future in as_completed(futures):
+                number = futures[future]
+                payload = future.result()
+                if gate.aborted:
+                    logger.warning("[gddl_store] 2P Retry-After exceeds scan budget")
+                    return None
+                if payload is None:
+                    logger.warning(
+                        f"[gddl_store] 2P page {number} failed; keeping old 2P snapshot"
+                    )
+                    return None
+                for row in payload["data"]:
+                    level_id = api_level_id(row)
+                    if level_id > 0:
+                        seen.add(level_id)
+
+    logger.info(
+        f"[gddl_store] 2P scan pages={pages} attempts={gate.requests} "
+        f"rate_limits={gate.rate_limits} ids={len(seen)}"
+    )
+    if not seen:
+        return None
+    return sorted(seen), datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def refresh_two_player_ids(
+    path: Path | None = None, reload_after: bool = True
+) -> bool:
+    """Refresh the GDDL two-player game ID sidecar atomically."""
+    global two_player_fetched_at
+    if path is None:
+        path = TWO_PLAYER_DATA_FILE
+    result = fetch_two_player_ids()
+    if result is None:
+        return False
+    ids, stamp = result
+    try:
+        previous = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = None
+    old_count = (
+        len(_parse_two_player_id_list(previous.get("levelIds")))
+        if isinstance(previous, dict)
+        else 0
+    )
+    if not ids or len(ids) * 2 < old_count:
+        logger.warning(
+            f"[gddl_store] unsafe 2P snapshot rejected: fresh={len(ids)} old={old_count}"
+        )
+        return False
+    payload = {"fetchedAt": stamp, "total": len(ids), "levelIds": ids}
+    try:
+        write_json_atomic(path, payload, indent=None)
+    except OSError as exc:
+        logger.warning(f"[gddl_store] 2P snapshot write failed: {exc}")
+        return False
+    if reload_after:
+        with _lock:
+            _two_player_ids.clear()
+            _two_player_ids.update(ids)
+            two_player_fetched_at = stamp
+    return True
+
+
 def refresh(path: Path | None = None, reload_after: bool = True) -> bool:
+    update_sidecar = path is None
     if path is None:
         path = DATA_FILE
     result = fetch_all_levels()
@@ -524,6 +711,16 @@ def refresh(path: Path | None = None, reload_after: bool = True) -> bool:
             logger.warning(summary)
     if reload_after:
         _rebuild_indexes(levels_to_save, stamp)
+    if update_sidecar:
+        try:
+            if not refresh_two_player_ids(reload_after=reload_after):
+                logger.warning(
+                    "[gddl_store] 2P snapshot refresh failed; keeping previous snapshot"
+                )
+        except Exception:
+            logger.exception(
+                "[gddl_store] 2P snapshot refresh raised; keeping previous snapshot"
+            )
     return True
 
 
