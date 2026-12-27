@@ -151,3 +151,9 @@ GD 插件与独立更新脚本统一从 `xiaozu_bot.utils.http_client` 导入请
 2. jrrp 保存 users，zhua 保存 cooldowns，guess 保存 sessions、cooldowns 与 statistics，gdlevelsearch 保存 daily_levels 和 recent_level_ids。expires_at 为绝对时间，过期项不会重新激活。
 3. 验证日期、冷却截止时间、累计统计和答题状态。出现 [state] 错误时保留原件，修复或恢复备份后重启。每次变更先写临时文件、fsync 并原子替换，再提交内存。
 4. 回退旧版本前停止新实例，备份 state.json。先对账切换后的业务更新，恢复旧版对应的 storage.json 再启动。仅回退代码会丢失可见状态。
+
+## GD 主页完成率分母
+
+每日主更新独立执行 demon_totals，可在仓库根目录单跑 python scripts/run_updater.py demon_totals。按 Classic、Plat 各五档串行读取 Boomlings 首页分页总数，间隔一秒。gdlevelsearch/data/demon_totals.json 记录 UTC 日期和十档原始总数。遇到 403、429、空页、截断上限或模式与难度不符立即停止，整批沿用旧文件，不阻塞其他分支。定时更新后由 reload_all() 重载，单独运行脚本后需让运行中的 Bot 重载。
+
+主页查询只读内存。首次缺快照时隐藏 Collection。单档达到 30% 才显示，实际通关超过快照时以通关数作为展示分母，保留原始快照供排查。

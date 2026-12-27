@@ -1013,6 +1013,7 @@ class TestReloadAll:
     ) -> None:
         order: list[str] = []
         for name, module in (
+            ("demon_totals", gdlevelsearch.demon_totals),
             ("nlw", gdlevelsearch.nlwapi),
             ("plat", gdlevelsearch.platapi),
             ("aredl", gdlevelsearch.aredlapi),
@@ -1025,7 +1026,7 @@ class TestReloadAll:
             )
 
         gdlevelsearch.reload_all()
-        assert order == ["nlw", "plat", "aredl", "ratedplus", "unrated", "nong"]
+        assert order == ["demon_totals", "nlw", "plat", "aredl", "ratedplus", "unrated", "nong"]
 
     def test_offline_flag_reaches_aredl(
         self, monkeypatch: pytest.MonkeyPatch

@@ -17,6 +17,7 @@ from xiaozu_bot.utils.http_client import close_async_clients, close_sync_client
 
 from .api import (
     aredlapi,
+    demon_totals,
     gddl_store,
     listsapi,
     nlwapi,
@@ -57,6 +58,7 @@ def reload_all(offline: bool = False) -> None:
     logger.info("[gdlevelsearch] 开始重载本地缓存")
     for name, module in (
         ("gddl", gddl_store),
+        ("demon_totals", demon_totals),
         ("nlw", nlwapi),
         ("plat", platapi),
         ("aredl", aredlapi),

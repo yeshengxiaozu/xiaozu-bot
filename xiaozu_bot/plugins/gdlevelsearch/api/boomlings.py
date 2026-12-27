@@ -194,6 +194,7 @@ def _search_levels(
     diff: str | int | None = None,
     demon_filter: int | None = None,
     star: bool | None = None,
+    lengths: str | None = None,
     raise_on_request_error: bool = False,
 ) -> SearchPage:
     """One getGJLevels21 request, including its pagination block."""
@@ -218,6 +219,8 @@ def _search_levels(
         data["diff"] = diff
     if demon_filter is not None:
         data["demonFilter"] = demon_filter
+    if lengths is not None:
+        data["len"] = lengths
 
     try:
         resp = http_request(
@@ -227,7 +230,8 @@ def _search_levels(
             headers=headers,
             timeout=GD_TIMEOUT,
             policy=GD_RETRY_POLICY,
-            allow_retry=True,
+            # A blocked totals scan must stop on the first rejection.
+            allow_retry=lengths is None,
         )
     except httpx.HTTPError as e:
         logger.error(f"[gdapi] search request exhausted: {e}")
@@ -237,6 +241,8 @@ def _search_levels(
             ) from e
         return SearchPage(page=page)
 
+    if lengths is not None and resp.status_code != 200:
+        raise GDAPIUnavailable(f"Demon totals: HTTP {resp.status_code}")
     text = resp.text.strip()
     if text == "-1":
         return SearchPage(page=page)
@@ -314,6 +320,14 @@ def _search_levels(
         offset=offset,
         page_size=page_size or GD_PAGE_SIZE,
         page=page,
+    )
+
+
+def rated_demon_page(demon_filter: int, *, platformer: bool) -> SearchPage:
+    """Read a single first page for a scheduled count, without retries."""
+    return _search_levels(
+        query="", diff=-2, demon_filter=demon_filter, star=True,
+        lengths="5" if platformer else "0,1,2,3,4", raise_on_request_error=True,
     )
 
 

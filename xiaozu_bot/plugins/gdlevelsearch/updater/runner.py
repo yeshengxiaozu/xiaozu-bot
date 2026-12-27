@@ -12,6 +12,7 @@ from xiaozu_bot.utils.json_storage import write_json_atomic
 
 from . import paths as updater_paths
 from .jobs import (
+    demon_totals,
     getmetadata,
     hds,
     idl,
@@ -45,6 +46,7 @@ JOBS: dict[str, Callable[..., object]] = {
     "platbatch": platbatch.batch_process,
     "sfh": sfh.fetch,
     "ratedplus": ratedplus.fetch,
+    "demon_totals": demon_totals.fetch,
     "getmetadata": getmetadata.main,
 }
 
@@ -74,6 +76,7 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "platbatch": ("plat_combined.json",),
     "sfh": ("nong_index.json",),
     "ratedplus": ("ratedplus.json",),
+    "demon_totals": ("demon_totals.json",),
     "getmetadata": (),
 }
 

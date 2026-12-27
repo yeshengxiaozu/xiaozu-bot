@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import requests
 
@@ -30,6 +31,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api import gdapi
 from xiaozu_bot.plugins.gdlevelsearch.updater import notify, paths, runner
 from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     constants,
+    demon_totals,
     gddl,
     getmetadata,
     googlesheetapi,
@@ -161,6 +163,7 @@ class TestPaths:
             "plat_combined.json",
             "nong_index.json",
             "ratedplus.json",
+            "demon_totals.json",
         )
 
     def test_ensure_dirs_两级目录都建出来(
@@ -448,6 +451,7 @@ class TestRunnerTables:
             "platbatch": platbatch.batch_process,
             "sfh": sfh.fetch,
             "ratedplus": ratedplus.fetch,
+            "demon_totals": demon_totals.fetch,
             "getmetadata": getmetadata.main,
         } == runner.JOBS
 
@@ -4831,3 +4835,54 @@ class TestMetadataUnmatched:
         metadata.enrich_levels_with_ids(levels, tmp_path, max_workers=1, interval=0)
         assert levels[0]["id"] == 42
         assert self._unmatched(tmp_path) == []
+
+
+@pytest.mark.parametrize("failure", [None, 403, 429, "empty", "cap", "wrong_mode", "wrong_diff"])
+def test_demon_totals_batch(data_dirs, stub_httpx, monkeypatch, failure):
+    api = gdlevelsearch.demon_totals
+    monkeypatch.setattr(api, "DATA_DIR", data_dirs.data)
+    monkeypatch.setattr(api, "_current", None)
+    monkeypatch.setattr(demon_totals, "PAGE_DELAY", 0)
+    seen = []
+    previous = _write_json(data_dirs.data / api.FILE, {"old": {}})
+
+    def respond(request):
+        data = urllib.parse.parse_qs(request.content.decode(), keep_blank_values=True)
+        assert [data[k][0] for k in ("page", "type", "str", "star", "diff")] == ["0", "0", "", "1", "-2"]
+        index = int(data["demonFilter"][0])
+        seen.append((data["len"][0], index))
+        length = 5 if data["len"] == ["5"] else 3
+        code = (3, 4, 0, 5, 6)[index - 1]
+        total = 100 * length + index
+        if len(seen) == 6:
+            if isinstance(failure, int):
+                return httpx.Response(failure, text="blocked")
+            if failure == "empty":
+                return httpx.Response(200, text="-1")
+            if failure == "cap":
+                total = 9999
+            if failure == "wrong_mode":
+                length = 3
+            if failure == "wrong_diff":
+                code = 4
+        rows = "|".join(f"1:{i}:15:{length}:18:10:43:{code}" for i in range(10, 20))
+        return httpx.Response(200, text=f"{rows}###{total}:0:10#hash")
+
+    stub_httpx.post("getGJLevels21.php", respond)
+    if failure:
+        with pytest.raises((ValueError, demon_totals.boomlings.GDAPIUnavailable)):
+            demon_totals.fetch()
+        assert len(seen) == 6
+        assert not paths.staged(api.FILE).exists()
+        assert paths.publish(allowed=[api.FILE]) == []
+        assert _read_json(previous) == {"old": {}}
+        return
+    runner.JOBS["demon_totals"]()
+    assert seen == [(length, i) for length in ("0,1,2,3,4", "5") for i in range(1, 6)]
+    assert paths.publish(allowed=runner.OUTPUTS["demon_totals"]) == [api.FILE]
+    api.reload()
+    totals = api.snapshot()
+    assert totals.classic["Hard"] == 303 and totals.plat["Extreme"] == 505
+    _write_json(previous, {"classic": {}})
+    api.reload()
+    assert api.snapshot() is totals
