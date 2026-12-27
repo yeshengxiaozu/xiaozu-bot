@@ -15,11 +15,11 @@ INK = "#322963"
 PINK = "#df416e"
 BLUE = "#4056ce"
 COLORS = {
-    "Easy": "#3173cb",
-    "Medium": "#9751c5",
-    "Hard": "#d54774",
-    "Insane": "#bc3e9e",
-    "Extreme": "#cc3652",
+    "Easy": "#1edc4e",
+    "Medium": "#facb22",
+    "Hard": "#3235fc",
+    "Insane": "#7d1ce4",
+    "Extreme": "#E01A42",
 }
 
 
