@@ -37,13 +37,14 @@ class Config(BaseModel):
 __plugin_meta__ = PluginMetadata(
     name="GD 个人档案",
     description="私聊管理个人存档",
-    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50",
+    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50 / *gdprofile",
     config=Config,
 )
 
 gdpair = on_command(
     "gdlink", aliases={"gdbind", "gdpair"}, force_whitespace=True, block=True
 )
+gdprofile = on_command("gdprofile", force_whitespace=True, block=True)
 gdprofiles = on_command("gdprofiles", force_whitespace=True, block=True)
 gduse = on_command("gduse", force_whitespace=True, block=True)
 gdunlink = on_command("gdunlink", force_whitespace=True, block=True)
@@ -196,6 +197,22 @@ def status(bot, event, level_id):
 
 def exclusions(bot, event):
     return remote.read(owner(bot, event), store.exclusions)
+
+
+@gdprofile.handle()
+async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
+    from .profile_command import generate
+
+    if str(arg).strip():
+        await gdprofile.finish(
+            "发送 *gdprofile 查看本人当前档案。群内可见昵称、外观和成绩。私聊 *gdprofiles 管理档案。"
+        )
+        return
+    result = await generate(owner(bot, event))
+    if isinstance(result, str):
+        await gdprofile.finish(result)
+        return
+    await send_image(bot, event, result)
 
 
 @gdb50.handle()

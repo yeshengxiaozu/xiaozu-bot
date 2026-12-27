@@ -1,0 +1,1420 @@
+"""Offline unit tests for *gdprofile data fetching and statistical model."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from xiaozu_bot.plugins.gdaccount import profile_model as pm
+from xiaozu_bot.plugins.gdaccount import profile_source as ps
+from xiaozu_bot.plugins.gdaccount import remote
+
+SAMPLE_DENOMINATORS = pm.DemonDenominators(
+    classic={
+        "Easy": 2836,
+        "Medium": 2582,
+        "Hard": 1797,
+        "Insane": 1388,
+        "Extreme": 1687,
+    },
+    plat={
+        "Easy": 278,
+        "Medium": 183,
+        "Hard": 167,
+        "Insane": 177,
+        "Extreme": 212,
+    },
+    as_of="2026-12-27",
+)
+
+
+def _make_level(
+    level_id: int,
+    *,
+    namespace: str = "online",
+    completed: bool = True,
+    excluded: bool = False,
+    stars: int | None = 10,
+    length: int | None = 3,
+    source_key: str = "normal",
+    normal_percent: int | None = 100,
+    practice_percent: int | None = None,
+    attempts: int | None = 10,
+    extra_sources: dict[str, pm.NormalizedSource] | None = None,
+) -> pm.NormalizedLevel:
+    origin, slot = pm._parse_source_key(source_key)
+    sources = {
+        source_key: pm.NormalizedSource(
+            source_key=source_key,
+            origin=origin,
+            slot=slot,
+            completed=completed,
+            normal_percent=normal_percent,
+            practice_percent=practice_percent,
+            attempts=attempts,
+            stars=stars,
+            length=length,
+        )
+    }
+    if extra_sources:
+        sources.update(extra_sources)
+    m_stars, m_length, s_conf, l_conf, m_conf = pm._merge_source_metadata(sources)
+    return pm.NormalizedLevel(
+        original_key=f"{namespace}:{level_id}",
+        namespace=namespace,
+        level_id=level_id,
+        completed=completed and not excluded,
+        excluded=excluded,
+        sources=sources,
+        normal_percent=normal_percent if source_key == "normal" else None,
+        practice_percent=practice_percent,
+        stars=m_stars,
+        length=m_length,
+        stars_conflict=s_conf,
+        length_conflict=l_conf,
+        mode_conflict=m_conf,
+    )
+
+
+def _make_account(
+    levels: list[pm.NormalizedLevel],
+    *,
+    source_kind: str = "service",
+    profile_mode: str = "merged",
+    username: str = "SynthPlayer",
+    stats: dict[str, int | None] | None = None,
+    icons: dict[str, int | bool] | None = None,
+    excluded: frozenset[str] = frozenset(),
+    manual_hardest: str | None = None,
+    unresolved_slots: tuple[int, ...] = (),
+) -> pm.NormalizedAccountInput:
+    return pm.NormalizedAccountInput(
+        source_kind=source_kind,
+        profile_mode=profile_mode,
+        username=username,
+        stats=stats if stats is not None else {"stars": 500, "moons": 200, "demons": 50},
+        icons=icons if icons is not None else {"cube": 1, "ship": 2},
+        levels={lv.original_key: lv for lv in levels},
+        excluded=excluded,
+        manual_hardest=manual_hardest,
+        unresolved_slots=unresolved_slots,
+    )
+
+
+def _make_bulk_demons(
+    classic_count: int,
+    plat_count: int,
+    *,
+    plat_easy_count: int | None = None,
+) -> tuple[pm.NormalizedAccountInput, pm.CatalogSnapshot]:
+    """Synthesize classic_count Classic Demons and plat_count Plat Demons."""
+    levels: list[pm.NormalizedLevel] = []
+    gddl: dict[int, pm.GddlEntry] = {}
+    aredl: dict[int, pm.AredlEntry] = {}
+    arepl: dict[int, pm.AredlEntry] = {}
+    platinfo: dict[int, pm.PlatCatalogEntry] = {}
+
+    for i in range(1, classic_count + 1):
+        lid = 100_000 + i
+        diff = "Extreme" if i == 1 else "Easy"
+        rating = 24.5 if i == 1 else 2.2
+        levels.append(_make_level(lid, stars=10, length=3))
+        gddl[lid] = pm.GddlEntry(lid, f"Classic-{i}", diff, rating)
+        if i == 1:
+            aredl[lid] = pm.AredlEntry(lid, f"Classic-{i}", position=500, status="MainList")
+
+    easy_target = plat_count if plat_easy_count is None else plat_easy_count
+    for i in range(1, plat_count + 1):
+        lid = 500_000 + i
+        if i == 1 and plat_easy_count is None:
+            diff = "Extreme"
+        elif i <= easy_target:
+            diff = "Easy"
+        else:
+            diff = "Medium"
+        levels.append(_make_level(lid, stars=10, length=5))
+        gddl[lid] = pm.GddlEntry(lid, f"Plat-{i}", diff, None)
+        if i == 1 and diff == "Extreme":
+            arepl[lid] = pm.AredlEntry(lid, f"Plat-{i}", position=120, status="MainList")
+        elif i <= 5:
+            platinfo[lid] = pm.PlatCatalogEntry(lid, f"Plat-{i}", "5 - TOUGH", pemonlist=100 + i)
+
+    return _make_account(levels), pm.CatalogSnapshot(
+        gddl=gddl, aredl_solo=aredl, arepl=arepl, platinfo=platinfo
+    )
+
+
+def _activity_payload(
+    *,
+    profile: str = "p1",
+    window_kind: str = "rolling168h",
+    as_of: str = "2027-01-04T08:30:00.000Z",
+    history_available_at: str | None = "2026-12-27T08:30:00.000Z",
+    include_history_field: bool = True,
+    first_baseline_at: str | None = "2026-12-27T08:30:00.000Z",
+    last_disk_at: str | None = "2027-01-04T08:00:00.000Z",
+    coverage_flags: list[str] | None = None,
+    truncated: bool = False,
+    wins: list[dict] | None = None,
+    activity: list[dict] | None = None,
+    attempt_coverage: dict | None = None,
+) -> dict:
+    cov: dict = {
+        "enabledAt": "2026-12-27T00:25:15.000Z",
+        "state": "partial" if (coverage_flags or truncated) else "observed",
+        "flags": list(coverage_flags or []),
+        "truncated": truncated,
+        "omittedRows": 0,
+    }
+    if include_history_field:
+        cov["firstBaselineAt"] = first_baseline_at
+        cov["historyAvailableAt"] = history_available_at
+        cov["lastDiskAt"] = last_disk_at
+    return {
+        "schemaVersion": 1,
+        "profile": profile,
+        "activityVersion": 1,
+        "cursor": "cur-1",
+        "asOf": as_of,
+        "window": {
+            "kind": window_kind,
+            "start": "2026-12-28T08:30:00.000Z",
+            "startInclusive": False,
+            "endInclusive": True,
+            "dayZone": "+08:00",
+            "basis": "server_observed",
+        },
+        "coverage": cov,
+        "macro": None,
+        "wins": None if truncated else ([] if wins is None else wins),
+        "activity": None if truncated else ([] if activity is None else activity),
+        "attemptCoverage": None
+        if truncated
+        else (
+            {
+                "candidateKeys": 0,
+                "comparableKeys": 0,
+                "unknownKeys": 0,
+                "overlapKeys": 0,
+                "comparableSubtotal": 0,
+                "complete": False,
+            }
+            if attempt_coverage is None
+            else attempt_coverage
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1. Mode Expansion Matrix & Collection Thresholds
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("classic_n", "plat_n", "use_denom", "expected_layout"),
+    [
+        (145, 133, True, "dual"),
+        (494, 699, True, "dual"),
+        (2076, 60, True, "classic_only"),
+        (1695, 126, True, "classic_only"),
+        (1930, 228, True, "classic_only"),
+        (111, 521, True, "plat_only"),
+        (13, 254, True, "plat_only"),
+        (7623, 445, True, "classic_only"),
+        (6661, 691, True, "dual"),
+        (3991, 943, True, "dual"),
+        (80, 20, True, "dual"),
+        (80, 20, False, "dual"),
+        (81, 19, True, "classic_only"),
+        (81, 19, False, "classic_only"),
+        (1000, 3, True, "classic_only"),
+        (0, 0, True, "undetermined"),
+    ],
+)
+def test_mode_expansion_matrix(classic_n, plat_n, use_denom, expected_layout):
+    account, catalog = _make_bulk_demons(classic_n, plat_n)
+    model = pm.build_profile_model(
+        account,
+        catalog,
+        denominators=SAMPLE_DENOMINATORS if use_denom else None,
+    )
+    assert model.top.layout == expected_layout
+    assert model.demon_split.classic.all == classic_n
+    assert model.demon_split.plat.all == plat_n
+    if expected_layout == "classic_only" and plat_n > 0:
+        assert model.top.classic.visible
+        assert not model.top.plat.visible
+    if (classic_n, plat_n) in ((6661, 691), (3991, 943)):
+        assert model.top.plat.expanded_reason == "completion_gte_50pct"
+
+
+def test_compact_small_sample_and_non_demon_only_empty_profile():
+    # Total C+P = 3 (< 5) uses compact mode without padding empty slots.
+    account, catalog = _make_bulk_demons(2, 1)
+    model = pm.build_profile_model(account, catalog)
+    assert model.top.compact is True
+    assert model.top.layout == "dual"
+    assert len(model.top.classic.entries) == 2
+    assert len(model.top.plat.entries) == 1
+
+    # Non-demons only: skips Demon ratio, does not fabricate Demon Top.
+    nd_levels = [_make_level(100 + i, stars=5, length=2) for i in range(10)]
+    nd_model = pm.build_profile_model(_make_account(nd_levels), pm.CatalogSnapshot())
+    assert nd_model.top.layout == "undetermined"
+    assert nd_model.non_demon_split.visible is True
+    assert nd_model.non_demon_split.classic.counts["hard"] == 10
+    assert nd_model.non_demon_split.classic.all == 10
+    assert nd_model.gddl_tier_split.visible is False
+    assert nd_model.collection.visible is False
+
+
+def test_collection_thresholds_and_guards():
+    # 83/278 (< 30%) hidden; 84/278 (>= 30%) shown even if Plat Top is collapsed.
+    acc_83, cat_83 = _make_bulk_demons(1000, 83, plat_easy_count=83)
+    m_83 = pm.build_profile_model(acc_83, cat_83, denominators=SAMPLE_DENOMINATORS)
+    assert m_83.top.layout == "classic_only"
+    assert all(i.mode != "plat" for i in m_83.collection.items)
+
+    acc_84, cat_84 = _make_bulk_demons(1000, 84, plat_easy_count=84)
+    m_84 = pm.build_profile_model(acc_84, cat_84, denominators=SAMPLE_DENOMINATORS)
+    assert m_84.top.layout == "classic_only"
+    assert m_84.collection.visible is True
+    plat_easy = [i for i in m_84.collection.items if i.mode == "plat" and i.difficulty == "Easy"]
+    assert len(plat_easy) == 1
+    assert plat_easy[0].completed == 84
+    assert plat_easy[0].denominator == 278
+
+    # Missing denominators hides Collection completely.
+    m_no_denom = pm.build_profile_model(acc_84, cat_84, denominators=None)
+    assert m_no_denom.collection.visible is False
+    assert m_no_denom.collection.hidden_reason == "missing_denominators"
+
+    # The display floor must not alter the upstream snapshot.
+    acc_over, cat_over = _make_bulk_demons(0, 279, plat_easy_count=279)
+    m_over = pm.build_profile_model(acc_over, cat_over, denominators=SAMPLE_DENOMINATORS)
+    item, = m_over.collection.items
+    assert (item.completed, item.denominator, item.percent) == (279, 279, 100)
+    assert item.is_complete and SAMPLE_DENOMINATORS.plat["Easy"] == 278
+
+
+# ---------------------------------------------------------------------------
+# 2. Deduplication, Entry Counts, Classification, Conflicts & Top Ranking
+# ---------------------------------------------------------------------------
+
+
+def test_deduplication_entry_counts_exclusions_and_official():
+    # Same online demon cleared in normal + weekly + gauntlet -> counted ONCE in splits.
+    dup_level = _make_level(
+        2001,
+        stars=10,
+        length=3,
+        extra_sources={
+            "weekly:100005": pm.NormalizedSource(
+                "weekly:100005", "weekly", 100005, True, 100, None, 40, 10, 3
+            ),
+            "gauntlet": pm.NormalizedSource(
+                "gauntlet", "gauntlet", None, True, 100, None, 20, 10, 3
+            ),
+        },
+    )
+    # Non-demon cleared in daily + gauntlet -> counted ONCE in Non-Demon Split.
+    nd_level = _make_level(
+        2002,
+        stars=7,
+        length=2,
+        source_key="daily:120",
+        extra_sources={
+            "gauntlet": pm.NormalizedSource(
+                "gauntlet", "gauntlet", None, True, 100, None, 5, 7, 2
+            ),
+        },
+    )
+    # Practice 100% only -> NOT completed.
+    practice_only = _make_level(
+        2003, completed=False, stars=10, length=3, normal_percent=80, practice_percent=100
+    )
+    # Excluded level -> NOT counted anywhere.
+    excluded_level = _make_level(2004, completed=True, excluded=True, stars=10, length=3)
+    # Official demon -> tracked in diagnostics, never in online splits.
+    official_demon = _make_level(14, namespace="official", stars=14, length=3)
+    # Unrated online level (stars=0) -> not in Demon or Non-Demon splits.
+    unrated_level = _make_level(2005, stars=0, length=3)
+
+    account = _make_account(
+        [dup_level, nd_level, practice_only, excluded_level, official_demon, unrated_level],
+        excluded=frozenset({"online:2004"}),
+    )
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            2001: pm.GddlEntry(2001, "DupDemon", "Medium", 7.4),
+            2003: pm.GddlEntry(2003, "PracticeOnly", "Hard", 12.1),
+            2004: pm.GddlEntry(2004, "Excluded", "Extreme", 30.0),
+        }
+    )
+    model = pm.build_profile_model(account, catalog)
+    assert model.demon_split.classic.all == 1
+    assert model.demon_split.classic.counts["Medium"] == 1
+    assert model.demon_split.weekly.verifiable and model.demon_split.weekly.count == 1
+    assert model.demon_split.gauntlet.verifiable and model.demon_split.gauntlet.count == 1
+    assert model.non_demon_split.classic.all == 1
+    assert model.non_demon_split.classic.counts["harder"] == 1
+    assert model.non_demon_split.daily.verifiable and model.non_demon_split.daily.count == 1
+    assert model.non_demon_split.gauntlet.verifiable and model.non_demon_split.gauntlet.count == 1
+    assert model.diagnostics.official_completed_count == 1
+    assert model.diagnostics.unrated_completed_count == 1
+
+    # Unresolved daily/weekly slots mark those entry counts unverifiable.
+    account_unresolved = _make_account(
+        [dup_level, nd_level], unresolved_slots=(50, 100099)
+    )
+    m_unres = pm.build_profile_model(account_unresolved, catalog)
+    assert not m_unres.demon_split.weekly.verifiable
+    assert m_unres.demon_split.weekly.count is None
+    assert not m_unres.demon_split.weekly.visible
+    assert not m_unres.non_demon_split.daily.verifiable
+    assert m_unres.non_demon_split.daily.reason == "unresolved_slots"
+
+
+def test_missing_metadata_conflicts_and_no_false_inferences():
+    # Known 10-star Classic Demon not yet in GDDL -> unclassified demon, NOT non-demon.
+    new_demon = _make_level(3001, stars=10, length=3)
+    # Missing length + GDDL rating=None + not in Platinfo -> mode stays unknown!
+    ambig_demon = _make_level(3002, stars=10, length=None)
+    # TPL-only entry with missing stars -> mode plat, category unknown (TPL != Rated).
+    tpl_only = _make_level(3003, stars=None, length=None)
+    # Conflicting stars across sources (10 vs 9) -> conflict bucket.
+    stars_conflict = _make_level(
+        3004,
+        stars=10,
+        length=3,
+        extra_sources={
+            "daily:99": pm.NormalizedSource(
+                "daily:99", "daily", 99, True, 100, None, 10, 9, 3
+            )
+        },
+    )
+    # Conflicting length mode across sources (3 vs 5) -> mode unknown.
+    mode_conflict = _make_level(
+        3005,
+        stars=10,
+        length=3,
+        extra_sources={
+            "gauntlet": pm.NormalizedSource(
+                "gauntlet", "gauntlet", None, True, 100, None, 10, 10, 5
+            )
+        },
+    )
+
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            3002: pm.GddlEntry(3002, "NoRatingYet", "Easy", None),
+            3005: pm.GddlEntry(3005, "ModeConf", "Hard", 11.2),
+        },
+        platinfo={
+            3003: pm.PlatCatalogEntry(3003, "TplUnrated", "11 - DEADLY", pemonlist=None, tpl=18),
+        },
+    )
+    model = pm.build_profile_model(
+        _make_account([new_demon, ambig_demon, tpl_only, stars_conflict, mode_conflict]),
+        catalog,
+    )
+    assert model.demon_split.classic.unclassified == 1
+    assert model.demon_split.classic.all == 1
+    assert model.non_demon_split.classic.all == 0
+    assert model.demon_split.unknown_mode_demons == 2  # 3002 + 3005
+    assert model.diagnostics.conflict_level_count == 1  # 3004
+    assert model.diagnostics.unknown_level_count == 1  # 3003 (TPL does not prove Rated)
+
+
+def test_top_ranking_manual_hardest_and_unrated_tpl():
+    # Classic candidates: AREDL #50, AREDL #12, unlisted Extreme T26.4, Insane T18.2, Unrated manual.
+    # Plat candidates: AREPL #8, Pemon #30, Platinfo Tier 9 (two ties), Unrated TPL #15.
+    levels = [
+        _make_level(10, stars=10, length=3),
+        _make_level(11, stars=10, length=3),
+        _make_level(12, stars=10, length=3),
+        _make_level(13, stars=10, length=3),
+        _make_level(14, stars=0, length=3),  # Unrated Classic
+        _make_level(20, stars=10, length=5),
+        _make_level(21, stars=10, length=5),
+        _make_level(22, stars=10, length=5),
+        _make_level(23, stars=10, length=5),
+        _make_level(24, stars=0, length=5),  # Unrated Plat on TPL
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            10: pm.GddlEntry(10, "Aredl50", "Extreme", 27.0),
+            11: pm.GddlEntry(11, "Aredl12", "Extreme", 34.5),
+            12: pm.GddlEntry(12, "UnlistedEx", "Extreme", 26.4),
+            13: pm.GddlEntry(13, "Insane18", "Insane", 18.2),
+            20: pm.GddlEntry(20, "Arepl8", "Extreme", None),
+            21: pm.GddlEntry(21, "Pemon30", "Insane", None),
+            22: pm.GddlEntry(22, "Tier9A", "Hard", None),
+            23: pm.GddlEntry(23, "Tier9B", "Hard", None),
+        },
+        aredl_solo={
+            10: pm.AredlEntry(10, "Aredl50", position=50, status="MainList"),
+            11: pm.AredlEntry(11, "Aredl12", position=12, status="MainList"),
+        },
+        arepl={
+            20: pm.AredlEntry(20, "Arepl8", position=8, status="MainList"),
+        },
+        platinfo={
+            21: pm.PlatCatalogEntry(21, "Pemon30", "10 - INSANE", pemonlist=30, tpl=40),
+            22: pm.PlatCatalogEntry(22, "Tier9A", "9 - CRUEL", pemonlist=None, tpl=None),
+            23: pm.PlatCatalogEntry(23, "Tier9B", "9 - CRUEL", pemonlist=None, tpl=None),
+            24: pm.PlatCatalogEntry(24, "UnratedTpl", "12 - EXTREME", pemonlist=None, tpl=15),
+        },
+        unrated_names={14: "My Unrated Challenge"},
+    )
+
+    # Pin rated Classic #3 (id=12) as manualHardest -> deduplicated from slots #2..#4.
+    m1 = pm.build_profile_model(
+        _make_account(levels, manual_hardest="online:12"), catalog
+    )
+    assert [e.level_id for e in m1.top.classic.entries] == [12, 11, 10, 13]
+    assert m1.top.classic.entries[0].is_manual is True
+    assert [e.level_id for e in m1.top.plat.entries] == [20, 21, 22, 23]
+    assert m1.top.plat.entries[2].rank_source == "platinfo_tier"
+    assert m1.top.plat.entries[2].is_approximate_order is True
+    assert m1.top.plat.entries[2].rank_display == "9 - CRUEL"
+
+    # Pin Unrated Plat TPL #15 (id=24) -> shown as #1 Unrated with TPL badge, not counted in Rated P.
+    m2 = pm.build_profile_model(
+        _make_account(levels, manual_hardest="online:24"), catalog
+    )
+    assert m2.top.plat.hardest is not None
+    assert m2.top.plat.hardest.level_id == 24
+    assert m2.top.plat.hardest.is_manual is True
+    assert m2.top.plat.hardest.is_unrated is True
+    assert m2.top.plat.hardest.rank_display == "TPL #15 · Unrated"
+    assert m2.demon_split.plat.all == 4  # Unrated 24 excluded from Rated count!
+
+
+# ---------------------------------------------------------------------------
+# 3. GDDL Tier Split & Plan C Log Bar Formula
+# ---------------------------------------------------------------------------
+
+
+def test_gddl_tier_split_columns_and_log_bar_widths():
+    # Check exact pixel targets from GDPROFILE_PLAN.md (8 columns, M=1054, W=103).
+    samples = [0, 1, 3, 10, 100, 500, 1000, 1054]
+    widths = [pm.log_bar_width(n, 1054, 103) for n in samples]
+    assert widths == [0, 15, 26, 41, 71, 93, 102, 103]
+
+    # T1, T3, T25 -> 5 columns (1..25), trailing empty columns 6..8 trimmed, zero middle cells kept.
+    levels = [
+        _make_level(1, stars=10, length=3),
+        _make_level(2, stars=10, length=3),
+        _make_level(3, stars=10, length=3),
+        _make_level(4, stars=10, length=3),  # Untiered Classic Demon
+        _make_level(5, stars=10, length=5),  # Plat Demon (never enters GDDL Tier Split)
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            1: pm.GddlEntry(1, "L1", "Easy", 1.2),
+            2: pm.GddlEntry(2, "L2", "Easy", 2.8),
+            3: pm.GddlEntry(3, "L3", "Extreme", 24.6),
+            4: pm.GddlEntry(4, "L4", "Hard", None),
+            5: pm.GddlEntry(5, "P5", "Easy", 5.0),
+        }
+    )
+    model = pm.build_profile_model(_make_account(levels), catalog)
+    ts = model.gddl_tier_split
+    assert ts.visible is True
+    assert ts.tiered_total == 3
+    assert ts.untiered_classic_demons == 1
+    assert ts.max_tier == 25
+    assert ts.column_count == 5
+    assert len(ts.columns[-1]) == 5
+    assert ts.columns[0][1].tier == 2 and ts.columns[0][1].is_zero is True
+
+    # Max tier 39 -> 8 columns, last column has 4 tiers (T36..T39).
+    lv39 = [_make_level(99, stars=10, length=3)]
+    cat39 = pm.CatalogSnapshot(gddl={99: pm.GddlEntry(99, "Top1", "Extreme", 39.0)})
+    ts39 = pm.build_profile_model(_make_account(lv39), cat39).gddl_tier_split
+    assert ts39.column_count == 8
+    assert [c.tier for c in ts39.columns[-1]] == [36, 37, 38, 39]
+
+
+# ---------------------------------------------------------------------------
+# 4. 8-Day (192h) Gate Boundaries & v6/v7 Compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_eight_day_gate_exact_boundaries_and_v6_fallback():
+    account, catalog = _make_bulk_demons(10, 0)
+
+    # 191h 59m 59.999s -> blocked, static profile still works!
+    before_gate = _activity_payload(
+        history_available_at="2026-12-27T08:30:00.000Z",
+        as_of="2027-01-04T08:29:59.999Z",
+    )
+    m_before = pm.build_profile_model(account, catalog, activity_view=before_gate)
+    assert m_before.history_gate.eligible is False
+    assert m_before.history_gate.status == "warming_up_8d"
+    assert m_before.history_gate.remaining_seconds == 1
+    assert m_before.last_7_days.visible is False
+    assert m_before.demon_split.classic.deltas is None
+    assert m_before.demon_split.classic.all == 10
+
+    # Exact 192h 00m 00.000s -> open!
+    at_gate = _activity_payload(
+        history_available_at="2026-12-27T08:30:00.000Z",
+        as_of="2027-01-04T08:30:00.000Z",
+    )
+    m_at = pm.build_profile_model(account, catalog, activity_view=at_gate)
+    assert m_at.history_gate.eligible is True
+    assert m_at.history_gate.status == "open"
+    assert m_at.history_gate.remaining_seconds == 0
+    assert m_at.demon_split.delta_status == "confirmed_zero"
+
+    # Server v6 (no historyAvailableAt field at all) -> hidden, static works!
+    v6_payload = _activity_payload(include_history_field=False)
+    m_v6 = pm.build_profile_model(account, catalog, activity_view=v6_payload)
+    assert m_v6.history_gate.eligible is False
+    assert m_v6.history_gate.reason == "missing_history_available_at"
+    assert m_v6.demon_split.classic.all == 10
+
+    # Server v7 with historyAvailableAt=None (no valid disk baseline yet).
+    v7_null = _activity_payload(history_available_at=None, first_baseline_at=None)
+    m_null = pm.build_profile_model(account, catalog, activity_view=v7_null)
+    assert m_null.history_gate.status == "awaiting_first_baseline"
+
+    # Wrong window kind (rolling252h) -> never displayed as Last 7 Days.
+    w252 = _activity_payload(window_kind="rolling252h")
+    m_252 = pm.build_profile_model(account, catalog, activity_view=w252)
+    assert m_252.history_gate.status == "unsupported_window"
+
+    # Truncated payload -> 7d modules hidden cleanly.
+    trunc = _activity_payload(truncated=True)
+    m_trunc = pm.build_profile_model(account, catalog, activity_view=trunc)
+    assert m_trunc.history_gate.status == "truncated"
+    assert m_trunc.last_7_days.visible is False
+
+
+# ---------------------------------------------------------------------------
+# 5. 7-Day Strict New Clears (+7 Days) & Legend Placement
+# ---------------------------------------------------------------------------
+
+
+def test_7d_strict_wins_reclassification_and_non_demon_threshold():
+    levels = [
+        _make_level(101, stars=10, length=3),
+        _make_level(102, stars=10, length=3),
+        _make_level(103, stars=10, length=3),
+        _make_level(104, stars=10, length=3, excluded=True),
+        *[_make_level(1000 + i, stars=4, length=2) for i in range(26)],
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            # Simulate difficulty change: 101 is now Easy Demon in current GDDL.
+            101: pm.GddlEntry(101, "Reclassified", "Easy", 3.1),
+            102: pm.GddlEntry(102, "SnapOnly", "Medium", 6.2),
+            103: pm.GddlEntry(103, "Corrob", "Hard", 11.4),
+            104: pm.GddlEntry(104, "ExcludedWin", "Extreme", 29.0),
+        }
+    )
+    account = _make_account(levels, excluded=frozenset({"online:104"}))
+
+    # 25 non-demons -> hidden; duplicate win on 101 -> counted once; snapshot_only/corroborated ignored.
+    wins_25 = [
+        {"namespace": "online", "id": 101, "source": "normal", "evidence": "play_report", "stars": 10, "length": 3},
+        {"namespace": "online", "id": 101, "source": "daily", "evidence": "play_report", "stars": 10, "length": 3},
+        {"namespace": "online", "id": 102, "source": "normal", "evidence": "snapshot_only", "stars": 10, "length": 3},
+        {"namespace": "online", "id": 103, "source": "normal", "evidence": "corroborated", "stars": 10, "length": 3},
+        {"namespace": "online", "id": 104, "source": "normal", "evidence": "play_report", "stars": 10, "length": 3},
+        *[
+            {"namespace": "online", "id": 1000 + i, "source": "normal", "evidence": "play_report", "stars": 4, "length": 2}
+            for i in range(25)
+        ],
+    ]
+    m25 = pm.build_profile_model(
+        account, catalog, activity_view=_activity_payload(wins=wins_25)
+    )
+    assert m25.demon_split.delta_visible is True
+    assert m25.demon_split.classic.deltas == {"Easy": 1, "Medium": 0, "Hard": 0, "Insane": 0, "Extreme": 0}
+    assert m25.demon_split.classic.all_delta == 1
+    assert m25.diagnostics.ignored_non_strict_wins == 2
+    assert m25.non_demon_split.delta_total == 25
+    assert m25.non_demon_split.delta_visible is False
+    assert m25.non_demon_split.delta_status == "below_threshold"
+    # Last 7 Days is hidden, so legend attaches to Demon Split!
+    assert m25.seven_day_legend_anchor == "demon_split"
+
+    # 26 non-demons -> shown!
+    wins_26 = [
+        *wins_25,
+        {"namespace": "online", "id": 1025, "source": "normal", "evidence": "play_report", "stars": 4, "length": 2},
+    ]
+    m26 = pm.build_profile_model(
+        account, catalog, activity_view=_activity_payload(wins=wins_26)
+    )
+    assert m26.non_demon_split.delta_total == 26
+    assert m26.non_demon_split.delta_visible is True
+    assert m26.non_demon_split.classic.deltas["hard"] == 26
+
+
+# ---------------------------------------------------------------------------
+# 6. 7-Day Attempts Focus (Complete, Partial, No PB, Overlap, Rollback, Cross-Source)
+# ---------------------------------------------------------------------------
+
+
+def test_7d_attempts_complete_coverage_and_no_pb():
+    levels = [
+        _make_level(401, completed=False, stars=10, length=3, normal_percent=53),
+        _make_level(402, completed=False, stars=10, length=5, normal_percent=None),
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            401: pm.GddlEntry(401, "Diamond Disco", "Extreme", 24.0),
+            402: pm.GddlEntry(402, "Plat Grind", "Extreme", None),
+        }
+    )
+    act = _activity_payload(
+        activity=[
+            {
+                "namespace": "online",
+                "id": 401,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 53, "best": 53, "raised": False},
+                "practice": {"before": 100, "best": 100, "raised": False},
+                "attempts": [{"device": "d1", "insideDelta": 1826, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 402,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 5,
+                "normal": {"before": None, "best": None, "raised": None},
+                "practice": {"before": None, "best": None, "raised": None},
+                "attempts": [{"device": "d1", "insideDelta": 745, "flags": []}],
+                "flags": [],
+            },
+        ],
+        attempt_coverage={
+            "candidateKeys": 3,
+            "comparableKeys": 3,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 3000,
+            "complete": True,
+        },
+    )
+    model = pm.build_profile_model(_make_account(levels), catalog, activity_view=act)
+    l7 = model.last_7_days
+    assert l7.visible is True
+    assert l7.layout == "dual_row"
+    assert l7.coverage_mode == "complete"
+    assert l7.share_available is True
+    assert [c.level_id for c in l7.cards] == [401, 402]
+    assert l7.cards[0].attempts_delta == 1826
+    assert l7.cards[0].pb_raised is False
+    assert l7.cards[0].normal_pb == 53 and l7.cards[0].show_pb_bar is True
+    assert l7.cards[0].share == pytest.approx(1826 / 3000)
+    assert l7.cards[1].mode == "plat"
+    assert l7.cards[1].normal_pb is None and l7.cards[1].show_pb_bar is False
+    assert model.seven_day_legend_anchor == "last_7_days"
+
+    # Dispersed: 30 levels x 100 attempts each (3.3% < 20%) -> hidden.
+    dispersed_items = [
+        {
+            "namespace": "online",
+            "id": 600 + i,
+            "source": "normal",
+            "slot": None,
+            "stars": 10,
+            "length": 3,
+            "normal": {"before": 20, "best": 20, "raised": False},
+            "attempts": [{"device": "d1", "insideDelta": 100, "flags": []}],
+            "flags": [],
+        }
+        for i in range(30)
+    ]
+    m_disp = pm.build_profile_model(
+        _make_account([]),
+        catalog,
+        activity_view=_activity_payload(
+            activity=dispersed_items,
+            attempt_coverage={
+                "candidateKeys": 30,
+                "comparableKeys": 30,
+                "unknownKeys": 0,
+                "overlapKeys": 0,
+                "comparableSubtotal": 3000,
+                "complete": True,
+            },
+        ),
+    )
+    assert m_disp.last_7_days.visible is False
+    assert m_disp.last_7_days.status == "confirmed_empty"
+    assert m_disp.last_7_days.below_threshold_levels == 30
+
+
+def test_7d_attempts_partial_overlap_rollback_bulk_barrier_and_cross_source():
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            701: pm.GddlEntry(701, "ExactPartial", "Extreme", 25.0),
+            702: pm.GddlEntry(702, "LowerBoundPartial", "Extreme", 26.0),
+            703: pm.GddlEntry(703, "CrossDeviceOverlap", "Extreme", 27.0),
+            704: pm.GddlEntry(704, "RollbackReset", "Extreme", 28.0),
+            705: pm.GddlEntry(705, "CrossSourceLevel", "Insane", 17.0),
+            706: pm.GddlEntry(706, "AmbiguousNonNormal", "Hard", 12.0),
+        }
+    )
+    act = _activity_payload(
+        coverage_flags=["missing_base", "overlap", "reset"],
+        activity=[
+            # Exact insideDelta in partial coverage -> kept without share.
+            {
+                "namespace": "online",
+                "id": 701,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 40, "best": 40, "raised": False},
+                "attempts": [{"device": "d1", "insideDelta": 900, "flags": []}],
+                "flags": [],
+            },
+            # Lower-bound insideDelta (straddles_start) -> kept with is_lower_bound=True, no share.
+            {
+                "namespace": "online",
+                "id": 702,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 10, "best": 25, "raised": True},
+                "attempts": [{"device": "d1", "insideDelta": 1500, "flags": ["straddles_start"]}],
+                "flags": [],
+            },
+            # Multi-device overlap -> MUST be rejected (never summed or picked).
+            {
+                "namespace": "online",
+                "id": 703,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "attempts": [
+                    {"device": "d1", "insideDelta": 2000, "flags": []},
+                    {"device": "d2", "insideDelta": 1800, "flags": []},
+                ],
+                "flags": ["overlap"],
+            },
+            # Rollback / reset -> insideDelta is None -> rejected.
+            {
+                "namespace": "online",
+                "id": 704,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": None, "flags": ["reset"]}],
+                "flags": ["reset"],
+            },
+            # Same original level across normal + weekly -> NEVER sum (600 + 500 != 1100); only normal (600).
+            {
+                "namespace": "online",
+                "id": 705,
+                "source": "normal",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 600, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 705,
+                "source": "weekly",
+                "slot": 100010,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 500, "flags": []}],
+                "flags": [],
+            },
+            # Two non-normal sources without normal -> rejected as ambiguous.
+            {
+                "namespace": "online",
+                "id": 706,
+                "source": "weekly",
+                "slot": 100011,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 3000, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 706,
+                "source": "gauntlet",
+                "slot": None,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 2000, "flags": []}],
+                "flags": [],
+            },
+        ],
+        attempt_coverage={
+            "candidateKeys": 8,
+            "comparableKeys": 5,
+            "unknownKeys": 1,
+            "overlapKeys": 2,
+            "comparableSubtotal": 8500,
+            "complete": False,
+        },
+    )
+    m = pm.build_profile_model(_make_account([]), catalog, activity_view=act)
+    l7 = m.last_7_days
+    assert l7.visible is True
+    assert l7.coverage_mode == "partial"
+    assert l7.share_available is False
+    # Top 2 reliable: 702 (1500 lower_bound) and 701 (900 exact). 703/704/706 rejected; 705 kept at 600 (not 1100).
+    assert [c.level_id for c in l7.cards] == [702, 701]
+    assert l7.cards[0].is_lower_bound is True and l7.cards[0].delta_kind == "lower_bound"
+    assert l7.cards[0].share is None
+    assert l7.cards[1].is_lower_bound is False and l7.cards[1].delta_kind == "exact"
+    assert l7.cards[1].share is None
+    assert l7.rejected_overlap_levels == 1
+    assert l7.rejected_unreliable_levels == 1
+    assert l7.rejected_ambiguous_multi_source == 1
+
+    # Verify cross-source 705 is NOT summed when it ranks in top 2.
+    act_705 = _activity_payload(
+        coverage_flags=["missing_base"],
+        activity=[item for item in act["activity"] if item["id"] == 705],
+        attempt_coverage={
+            "candidateKeys": 2,
+            "comparableKeys": 2,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 1100,
+            "complete": False,
+        },
+    )
+    m_705 = pm.build_profile_model(_make_account([]), catalog, activity_view=act_705)
+    assert len(m_705.last_7_days.cards) == 1
+    assert m_705.last_7_days.cards[0].attempts_delta == 600
+    assert m_705.last_7_days.cards[0].multi_source_not_summed is True
+
+    # bulk_barrier hides Last 7 Days entirely.
+    act_bulk = _activity_payload(
+        coverage_flags=["bulk_barrier"],
+        activity=act["activity"][:1],
+        attempt_coverage={
+            "candidateKeys": 1,
+            "comparableKeys": 1,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": None,
+            "complete": False,
+        },
+    )
+    m_bulk = pm.build_profile_model(_make_account([]), catalog, activity_view=act_bulk)
+    assert m_bulk.last_7_days.visible is False
+    assert m_bulk.last_7_days.hidden_reason == "bulk_barrier"
+
+
+# ---------------------------------------------------------------------------
+# 7. Local Import Static Display (Never Forges 7-Day History)
+# ---------------------------------------------------------------------------
+
+
+def test_local_import_static_profile_no_fake_7d_and_missing_stars_degradation():
+    local_save = {
+        "account": {"account_id": 42, "player_id": 99, "username": "LocalUser"},
+        "snapshot": {"source": "file", "imported_at": 1700000000},
+        "stats": {"stars": 3000, "moons": 500, "demons": 50},
+        "levels": {
+            "online:9001": {
+                "completed": True,
+                "normal_percent": 100,
+                "practice_percent": 100,
+                "sources": {
+                    "normal": {"completed": True, "attempts": 500, "normal_percent": 100, "practice_percent": 100}
+                },
+            },
+            "online:9002": {
+                "completed": True,
+                "normal_percent": 100,
+                "practice_percent": None,
+                "sources": {
+                    "normal": {"completed": True, "attempts": 30, "normal_percent": 100, "practice_percent": None}
+                },
+            },
+            "online:9003": {
+                "completed": True,
+                "normal_percent": 100,
+                "practice_percent": None,
+                "sources": {
+                    "gauntlet": {"completed": True, "attempts": 15, "normal_percent": 100, "practice_percent": None}
+                },
+            },
+        },
+    }
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            9001: pm.GddlEntry(9001, "LocalExtreme", "Extreme", 28.4),
+            9002: pm.GddlEntry(9002, "LocalPlat", "Extreme", None),
+        },
+        aredl_solo={9001: pm.AredlEntry(9001, "LocalExtreme", position=250, status="MainList")},
+        arepl={9002: pm.AredlEntry(9002, "LocalPlat", position=50, status="MainList")},
+    )
+    account = pm.normalize_local_profile(local_save)
+    model = pm.build_profile_model(account, catalog)
+    assert model.header.source_kind == "local"
+    assert model.header.username == "LocalUser"
+    assert model.history_gate.status == "local_profile"
+    assert model.history_gate.eligible is False
+    assert model.last_7_days.visible is False
+    assert model.demon_split.classic.all == 1
+    assert model.demon_split.plat.all == 1
+    assert model.gddl_tier_split.tiered_total == 1
+    # Local saves lack k26 stars, so Non-Demon Split hides rather than showing fake zeros.
+    assert model.non_demon_split.visible is False
+    assert model.non_demon_split.hidden_reason == "missing_level_metadata"
+    assert not model.non_demon_split.gauntlet.verifiable
+
+
+# ---------------------------------------------------------------------------
+# 8. Data Fetching Layer (Sequential Query->Activity, Changes, 409, 503, 401/404, Selection)
+# ---------------------------------------------------------------------------
+
+
+def _sample_query_view(profile: str = "p1", cursor: str = "c1", stars: int = 100) -> dict:
+    return {
+        "schemaVersion": 1,
+        "profile": profile,
+        "cursor": cursor,
+        "username": "SyncedUser",
+        "active": "d1",
+        "devices": [],
+        "display": {"device": None, "stats": {"stars": stars, "moons": 20, "demons": 1}, "icons": {"cube": 5}},
+        "current": {
+            "levels": {
+                "online:501:normal:0": {"normal": 100, "attempts": 250, "stars": 10, "length": 3}
+            },
+            "unresolvedSlots": [],
+        },
+        "disk": {"levels": {}},
+        "history": {
+            "online:501:normal:0": {"normal": 100, "won": 1, "stars": 10, "length": 3}
+        },
+        "completed": ["online:501"],
+        "excluded": [],
+        "manualHardest": None,
+    }
+
+
+def test_profile_source_sequential_fetch_changes_409_503_and_auth_eviction():
+    cache = ps.QueryViewCache(max_entries=4)
+    calls: list[tuple[str, dict]] = []
+
+    def requester(owner, action, *, timeout=10.0, **fields):
+        calls.append((action, fields))
+        if action == "query":
+            return _sample_query_view(cursor="c1", stars=100)
+        if action == "changes":
+            if fields["since"] == "c1":
+                return {
+                    "schemaVersion": 1,
+                    "profile": "p1",
+                    "cursor": "c2",
+                    "since": "c1",
+                    "active": "d1",
+                    "devices": [],
+                    "display": {"device": None, "stats": {"stars": 110, "moons": 20, "demons": 1}, "icons": {"cube": 5}},
+                    "current": None,
+                    "disk": None,
+                    "history": {},
+                    "completed": {},
+                    "username": "SyncedUser",
+                    "excluded": [],
+                    "manualHardest": None,
+                }
+            raise ps.FullRefreshRequiredError("409")
+        if action == "activity":
+            cursor = "c2" if calls[-2][0] == "changes" else "c1"
+            return dict(_activity_payload(profile="p1"), cursor=cursor)
+        raise AssertionError(f"Unexpected action {action}")
+
+    # First call: full /v1/bot/query followed sequentially by /v1/bot/activity.
+    b1 = ps.fetch_service_profile("u1", "p1", include_activity=True, requester=requester, cache=cache, env_url="http://local")
+    assert [c[0] for c in calls] == ["query", "activity"]
+    assert b1.account.stats["stars"] == 100
+    assert b1.used_incremental_changes is False
+
+    # Second call: uses incremental /v1/bot/changes with since="c1", then /v1/bot/activity.
+    calls.clear()
+    b2 = ps.fetch_service_profile("u1", "p1", include_activity=True, requester=requester, cache=cache, env_url="http://local")
+    assert [c[0] for c in calls] == ["changes", "activity"]
+    assert b2.used_incremental_changes is True
+    assert b2.account.stats["stars"] == 110
+
+    # Third call: /v1/bot/changes returns 409 -> falls back to full /v1/bot/query.
+    calls.clear()
+    b3 = ps.fetch_service_profile("u1", "p1", include_activity=True, requester=requester, cache=cache, env_url="http://local")
+    assert [c[0] for c in calls] == ["changes", "query", "activity"]
+    assert b3.refreshed_after_409 is True
+
+    # 503 on /v1/bot/activity degrades gracefully to static card.
+    def busy_requester(owner, action, *, timeout=10.0, **fields):
+        if action == "activity":
+            raise ps.ServiceBusyError("busy", retry_after=2)
+        return requester(owner, action, timeout=timeout, **fields)
+
+    b_busy = ps.fetch_service_profile("u1", "p1", include_activity=True, requester=busy_requester, cache=cache, env_url="http://local")
+    assert b_busy.activity_view is None
+    assert b_busy.activity_degraded_reason == "activity_busy"
+    assert b_busy.account.stats["stars"] == 110
+
+    # 401/404 MUST evict cache and raise (never return stale data).
+    def missing_activity(owner, action, *, timeout=10.0, **fields):
+        if action == "activity":
+            raise remote.Missing("gone")
+        return requester(owner, action, timeout=timeout, **fields)
+
+    with pytest.raises(remote.Missing):
+        ps.fetch_service_profile("u1", "p1", include_activity=True, requester=missing_activity, cache=cache, env_url="http://local")
+    assert cache.get("http://local", "u1", "p1") is None
+
+
+def test_profile_source_selection_switch_and_local_fallback(monkeypatch):
+    # Switching active profile mid-flight must discard stale response.
+    with pytest.raises(ps.SelectionChangedError):
+        ps.fetch_service_profile(
+            "u1",
+            "p1",
+            requester=lambda owner, action, **kw: _sample_query_view() if action == "query" else _activity_payload(),
+            cache=ps.QueryViewCache(),
+            env_url="http://local",
+            verify_selection=lambda: "p2",
+        )
+
+    # Lightweight /v1/bot/summary timestamp helper (v7 & v6).
+    ts_v7 = ps.fetch_summary_timestamps(
+        "u1",
+        "p1",
+        requester=lambda owner, action, **kw: {
+            "schemaVersion": 1,
+            "profile": "p1",
+            "firstBaselineAt": "2026-12-27T08:30:00.000Z",
+            "historyAvailableAt": "2026-12-27T08:30:00.000Z",
+            "lastDiskAt": "2026-12-28T10:00:00.000Z",
+        },
+    )
+    assert ts_v7["historyAvailableAt"] == "2026-12-27T08:30:00.000Z"
+
+    ts_v6 = ps.fetch_summary_timestamps(
+        "u1", "p1", requester=lambda owner, action, **kw: {"schemaVersion": 1, "profile": "p1"}
+    )
+    assert ts_v6 == {"firstBaselineAt": None, "historyAvailableAt": None, "lastDiskAt": None}
+
+    # Local fallback via load_profile_view_model when no remote profile is selected.
+    monkeypatch.setattr(
+        ps.remote,
+        "selected",
+        SimpleNamespace(read_only=False, lookup=lambda owner: None),
+    )
+    monkeypatch.setattr(
+        ps.store,
+        "profiles",
+        SimpleNamespace(
+            read_only=False,
+            lookup=lambda owner: {
+                "account": {"account_id": 7, "player_id": 8, "username": "OfflineHero"},
+                "snapshot": {"source": "file", "imported_at": 1700000000},
+                "stats": {"stars": 120, "moons": 10, "demons": 1},
+                "levels": {},
+            },
+        ),
+    )
+    model = ps.load_profile_view_model("u1", catalog=pm.CatalogSnapshot())
+    assert model is not None
+    assert model.header.username == "OfflineHero"
+    assert model.header.source_kind == "local"
+    assert model.history_gate.status == "local_profile"
+
+
+def test_service_request_status_codes_and_auth(monkeypatch):
+    monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
+    monkeypatch.setenv("GD_BOT_TOKEN", "a" * 32)
+    captured = {}
+
+    class FakeClient:
+        status = 200
+        body = {"ok": True}
+        headers = {}
+
+        def __init__(self, **kwargs):
+            captured["client_kwargs"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            captured["url"] = url
+            captured["headers"] = headers
+            captured["json"] = json
+            return SimpleNamespace(
+                status_code=self.status,
+                headers=self.headers,
+                json=lambda: self.body,
+            )
+
+    monkeypatch.setattr(ps.httpx, "Client", FakeClient)
+
+    res = ps.service_request("qq:bot:1", "query", profile="p1")
+    assert res == {"ok": True}
+    assert captured["url"] == f"{remote.LOCAL_URL}/v1/bot/query"
+    assert captured["headers"]["Accept-Encoding"] == "gzip"
+    assert captured["client_kwargs"]["trust_env"] is False
+
+    FakeClient.status = 401
+    with pytest.raises(ps.ServiceAuthError):
+        ps.service_request("qq:bot:1", "query", profile="p1")
+
+    FakeClient.status = 404
+    with pytest.raises(remote.Missing):
+        ps.service_request("qq:bot:1", "query", profile="p1")
+
+    FakeClient.status = 409
+    with pytest.raises(ps.FullRefreshRequiredError):
+        ps.service_request("qq:bot:1", "changes", profile="p1", since="c1")
+
+    FakeClient.status = 503
+    FakeClient.headers = {"Retry-After": "2"}
+    with pytest.raises(ps.ServiceBusyError) as exc_info:
+        ps.service_request("qq:bot:1", "activity", profile="p1")
+    assert exc_info.value.retry_after == 2
+
+
+def test_load_local_catalog_and_to_dict_serializable():
+    catalog = pm.load_local_catalog(include_level_cache=False)
+    account, synth_cat = _make_bulk_demons(5, 2)
+    model = pm.build_profile_model(
+        account, synth_cat, denominators=SAMPLE_DENOMINATORS
+    )
+    payload = model.to_dict()
+    assert payload["header"]["username"] == "SynthPlayer"
+    assert payload["top"]["layout"] == "dual"
+    assert isinstance(catalog.gddl, dict)
+
+
+
+def test_variant_rank_never_implies_solo_or_two_player_clear():
+    levels = [_make_level(i, length=5 if i >= 30 else 3) for i in (10, 11, 12, 30, 31)]
+    catalog = pm.CatalogSnapshot(
+        gddl={i: pm.GddlEntry(i, str(i), "Insane", 20.0) for i in (10, 11, 12)},
+        aredl_solo={i: pm.AredlEntry(i, str(i), 3, "MainList") for i in (10, 11, 12)},
+        aredl_two_player={10: pm.AredlEntry(10, "10", 200, "MainList", True)},
+        gddl_two_player_ids=frozenset({11}),
+        arepl={30: pm.AredlEntry(30, "YOU", 151, "MainList", True)},
+        platinfo={i: pm.PlatCatalogEntry(i, str(i), pemonlist=3) for i in (30, 31)},
+        other_two_player_ids=frozenset({31}),
+    )
+    model = pm.build_profile_model(_make_account(levels), catalog)
+    assert [e.level_id for e in model.top.classic.entries] == [12]
+    assert model.top.classic.hardest.demon_difficulty == "Insane"
+    assert model.demon_split.classic.counts["Insane"] == 3
+    assert model.demon_split.plat.all == 2
+    assert not model.top.plat.entries
+    for number in (10, 30):
+        pinned = pm.build_profile_model(
+            _make_account(levels, manual_hardest=f"online:{number}"), catalog
+        )
+        entry = (pinned.top.classic if number == 10 else pinned.top.plat).hardest
+        assert entry.is_manual and entry.rank_value is None and entry.gddl_tier is None
+
+
+def test_incomplete_numerators_and_conflicts():
+    account, catalog = _make_bulk_demons(0, 84, plat_easy_count=84)
+    account.levels["online:99999"] = _make_level(99999, length=5)
+    view = pm.build_profile_model(account, catalog, denominators=SAMPLE_DENOMINATORS)
+    assert view.demon_split.plat.unclassified == 1
+    assert not view.collection.visible
+    assert view.collection.skipped_reasons["plat:Easy"] == "incomplete_numerator"
+    daily = _make_level(22, source_key="daily:1")
+    conflict = _make_level(22, stars=6, extra_sources=daily.sources)
+    view = pm.build_profile_model(_make_account([conflict]), catalog)
+    assert not view.non_demon_split.metadata_complete
+
+
+@pytest.mark.parametrize("cursor", ["next", "newer"])
+def test_activity_catch_up_is_bounded(cursor):
+    calls = []
+
+    def request(owner, action, **kwargs):
+        calls.append(action)
+        if action == "activity":
+            return dict(_activity_payload(), cursor="next")
+        return _sample_query_view(cursor="old" if len(calls) == 1 else cursor)
+
+    result = ps.fetch_service_profile("u", "p1", include_activity=True, requester=request)
+    assert calls == ["query", "activity", "query"]
+    assert (result.activity_view is not None) == (cursor == "next")
+    if cursor == "newer":
+        assert result.activity_degraded_reason == "cursor_mismatch"
+
+
+def test_default_profile_skips_activity():
+    actions = []
+
+    def request(owner, action, **kwargs):
+        actions.append(action)
+        return _sample_query_view()
+
+    bundle = ps.fetch_service_profile("user", "p1", requester=request)
+    assert actions == ["query"]
+    assert bundle.activity_view is None
+
+
+def test_static_profile_render_layouts():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xiaozu_bot.plugins.gdaccount import profile_render
+
+    header = {"username": "LongName" * 15, "stats": {"stars": 123456, "moons": 23456, "demons": 10123}}
+    empty = pm.build_profile_model(_make_account([], **header), pm.CatalogSnapshot())
+    classic, charts = _make_bulk_demons(100, 0)
+    single = pm.build_profile_model(classic, charts)
+    combined, charts = _make_bulk_demons(100, 84, plat_easy_count=84)
+    dual = pm.build_profile_model(combined, charts)
+    full = pm.build_profile_model(combined, charts, denominators=SAMPLE_DENOMINATORS)
+    heights = []
+    for view in (empty, single, dual, full):
+        data = profile_render.render(view, {100001: b"corrupt"})
+        with Image.open(BytesIO(data)) as img:
+            img.load()
+            assert img.width == 1440
+            assert img.mode == "RGB"
+            heights.append(img.height)
+    assert heights[0] < heights[1] < heights[2] < heights[3]
+    assert profile_render._star().mode == "RGBA"
+
+
+def test_activity_render_is_opt_in_and_preserves_static_layout(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xiaozu_bot.plugins.gdaccount import profile_render as render
+
+    account, catalog = _make_bulk_demons(10, 0)
+    baseline = render.render(pm.build_profile_model(account, catalog))
+    wins = [{"namespace": "online", "id": 100001, "evidence": "play_report"}]
+    labels = []
+    original = render._label
+
+    def track(draw, x, y, text, *args, **kwargs):
+        labels.append(str(text))
+        return original(draw, x, y, text, *args, **kwargs)
+
+    monkeypatch.setattr(render, "_label", track)
+    rows = [
+        {"namespace": "online", "id": 999, "source": "normal", "length": 5,
+         "attempts": [{"insideDelta": 1200, "flags": ["missing_base"]}]},
+        {"namespace": "online", "id": 998, "source": "normal", "length": 3,
+         "normal": {"best": 53}, "attempts": [{"insideDelta": 745, "flags": []}]},
+    ]
+    for count in range(3):
+        act = _activity_payload(
+            wins=wins, activity=rows[:count], coverage_flags=["missing_base"],
+            attempt_coverage={"complete": False, "comparableKeys": count, "comparableSubtotal": 1945},
+        )
+        view = pm.build_profile_model(account, catalog, activity_view=act)
+        assert render.render(view) == baseline
+        labels.clear()
+        png = render.render(view, {999: b"invalid"}, show_activity=True)
+        assert labels.count("+ 7 Days") == 1
+        assert "+1" in labels and "+0" not in labels
+        assert ("≥1,200 Att" in labels) == (count > 0)
+        assert ("+745 Att" in labels) == (count == 2)
+        assert [x for x in labels if x.startswith("PB ")] == (["PB 53%"] if count == 2 else [])
+        with Image.open(BytesIO(png)) as result, Image.open(BytesIO(baseline)) as static:
+            assert result.height - static.height == (render.ACTIVITY_HEIGHT + render.GAP if count else 0)
+        act["asOf"] = "2027-01-04T08:29:59.000Z"
+        early = pm.build_profile_model(account, catalog, activity_view=act)
+        assert render.render(early, show_activity=True) == baseline
+
+
+async def test_homepage_command_static_and_selection_guard(monkeypatch, stub_httpx):
+    from xiaozu_bot.plugins import gdaccount
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
+    monkeypatch.setenv("GD_BOT_TOKEN", "t" * 32)
+    monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: "p1"))
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
+    monkeypatch.setattr(gdaccount, "owner", lambda bot, event: "synthetic")
+    stub_httpx.post("/v1/bot/query", json=_sample_query_view())
+    stub_httpx.post("/v1/bot/summary", json={"profile": "p1", "device": None})
+    sent = []
+
+    async def send(bot, event, image):
+        sent.append(image)
+
+    async def covers(entries):
+        return {}
+
+    monkeypatch.setattr(gdaccount, "send_image", send)
+    monkeypatch.setattr(command.b50, "covers", covers)
+    await gdaccount.handle_gdprofile("bot", "group", "")
+    assert len(sent) == 1 and sent[0].startswith(b"\x89PNG")
+    assert [r.url.path for r in stub_httpx.requests] == ["/v1/bot/query", "/v1/bot/summary"]
+    monkeypatch.setattr(remote, "request", lambda *a, **kw: {"profile": "p1", "device": "changed"})
+    assert isinstance(await command.generate("synthetic"), str)
+
+    async def switch(entries):
+        remote.selected.lookup = lambda owner: "other"
+        return {}
+
+    monkeypatch.setattr(command.b50, "covers", switch)
+    assert isinstance(await command.generate("synthetic"), str)
+
+
+async def test_homepage_local_or_missing(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: None))
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
+    profiles = {}
+    monkeypatch.setattr(ps.store, "profiles", SimpleNamespace(read_only=False, lookup=profiles.get))
+    assert isinstance(await command.generate("synthetic"), str)
+    profiles["synthetic"] = {"account": {"username": "demo"}, "levels": {}, "stats": {}}
+    assert (await command.generate("synthetic")).startswith(b"\x89PNG")
+
+
+async def test_online_avatar_replaces_complete_save_palette(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    user = SimpleNamespace(user_name="DEMO", account_id=12, color=0, color2=15,
+                           color3=7, acc_glow=True, acc_icon=18)
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: user)
+    header = SimpleNamespace(username="demo", account_id=12,
+                             icons={"cube": 2, "color1": 50, "color2": 25})
+    icons = await command._avatar(header)
+    assert (icons["cube"], icons["color1"], icons["color2"]) == (18, 0, 15)
+    assert icons["glow"] and icons["glowColor"] == 7
+    assert header.icons["color1"] == 50
+    user.account_id = 13
+    assert not await command._avatar(header)
+    user.account_id = 12
+    user.user_name = "DemoTwo"
+    assert not await command._avatar(header)
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
+    assert not await command._avatar(header)

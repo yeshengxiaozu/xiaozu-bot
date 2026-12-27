@@ -1,0 +1,2198 @@
+"""Pure offline normalization and statistical model for *gdprofile.
+
+This module is decoupled from Pillow rendering, NoneBot message handling, and
+network I/O. Given a normalized account view (synced query or local import),
+an optional rolling168h activity payload, an offline local chart catalog, and
+optional external Demon denominators, it computes the complete profile view
+model ready for the rendering layer.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+from . import read_model
+
+DEMON_DIFFICULTIES: tuple[str, ...] = (
+    "Easy",
+    "Medium",
+    "Hard",
+    "Insane",
+    "Extreme",
+)
+NON_DEMON_BUCKETS: tuple[str, ...] = (
+    "auto",
+    "easy",
+    "normal",
+    "hard",
+    "harder",
+    "insane",
+)
+_DEMON_DIFFICULTY_SET = frozenset(DEMON_DIFFICULTIES)
+_STARS_TO_NON_DEMON: dict[int, str] = {
+    1: "auto",
+    2: "easy",
+    3: "normal",
+    4: "hard",
+    5: "hard",
+    6: "harder",
+    7: "harder",
+    8: "insane",
+    9: "insane",
+}
+
+# Static official main level names (1..22) so offline lookups never hit network.
+OFFICIAL_MAIN_LEVEL_NAMES: dict[int, str] = {
+    1: "Stereo Madness",
+    2: "Back on Track",
+    3: "Polargeist",
+    4: "Dry Out",
+    5: "Base After Base",
+    6: "Can't Let Go",
+    7: "Jumper",
+    8: "Time Machine",
+    9: "Cycles",
+    10: "xStep",
+    11: "Clutterfunk",
+    12: "Theory of Everything",
+    13: "Electroman Adventures",
+    14: "Clubstep",
+    15: "Electrodynamix",
+    16: "Hexagon Force",
+    17: "Blast Processing",
+    18: "Theory of Everything 2",
+    19: "Geometrical Dominator",
+    20: "Deadlocked",
+    21: "Fingerdash",
+    22: "Dash",
+}
+_OFFICIAL_TO_GDDL_ID: dict[int, int] = {
+    official_num: gddl_id for gddl_id, official_num in read_model.OFFICIAL.items()
+}
+
+# Threshold constants from GDPROFILE_PLAN.md and ACTIVITY_API.md.
+EXPECTED_ACTIVITY_WINDOW = "rolling168h"
+MODE_SHARE_THRESHOLD_PCT = 20
+MODE_COMPLETION_THRESHOLD_PCT = 50
+COLLECTION_THRESHOLD_PCT = 30
+COMPACT_DEMON_TOTAL_LIMIT = 5
+NON_DEMON_DELTA_MIN_TOTAL = 25
+TOP_LIMIT = 5
+TIER_ROWS_PER_COL = 5
+DEFAULT_MAX_GDDL_TIER = 39
+
+_ORIGINAL_KEY_RE = re.compile(r"^(official|online):([1-9][0-9]*)$")
+_PLAT_TIER_NUM_RE = re.compile(r"^\s*([1-9][0-9]*)\b")
+# Provisional ranking policy notes exposed for downstream callers and review.
+PROVISIONAL_RANKING_POLICIES: tuple[str, ...] = (
+    "auto_top_excludes_known_two_player_variants",
+    "classic_top_unlisted_extreme_uses_gddl_tier_then_level_id",
+    "plat_top_priority_arepl_then_pemonlist_then_platinfo_tier",
+    "plat_top_same_platinfo_tier_tiebreak_uses_level_id_pending_policy",
+)
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and len(text) <= 12:
+            number = int(text)
+            return number if number > 0 else None
+    return None
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    return None
+
+
+def _finite_positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def parse_original_key(key: Any) -> tuple[str, int] | None:
+    """Parse 'official:<id>' or 'online:<id>' with a positive integer ID."""
+    if not isinstance(key, str):
+        return None
+    match = _ORIGINAL_KEY_RE.fullmatch(key)
+    if not match:
+        return None
+    return match.group(1), int(match.group(2))
+
+
+def gddl_tier_bucket(rating: float | None) -> int | None:
+    """Round a positive finite GDDL decimal rating half-up to an integer tier."""
+    value = _finite_positive_float(rating)
+    if value is None:
+        return None
+    return max(1, math.floor(value + 0.5))
+
+
+def log_bar_width(count: int, max_count: int, bar_width: int) -> int:
+    """Compute the Plan C logarithmic tier bar width in pixels."""
+    if max_count <= 0 or count <= 0 or bar_width <= 0:
+        return 0
+    return round(bar_width * math.log1p(2 * count) / math.log1p(2 * max_count))
+
+
+def parse_plat_tier_number(tier_label: str | None) -> int | None:
+    """Extract leading integer tier from Platinfo labels such as '9 - CRUEL'."""
+    if not isinstance(tier_label, str):
+        return None
+    match = _PLAT_TIER_NUM_RE.match(tier_label)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+# ---------------------------------------------------------------------------
+# Offline Catalog & External Denominator Inputs
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GddlEntry:
+    level_id: int
+    name: str | None = None
+    difficulty: str | None = None
+    rating: float | None = None
+
+
+@dataclass(frozen=True)
+class AredlEntry:
+    level_id: int
+    name: str | None = None
+    position: int | None = None
+    status: str | None = None
+    two_player: bool = False
+
+
+@dataclass(frozen=True)
+class PlatCatalogEntry:
+    level_id: int
+    name: str | None = None
+    tier: str | None = None
+    pemonlist: int | None = None
+    tpl: int | None = None
+
+
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    """Immutable offline chart snapshot injected into the pure stats engine."""
+
+    gddl: Mapping[int, GddlEntry] = field(default_factory=dict)
+    aredl_solo: Mapping[int, AredlEntry] = field(default_factory=dict)
+    aredl_two_player: Mapping[int, AredlEntry] = field(default_factory=dict)
+    arepl: Mapping[int, AredlEntry] = field(default_factory=dict)
+    platinfo: Mapping[int, PlatCatalogEntry] = field(default_factory=dict)
+    unrated_names: Mapping[int, str] = field(default_factory=dict)
+    gddl_two_player_ids: frozenset[int] = frozenset()
+    gddl_fetched_at: str | None = None
+    extra_name_lookup: Callable[[int], str | None] | None = None
+
+    other_two_player_ids: frozenset[int] = frozenset()
+
+    def has_two_player(self, level_id: int) -> bool:
+        return (
+            level_id in self.gddl_two_player_ids
+            or level_id in self.aredl_two_player
+            or level_id in self.other_two_player_ids
+            or (level_id in self.arepl and self.arepl[level_id].two_player)
+        )
+
+    @property
+    def gddl_available(self) -> bool:
+        return bool(self.gddl)
+
+    def lookup_name(self, namespace: str, level_id: int) -> str | None:
+        if namespace == "official":
+            return OFFICIAL_MAIN_LEVEL_NAMES.get(level_id)
+        row = self.gddl.get(level_id)
+        if row and row.name:
+            return row.name
+        for table in (self.aredl_solo, self.aredl_two_player, self.arepl):
+            entry = table.get(level_id)
+            if entry and entry.name:
+                return entry.name
+        plat = self.platinfo.get(level_id)
+        if plat and plat.name:
+            return plat.name
+        unrated_name = self.unrated_names.get(level_id)
+        if unrated_name:
+            return unrated_name
+        if self.extra_name_lookup is not None:
+            try:
+                found = self.extra_name_lookup(level_id)
+                if isinstance(found, str) and found.strip():
+                    return found.strip()
+            except Exception:
+                return None
+        return None
+
+
+def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
+    """Snapshot the in-memory gdlevelsearch charts without touching the network."""
+    from ..gdlevelsearch.api import (
+        aredlapi,
+        cache,
+        gddl_store,
+        platapi,
+        unratedlevels,
+    )
+
+    with gddl_store._lock:
+        gddl_rows: dict[int, GddlEntry] = {}
+        for level_id, row in gddl_store.by_id.items():
+            if not isinstance(level_id, int) or level_id <= 0:
+                continue
+            diff = row.get("difficulty")
+            gddl_rows[level_id] = GddlEntry(
+                level_id=level_id,
+                name=str(row["name"]).strip() if row.get("name") else None,
+                difficulty=diff if diff in _DEMON_DIFFICULTY_SET else None,
+                rating=_finite_positive_float(row.get("rating")),
+            )
+        two_player_ids = frozenset(gddl_store._two_player_ids)
+        gddl_stamp = gddl_store.fetched_at
+
+    with aredlapi._lock:
+        aredl_solo: dict[int, AredlEntry] = {}
+        for level_id, entry in aredlapi.aredl_solo_dict.items():
+            if isinstance(level_id, int) and level_id > 0:
+                aredl_solo[level_id] = AredlEntry(
+                    level_id=level_id,
+                    name=entry.name or None,
+                    position=_positive_int(entry.position),
+                    status=entry.status,
+                    two_player=False,
+                )
+        aredl_two_player: dict[int, AredlEntry] = {}
+        for level_id, entry in aredlapi.aredl_two_player_dict.items():
+            if isinstance(level_id, int) and level_id > 0:
+                aredl_two_player[level_id] = AredlEntry(
+                    level_id=level_id,
+                    name=entry.name or None,
+                    position=_positive_int(entry.position),
+                    status=entry.status,
+                    two_player=True,
+                )
+        arepl: dict[int, AredlEntry] = {}
+        other_two_player_ids: set[int] = set()
+        for entry in aredlapi.arepllevels:
+            level_id = _positive_int(entry.level_id)
+            if level_id is None:
+                continue
+            # Keep variant evidence even if a solo row wins the lookup.
+            if entry.two_player:
+                other_two_player_ids.add(level_id)
+            existing = arepl.get(level_id)
+            candidate = AredlEntry(
+                level_id=level_id,
+                name=entry.name or None,
+                position=_positive_int(entry.position),
+                status=entry.status,
+                two_player=bool(entry.two_player),
+            )
+            if existing is None or (existing.two_player and not candidate.two_player):
+                arepl[level_id] = candidate
+
+    plat_rows: dict[int, PlatCatalogEntry] = {}
+    for raw_id, entry in list(platapi.platdata_by_id.items()):
+        if not entry.is_main:
+            continue
+        level_id = _positive_int(raw_id)
+        if level_id is None:
+            continue
+        if any(name.strip().upper().endswith("(2P)") for name in entry.derived_levels):
+            other_two_player_ids.add(level_id)
+        plat_rows[level_id] = PlatCatalogEntry(
+            level_id=level_id,
+            name=entry.name or None,
+            tier=entry.tier or None,
+            pemonlist=_positive_int(entry.pemonlist),
+            tpl=_positive_int(entry.tpl),
+        )
+
+    with unratedlevels._lock:
+        unrated_names = {
+            level_id: entry.name
+            for level_id, entry in unratedlevels.by_id.items()
+            if isinstance(level_id, int) and level_id > 0 and entry.name
+        }
+
+    def _disk_name(level_id: int) -> str | None:
+        cached = cache.read_json("levels", str(level_id))
+        if not isinstance(cached, dict):
+            return None
+        name = cached.get("level_name")
+        return name.strip() if isinstance(name, str) and name.strip() else None
+
+    return CatalogSnapshot(
+        gddl=gddl_rows,
+        aredl_solo=aredl_solo,
+        aredl_two_player=aredl_two_player,
+        arepl=arepl,
+        platinfo=plat_rows,
+        unrated_names=unrated_names,
+        gddl_two_player_ids=two_player_ids,
+        other_two_player_ids=frozenset(other_two_player_ids),
+        gddl_fetched_at=gddl_stamp,
+        extra_name_lookup=_disk_name if include_level_cache else None,
+    )
+
+
+@dataclass(frozen=True)
+class DemonDenominators:
+    """External Rated Demon counts per mode and sub-difficulty (from Boomlings)."""
+
+    classic: Mapping[str, int | None] = field(default_factory=dict)
+    plat: Mapping[str, int | None] = field(default_factory=dict)
+    as_of: str | None = None
+
+    def get(self, mode: str, difficulty: str) -> int | None:
+        table = self.classic if mode == "classic" else self.plat if mode == "plat" else None
+        if table is None:
+            return None
+        return _positive_int(table.get(difficulty))
+
+    def mode_total(self, mode: str) -> int | None:
+        """Return total denominator only when all 5 sub-difficulties are valid."""
+        values = [self.get(mode, diff) for diff in DEMON_DIFFICULTIES]
+        if any(v is None for v in values):
+            return None
+        return sum(v for v in values if v is not None)
+
+
+# ---------------------------------------------------------------------------
+# Normalized Intermediate Records
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NormalizedSource:
+    source_key: str  # "normal", "gauntlet", "daily:123", "weekly:100001", "event:200001"
+    origin: str  # "normal", "gauntlet", "daily", "weekly", "event"
+    slot: int | None
+    completed: bool
+    normal_percent: int | None
+    practice_percent: int | None
+    attempts: int | None
+    stars: int | None
+    length: int | None
+
+
+@dataclass(frozen=True)
+class NormalizedLevel:
+    original_key: str  # "official:14" or "online:12345"
+    namespace: str  # "official" | "online"
+    level_id: int
+    completed: bool
+    excluded: bool
+    sources: dict[str, NormalizedSource]
+    normal_percent: int | None
+    practice_percent: int | None
+    stars: int | None
+    length: int | None
+    stars_conflict: bool
+    length_conflict: bool
+    mode_conflict: bool
+
+
+@dataclass(frozen=True)
+class NormalizedAccountInput:
+    source_kind: str  # "service" | "local"
+    profile_mode: str  # "merged" | "single" | "local"
+    username: str
+    stats: dict[str, int | None]
+    icons: dict[str, Any]
+    levels: dict[str, NormalizedLevel]
+    excluded: frozenset[str]
+    manual_hardest: str | None
+    unresolved_slots: tuple[int, ...] = ()
+    account_id: int | None = None
+    player_id: int | None = None
+    imported_at: int | None = None
+
+
+@dataclass(frozen=True)
+class ClassifiedLevel:
+    namespace: str
+    level_id: int
+    mode: str  # "classic" | "plat" | "unknown"
+    mode_source: str  # "profile_length" | "aredl" | "arepl" | "platinfo" | "gddl_tier_fallback" | "official" | "conflict" | "unknown"
+    category: str  # "demon" | "non_demon" | "unrated" | "official" | "conflict" | "unknown"
+    demon_difficulty: str | None  # "Easy".."Extreme" or None (unclassified demon)
+    non_demon_bucket: str | None  # "auto".."insane" or None
+    gddl_rating: float | None
+    gddl_tier: int | None
+    is_unrated: bool
+    conflict_reasons: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# Output View Models for Rendering Layer
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class HeaderModel:
+    username: str
+    source_kind: str  # "service" | "local"
+    profile_mode: str  # "merged" | "single" | "local"
+    stars: int | None
+    moons: int | None
+    demons: int | None
+    stats: dict[str, int | None]
+    icons: dict[str, Any]
+    account_id: int | None = None
+
+
+@dataclass(frozen=True)
+class TopEntry:
+    position: int  # Personal 1-based rank (1 = Hardest, 2..5 = Top 2..5)
+    namespace: str
+    level_id: int
+    name: str | None
+    display_name: str
+    name_missing: bool
+    mode: str  # "classic" | "plat"
+    is_manual: bool
+    is_unrated: bool
+    rank_source: str  # "aredl" | "gddl" | "arepl" | "pemonlist" | "platinfo_tier" | "tpl" | "manual_unranked"
+    rank_value: float | None
+    rank_display: str | None
+    gddl_tier: float | None = None
+    demon_difficulty: str | None = None
+    is_approximate_order: bool = False
+    sort_basis: str = ""
+
+
+@dataclass(frozen=True)
+class ModeTopSection:
+    mode: str  # "classic" | "plat"
+    visible: bool
+    expanded_reason: str | None
+    hidden_reason: str | None
+    compact: bool
+    demon_count: int
+    total_denominator: int | None
+    completion_ratio: float | None
+    hardest: TopEntry | None
+    entries: tuple[TopEntry, ...]
+    unranked_demon_count: int
+    manual_hardest_applied: bool
+
+
+@dataclass(frozen=True)
+class TopOverviewSection:
+    layout: str  # "dual" | "classic_only" | "plat_only" | "undetermined"
+    compact: bool
+    classic: ModeTopSection
+    plat: ModeTopSection
+    classic_demons: int
+    plat_demons: int
+    manual_hardest_ignored_reason: str | None = None
+    provisional_policies: tuple[str, ...] = PROVISIONAL_RANKING_POLICIES
+
+
+@dataclass(frozen=True)
+class EntryCountItem:
+    key: str  # "weekly" | "daily" | "gauntlet" | "event"
+    count: int | None
+    resolved_count: int
+    unresolved_count: int
+    verifiable: bool
+    visible: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class DemonSplitRow:
+    mode: str  # "classic" | "plat"
+    counts: dict[str, int]  # Easy..Extreme
+    unclassified: int
+    classified_total: int
+    all: int
+    deltas: dict[str, int] | None  # Easy..Extreme (None when 7d ineligible/unknown)
+    unclassified_delta: int | None
+    all_delta: int | None
+
+
+@dataclass(frozen=True)
+class DemonSplitSection:
+    visible: bool
+    classic: DemonSplitRow
+    plat: DemonSplitRow
+    unknown_mode_demons: int
+    weekly: EntryCountItem
+    gauntlet: EntryCountItem
+    event: EntryCountItem
+    delta_status: str  # "shown" | "confirmed_zero" | "hidden_gate" | "unavailable"
+    delta_visible: bool
+    delta_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class NonDemonSplitRow:
+    mode: str  # "classic" | "plat"
+    counts: dict[str, int]  # auto..insane
+    all: int
+    deltas: dict[str, int] | None  # auto..insane
+    all_delta: int | None
+
+
+@dataclass(frozen=True)
+class NonDemonSplitSection:
+    visible: bool
+    hidden_reason: str | None
+    metadata_complete: bool
+    classic: NonDemonSplitRow
+    plat: NonDemonSplitRow
+    unknown_mode_non_demons: int
+    daily: EntryCountItem
+    gauntlet: EntryCountItem
+    event: EntryCountItem
+    delta_status: str  # "shown" | "below_threshold" | "confirmed_zero" | "hidden_gate" | "unavailable"
+    delta_visible: bool
+    delta_total: int | None
+    delta_threshold: int = NON_DEMON_DELTA_MIN_TOTAL
+    delta_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TierCell:
+    tier: int
+    count: int
+    is_zero: bool
+
+
+@dataclass(frozen=True)
+class GddlTierSplitSection:
+    visible: bool
+    hidden_reason: str | None
+    tiered_total: int
+    untiered_classic_demons: int
+    max_tier: int
+    max_cell_count: int
+    column_count: int
+    rows_per_column: int
+    columns: tuple[tuple[TierCell, ...], ...]
+
+
+@dataclass(frozen=True)
+class CollectionItem:
+    mode: str  # "classic" | "plat"
+    difficulty: str  # "Easy".."Extreme"
+    completed: int
+    denominator: int
+    ratio: float
+    percent: float
+    is_complete: bool
+
+
+@dataclass(frozen=True)
+class CollectionSection:
+    visible: bool
+    hidden_reason: str | None
+    denominator_as_of: str | None
+    items: tuple[CollectionItem, ...]
+    skipped_reasons: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HistoryGateStatus:
+    eligible: bool
+    status: str  # "open" | "warming_up_8d" | "awaiting_first_baseline" | "missing_timestamps" | "local_profile" | "activity_unavailable" | "unsupported_window" | "clock_skew" | "truncated"
+    reason: str | None
+    window_kind: str | None
+    as_of: str | None
+    first_baseline_at: str | None
+    history_available_at: str | None
+    last_disk_at: str | None
+    enabled_at: str | None
+    unlock_at: str | None
+    elapsed_seconds: int | None
+    remaining_seconds: int | None
+
+
+@dataclass(frozen=True)
+class FocusLevelCard:
+    namespace: str
+    level_id: int
+    name: str | None
+    display_name: str
+    name_missing: bool
+    mode: str  # "classic" | "plat" | "unknown"
+    source: str
+    attempts_delta: int
+    delta_kind: str  # "exact" | "lower_bound"
+    is_lower_bound: bool
+    attempt_flags: tuple[str, ...]
+    share: float | None  # Only set when attemptCoverage.complete == True
+    normal_pb: int | None
+    show_pb_bar: bool
+    pb_raised: bool | None
+    multi_source_not_summed: bool = False
+
+
+@dataclass(frozen=True)
+class Last7DaysSection:
+    visible: bool
+    status: str  # "shown" | "confirmed_empty" | "hidden_gate" | "truncated" | "unavailable"
+    hidden_reason: str | None
+    coverage_mode: str  # "complete" | "partial" | "unavailable"
+    share_available: bool
+    comparable_subtotal: int | None
+    cards: tuple[FocusLevelCard, ...]
+    layout: str  # "hidden" | "single_full" | "dual_row"
+    rejected_overlap_levels: int = 0
+    rejected_unreliable_levels: int = 0
+    rejected_ambiguous_multi_source: int = 0
+    below_threshold_levels: int = 0
+
+
+@dataclass(frozen=True)
+class DiagnosticsSummary:
+    official_completed_count: int
+    unrated_completed_count: int
+    unknown_level_count: int
+    conflict_level_count: int
+    unresolved_slots_count: int
+    ignored_non_strict_wins: int
+    catalog_gddl_available: bool
+    catalog_gddl_fetched_at: str | None
+    activity_degraded_reason: str | None = None
+    degraded_reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ProfileViewModel:
+    header: HeaderModel
+    top: TopOverviewSection
+    last_7_days: Last7DaysSection
+    demon_split: DemonSplitSection
+    non_demon_split: NonDemonSplitSection
+    gddl_tier_split: GddlTierSplitSection
+    collection: CollectionSection
+    history_gate: HistoryGateStatus
+    seven_day_legend_anchor: str | None  # "last_7_days" | "demon_split" | "non_demon_split" | None
+    diagnostics: DiagnosticsSummary
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+# ---------------------------------------------------------------------------
+# Input Normalization (Synced Query View & Local Import View)
+# ---------------------------------------------------------------------------
+
+
+def _extract_int_field(value: Any, *, minimum: int = 0, maximum: int = 2**53 - 1) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if minimum <= value <= maximum:
+        return value
+    return None
+
+
+def _parse_source_key(source_key: str) -> tuple[str, int | None]:
+    if ":" in source_key:
+        origin, raw_slot = source_key.split(":", 1)
+        return origin, _positive_int(raw_slot)
+    return source_key, None
+
+
+def _merge_source_metadata(
+    sources: Mapping[str, NormalizedSource],
+) -> tuple[int | None, int | None, bool, bool, bool]:
+    """Merge stars and length across sources: normal first, detect conflicts."""
+    ordered = sorted(sources.values(), key=lambda s: (s.source_key != "normal", s.source_key))
+    stars_values = [s.stars for s in ordered if s.stars is not None]
+    length_values = [s.length for s in ordered if s.length is not None]
+
+    stars = stars_values[0] if stars_values else None
+    length = length_values[0] if length_values else None
+
+    stars_conflict = len(set(stars_values)) > 1
+    length_conflict = len(set(length_values)) > 1
+    distinct_modes = {"plat" if v == 5 else "classic" for v in length_values}
+    mode_conflict = len(distinct_modes) > 1
+    return stars, length, stars_conflict, length_conflict, mode_conflict
+
+
+def normalize_service_query(
+    query_view: Mapping[str, Any], expected_profile: str
+) -> NormalizedAccountInput:
+    """Normalize a raw /v1/bot/query response via read_model.from_query."""
+    read_view = read_model.from_query(query_view, expected_profile)
+    raw_current_levels = ((query_view.get("current") or {}).get("levels")) or {}
+    excluded = frozenset(
+        k for k in (read_view.get("excluded") or ()) if parse_original_key(k) is not None
+    )
+    display = query_view.get("display")
+    if isinstance(display, Mapping) and "device" in display:
+        profile_mode = "single" if display.get("device") else "merged"
+    else:
+        profile_mode = "single" if query_view.get("active") else "merged"
+
+    levels: dict[str, NormalizedLevel] = {}
+    for original_key, rec in read_view["levels"].items():
+        parsed = parse_original_key(original_key)
+        if parsed is None:
+            continue
+        namespace, level_id = parsed
+        normalized_sources: dict[str, NormalizedSource] = {}
+        for source_key, row in (rec.get("sources") or {}).items():
+            origin, slot = _parse_source_key(source_key)
+            wire_key = f"{original_key}:{origin}:{slot or 0}"
+            history = row.get("history") or {}
+            disk = row.get("disk") or {}
+            live = raw_current_levels.get(wire_key) or {}
+            # Prefer history (persisted best metadata), fall back to current/disk.
+            stars = next(
+                (
+                    val
+                    for container in (history, live, disk)
+                    if (val := _extract_int_field(container.get("stars"), minimum=0, maximum=255))
+                    is not None
+                ),
+                None,
+            )
+            length = next(
+                (
+                    val
+                    for container in (history, live, disk)
+                    if (val := _extract_int_field(container.get("length"), minimum=0, maximum=5))
+                    is not None
+                ),
+                None,
+            )
+            normalized_sources[source_key] = NormalizedSource(
+                source_key=source_key,
+                origin=origin,
+                slot=slot,
+                completed=bool(row.get("completed")),
+                normal_percent=_extract_int_field(
+                    row.get("normal_percent"), minimum=0, maximum=100
+                ),
+                practice_percent=_extract_int_field(
+                    row.get("practice_percent"), minimum=0, maximum=100
+                ),
+                attempts=_non_negative_int(row.get("attempts")),
+                stars=stars,
+                length=length,
+            )
+
+        stars, length, stars_conflict, length_conflict, mode_conflict = (
+            _merge_source_metadata(normalized_sources)
+        )
+        levels[original_key] = NormalizedLevel(
+            original_key=original_key,
+            namespace=namespace,
+            level_id=level_id,
+            completed=bool(rec.get("completed")) and original_key not in excluded,
+            excluded=original_key in excluded,
+            sources=normalized_sources,
+            normal_percent=_extract_int_field(
+                rec.get("normal_percent"), minimum=0, maximum=100
+            ),
+            practice_percent=_extract_int_field(
+                rec.get("practice_percent"), minimum=0, maximum=100
+            ),
+            stars=stars,
+            length=length,
+            stars_conflict=stars_conflict,
+            length_conflict=length_conflict,
+            mode_conflict=mode_conflict,
+        )
+
+    raw_stats = read_view.get("stats") or {}
+    stats = {
+        str(k): _non_negative_int(v)
+        for k, v in raw_stats.items()
+        if isinstance(k, str)
+    }
+    raw_icons = read_view.get("icons") or {}
+    icons = dict(raw_icons) if isinstance(raw_icons, Mapping) else {}
+    unresolved = tuple(
+        slot
+        for raw_slot in (read_view.get("unresolved_slots") or ())
+        if (slot := _positive_int(raw_slot)) is not None
+    )
+    manual_hardest = read_view.get("manual_hardest")
+    if parse_original_key(manual_hardest) is None:
+        manual_hardest = None
+
+    return NormalizedAccountInput(
+        source_kind="service",
+        profile_mode=profile_mode,
+        username=str(read_view.get("username") or ""),
+        stats=stats,
+        icons=icons,
+        levels=levels,
+        excluded=excluded,
+        manual_hardest=manual_hardest,
+        unresolved_slots=unresolved,
+    )
+
+
+def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccountInput:
+    """Normalize a local imported profile from AccountStore (state.json)."""
+    account = local_profile.get("account") or {}
+    snapshot = local_profile.get("snapshot") or {}
+    raw_stats = local_profile.get("stats") or {}
+    raw_levels = local_profile.get("levels") or {}
+
+    levels: dict[str, NormalizedLevel] = {}
+    for original_key, rec in raw_levels.items():
+        parsed = parse_original_key(original_key)
+        if parsed is None or not isinstance(rec, Mapping):
+            continue
+        namespace, level_id = parsed
+        normalized_sources: dict[str, NormalizedSource] = {}
+        for source_key, row in (rec.get("sources") or {}).items():
+            if not isinstance(row, Mapping):
+                continue
+            origin, slot = _parse_source_key(source_key)
+            stars = _extract_int_field(row.get("stars"), minimum=0, maximum=255)
+            length = _extract_int_field(row.get("length"), minimum=0, maximum=5)
+            normalized_sources[source_key] = NormalizedSource(
+                source_key=source_key,
+                origin=origin,
+                slot=slot,
+                completed=bool(row.get("completed")),
+                normal_percent=_extract_int_field(
+                    row.get("normal_percent"), minimum=0, maximum=100
+                ),
+                practice_percent=_extract_int_field(
+                    row.get("practice_percent"), minimum=0, maximum=100
+                ),
+                attempts=_non_negative_int(row.get("attempts")),
+                stars=stars,
+                length=length,
+            )
+
+        stars, length, stars_conflict, length_conflict, mode_conflict = (
+            _merge_source_metadata(normalized_sources)
+        )
+        levels[original_key] = NormalizedLevel(
+            original_key=original_key,
+            namespace=namespace,
+            level_id=level_id,
+            completed=bool(rec.get("completed")),
+            excluded=False,
+            sources=normalized_sources,
+            normal_percent=_extract_int_field(
+                rec.get("normal_percent"), minimum=0, maximum=100
+            ),
+            practice_percent=_extract_int_field(
+                rec.get("practice_percent"), minimum=0, maximum=100
+            ),
+            stars=stars,
+            length=length,
+            stars_conflict=stars_conflict,
+            length_conflict=length_conflict,
+            mode_conflict=mode_conflict,
+        )
+
+    stats = {
+        str(k): _non_negative_int(v)
+        for k, v in raw_stats.items()
+        if isinstance(k, str)
+    }
+    return NormalizedAccountInput(
+        source_kind="local",
+        profile_mode="local",
+        username=str(account.get("username") or ""),
+        stats=stats,
+        icons=dict(local_profile.get("icons") or {}),
+        levels=levels,
+        excluded=frozenset(),
+        manual_hardest=None,
+        unresolved_slots=(),
+        account_id=_positive_int(account.get("account_id")),
+        player_id=_positive_int(account.get("player_id")),
+        imported_at=_non_negative_int(snapshot.get("imported_at")),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Classification Engine (Mode + Demon / Non-Demon / Unrated / Unknown)
+# ---------------------------------------------------------------------------
+
+
+def _infer_mode_without_length(
+    level_id: int, catalog: CatalogSnapshot
+) -> tuple[str, str]:
+    """Infer mode conservatively when profile length is absent.
+
+    Never guesses Plat from an empty GDDL rating or Classic from Platinfo miss.
+    """
+    in_aredl = level_id in catalog.aredl_solo or level_id in catalog.aredl_two_player
+    in_arepl = level_id in catalog.arepl
+    in_platinfo = level_id in catalog.platinfo
+
+    if in_aredl and (in_arepl or in_platinfo):
+        return "unknown", "conflict"
+    if in_aredl:
+        return "classic", "aredl"
+    if in_arepl:
+        return "plat", "arepl"
+    if in_platinfo:
+        return "plat", "platinfo"
+
+    # GDDL only assigns numeric Tier 1..39 to Classic Demons; allow this
+    # fallback strictly when length is absent (e.g. local imports).
+    gddl_row = catalog.gddl.get(level_id)
+    if gddl_row is not None and gddl_row.rating is not None:
+        return "classic", "gddl_tier_fallback"
+    return "unknown", "unknown"
+
+
+def _resolve_demon_difficulty(
+    level_id: int, mode: str, catalog: CatalogSnapshot
+) -> str | None:
+    """Resolve Demon sub-difficulty from local snapshots (GDDL first)."""
+    gddl_row = catalog.gddl.get(level_id)
+    if gddl_row is not None and gddl_row.difficulty in _DEMON_DIFFICULTY_SET:
+        return gddl_row.difficulty
+    if mode == "classic" and (
+        level_id in catalog.aredl_solo or level_id in catalog.aredl_two_player
+    ):
+        return "Extreme"
+    if mode == "plat" and level_id in catalog.arepl:
+        return "Extreme"
+    return None
+
+
+def classify_level(
+    namespace: str,
+    level_id: int,
+    *,
+    stars: int | None,
+    length: int | None,
+    stars_conflict: bool,
+    mode_conflict: bool,
+    catalog: CatalogSnapshot,
+) -> ClassifiedLevel:
+    """Classify one deduplicated level using current metadata and local snapshots."""
+    if namespace == "official":
+        return ClassifiedLevel(
+            namespace="official",
+            level_id=level_id,
+            mode="classic",
+            mode_source="official",
+            category="official",
+            demon_difficulty=None,
+            non_demon_bucket=None,
+            gddl_rating=None,
+            gddl_tier=None,
+            is_unrated=False,
+        )
+
+    conflicts: list[str] = []
+    if mode_conflict:
+        mode, mode_source = "unknown", "conflict"
+        conflicts.append("mode_conflict")
+    elif length is not None:
+        if length == 5:
+            mode, mode_source = "plat", "profile_length"
+        elif 0 <= length <= 4:
+            mode, mode_source = "classic", "profile_length"
+        else:
+            mode, mode_source = "unknown", "unknown"
+    else:
+        mode, mode_source = _infer_mode_without_length(level_id, catalog)
+        if mode_source == "conflict":
+            conflicts.append("catalog_mode_conflict")
+
+    gddl_row = catalog.gddl.get(level_id)
+    gddl_rating = gddl_row.rating if (gddl_row and mode == "classic") else None
+    gddl_tier = gddl_tier_bucket(gddl_rating) if gddl_rating is not None else None
+
+    if stars_conflict:
+        conflicts.append("stars_conflict")
+        return ClassifiedLevel(
+            namespace=namespace,
+            level_id=level_id,
+            mode=mode,
+            mode_source=mode_source,
+            category="conflict",
+            demon_difficulty=None,
+            non_demon_bucket=None,
+            gddl_rating=gddl_rating,
+            gddl_tier=gddl_tier,
+            is_unrated=False,
+            conflict_reasons=tuple(conflicts),
+        )
+
+    if stars is not None:
+        if stars == 0:
+            return ClassifiedLevel(
+                namespace=namespace,
+                level_id=level_id,
+                mode=mode,
+                mode_source=mode_source,
+                category="unrated",
+                demon_difficulty=None,
+                non_demon_bucket=None,
+                gddl_rating=None,
+                gddl_tier=None,
+                is_unrated=True,
+                conflict_reasons=tuple(conflicts),
+            )
+        if 1 <= stars <= 9:
+            return ClassifiedLevel(
+                namespace=namespace,
+                level_id=level_id,
+                mode=mode,
+                mode_source=mode_source,
+                category="non_demon",
+                demon_difficulty=None,
+                non_demon_bucket=_STARS_TO_NON_DEMON[stars],
+                gddl_rating=None,
+                gddl_tier=None,
+                is_unrated=False,
+                conflict_reasons=tuple(conflicts),
+            )
+        if stars == 10:
+            demon_diff = _resolve_demon_difficulty(level_id, mode, catalog)
+            return ClassifiedLevel(
+                namespace=namespace,
+                level_id=level_id,
+                mode=mode,
+                mode_source=mode_source,
+                category="demon",
+                demon_difficulty=demon_diff,
+                non_demon_bucket=None,
+                gddl_rating=gddl_rating,
+                gddl_tier=gddl_tier,
+                is_unrated=False,
+                conflict_reasons=tuple(conflicts),
+            )
+        return ClassifiedLevel(
+            namespace=namespace,
+            level_id=level_id,
+            mode=mode,
+            mode_source=mode_source,
+            category="unknown",
+            demon_difficulty=None,
+            non_demon_bucket=None,
+            gddl_rating=None,
+            gddl_tier=None,
+            is_unrated=False,
+            conflict_reasons=tuple(conflicts),
+        )
+
+    # stars is None (local import or pre-v0.7.0 snapshot): only Rated Demon
+    # charts prove Rated Demon status. TPL alone never proves Rated.
+    plat_row = catalog.platinfo.get(level_id)
+    confirmed_rated_demon = (
+        gddl_row is not None
+        or level_id in catalog.aredl_solo
+        or level_id in catalog.aredl_two_player
+        or level_id in catalog.arepl
+        or (plat_row is not None and plat_row.pemonlist is not None)
+    )
+    if confirmed_rated_demon:
+        demon_diff = _resolve_demon_difficulty(level_id, mode, catalog)
+        return ClassifiedLevel(
+            namespace=namespace,
+            level_id=level_id,
+            mode=mode,
+            mode_source=mode_source,
+            category="demon",
+            demon_difficulty=demon_diff,
+            non_demon_bucket=None,
+            gddl_rating=gddl_rating,
+            gddl_tier=gddl_tier,
+            is_unrated=False,
+            conflict_reasons=tuple(conflicts),
+        )
+
+    return ClassifiedLevel(
+        namespace=namespace,
+        level_id=level_id,
+        mode=mode,
+        mode_source=mode_source,
+        category="unknown",
+        demon_difficulty=None,
+        non_demon_bucket=None,
+        gddl_rating=None,
+        gddl_tier=None,
+        is_unrated=False,
+        conflict_reasons=tuple(conflicts),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Ranking Policies (Encapsulated & Isolated for Provisional Rules)
+# ---------------------------------------------------------------------------
+
+
+def _build_top_entry(
+    *,
+    position: int,
+    namespace: str,
+    level_id: int,
+    mode: str,
+    is_manual: bool,
+    is_unrated: bool,
+    rank_source: str,
+    rank_value: float | None,
+    rank_display: str | None,
+    gddl_tier: float | None,
+    demon_difficulty: str | None,
+    is_approximate_order: bool,
+    sort_basis: str,
+    catalog: CatalogSnapshot,
+) -> TopEntry:
+    name = catalog.lookup_name(namespace, level_id)
+    return TopEntry(
+        position=position,
+        namespace=namespace,
+        level_id=level_id,
+        name=name,
+        display_name=name or f"Level #{level_id}",
+        name_missing=name is None,
+        mode=mode,
+        is_manual=is_manual,
+        is_unrated=is_unrated,
+        rank_source=rank_source,
+        rank_value=rank_value,
+        rank_display=rank_display,
+        gddl_tier=gddl_tier,
+        demon_difficulty=demon_difficulty,
+        is_approximate_order=is_approximate_order,
+        sort_basis=sort_basis,
+    )
+
+
+def rank_classic_candidates(
+    classic_demons: list[ClassifiedLevel], catalog: CatalogSnapshot
+) -> tuple[list[tuple[tuple[Any, ...], dict[str, Any]]], int]:
+    """Rank Classic Rated Demon candidates.
+
+    Order:
+    1. AREDL MainList solo rank ascending.
+    2. Extreme Demons without AREDL MainList rank, by GDDL decimal tier desc.
+    3. Other Demons, by GDDL decimal tier desc.
+    Tie-break: original level_id ascending.
+    """
+    ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    unranked = 0
+    for item in classic_demons:
+        level_id = item.level_id
+        if catalog.has_two_player(level_id):
+            unranked += 1
+            continue
+        solo = catalog.aredl_solo.get(level_id)
+        solo_pos = solo.position if solo and solo.status == "MainList" else None
+        tier = item.gddl_rating
+
+        if solo_pos is not None:
+            ranked.append(
+                (
+                    (0, solo_pos, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "aredl",
+                        "rank_value": solo_pos,
+                        "rank_display": f"AREDL #{solo_pos}",
+                        "gddl_tier": tier,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": False,
+                        "sort_basis": f"aredl_rank:{solo_pos}",
+                    },
+                )
+            )
+        elif tier is not None:
+            group = 1 if item.demon_difficulty == "Extreme" else 2
+            ranked.append(
+                (
+                    (group, -tier, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "gddl",
+                        "rank_value": tier,
+                        "rank_display": f"GDDL T{tier:.2f}",
+                        "gddl_tier": tier,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": False,
+                        "sort_basis": f"gddl_tier:{tier:.4f}",
+                    },
+                )
+            )
+        else:
+            unranked += 1
+    ranked.sort(key=lambda pair: pair[0])
+    return ranked, unranked
+
+
+def rank_plat_candidates(
+    plat_demons: list[ClassifiedLevel], catalog: CatalogSnapshot
+) -> tuple[list[tuple[tuple[Any, ...], dict[str, Any]]], int]:
+    """Rank Platformer Rated Demon candidates (provisional policy).
+
+    Order:
+    1. AREPL MainList rank ascending.
+    2. Pemonlist rank ascending.
+    3. Platinfo numeric tier descending (approximate; tie-break by level_id
+       ascending without fabricating an exact list rank).
+    """
+    ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    unranked = 0
+    for item in plat_demons:
+        level_id = item.level_id
+        if catalog.has_two_player(level_id):
+            unranked += 1
+            continue
+        arepl = catalog.arepl.get(level_id)
+        arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
+        plat = catalog.platinfo.get(level_id)
+
+        if arepl_pos is not None:
+            ranked.append(
+                (
+                    (0, arepl_pos, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "arepl",
+                        "rank_value": arepl_pos,
+                        "rank_display": f"AREPL #{arepl_pos}",
+                        "gddl_tier": None,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": False,
+                        "sort_basis": f"arepl_rank:{arepl_pos}",
+                    },
+                )
+            )
+        elif plat is not None and plat.pemonlist is not None:
+            ranked.append(
+                (
+                    (1, plat.pemonlist, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "pemonlist",
+                        "rank_value": plat.pemonlist,
+                        "rank_display": f"Pemon #{plat.pemonlist}",
+                        "gddl_tier": None,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": False,
+                        "sort_basis": f"pemonlist_rank:{plat.pemonlist}",
+                    },
+                )
+            )
+        elif plat is not None and (tier_num := parse_plat_tier_number(plat.tier)) is not None:
+            ranked.append(
+                (
+                    (2, -tier_num, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "platinfo_tier",
+                        "rank_value": tier_num,
+                        "rank_display": plat.tier,
+                        "gddl_tier": None,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": True,
+                        "sort_basis": f"platinfo_tier:{tier_num}",
+                    },
+                )
+            )
+        else:
+            unranked += 1
+    ranked.sort(key=lambda pair: pair[0])
+    return ranked, unranked
+
+
+def _manual_hardest_entry(
+    level: NormalizedLevel,
+    classified: ClassifiedLevel,
+    mode: str,
+    catalog: CatalogSnapshot,
+) -> TopEntry:
+    """Build the pinned #1 entry for a validated manualHardest."""
+    level_id = level.level_id
+    is_unrated = classified.is_unrated
+    if level.namespace == "official":
+        gddl_id = _OFFICIAL_TO_GDDL_ID.get(level_id)
+        gddl_row = catalog.gddl.get(gddl_id) if gddl_id is not None else None
+        tier = gddl_row.rating if gddl_row else None
+        return _build_top_entry(
+            position=1,
+            namespace=level.namespace,
+            level_id=level_id,
+            mode="classic",
+            is_manual=True,
+            is_unrated=False,
+            rank_source="gddl" if tier is not None else "manual_unranked",
+            rank_value=tier,
+            rank_display=f"GDDL T{tier:.2f}" if tier is not None else "Official",
+            gddl_tier=tier,
+            demon_difficulty=gddl_row.difficulty if gddl_row else None,
+            is_approximate_order=False,
+            sort_basis="manual_hardest",
+            catalog=catalog,
+        )
+
+    if catalog.has_two_player(level_id):
+        # A manual pin identifies the original, not the variant played.
+        return _build_top_entry(
+            position=1, namespace=level.namespace, level_id=level_id, mode=mode,
+            is_manual=True, is_unrated=is_unrated, rank_source="manual_unranked",
+            rank_value=None, rank_display="Unrated" if is_unrated else None,
+            gddl_tier=None, demon_difficulty=classified.demon_difficulty,
+            is_approximate_order=False, sort_basis="manual_variant_unknown", catalog=catalog,
+        )
+
+    if mode == "classic":
+        if is_unrated:
+            return _build_top_entry(
+                position=1,
+                namespace=level.namespace,
+                level_id=level_id,
+                mode="classic",
+                is_manual=True,
+                is_unrated=True,
+                rank_source="manual_unranked",
+                rank_value=None,
+                rank_display="Unrated",
+                gddl_tier=None,
+                demon_difficulty=None,
+                is_approximate_order=False,
+                sort_basis="manual_hardest_unrated",
+                catalog=catalog,
+            )
+        solo = catalog.aredl_solo.get(level_id)
+        solo_pos = solo.position if solo and solo.status == "MainList" else None
+        tier = classified.gddl_rating
+        if solo_pos is not None:
+            source, val, label = "aredl", solo_pos, f"AREDL #{solo_pos}"
+        elif tier is not None:
+            source, val, label = "gddl", tier, f"GDDL T{tier:.2f}"
+        else:
+            source, val, label = "manual_unranked", None, None
+        return _build_top_entry(
+            position=1,
+            namespace=level.namespace,
+            level_id=level_id,
+            mode="classic",
+            is_manual=True,
+            is_unrated=False,
+            rank_source=source,
+            rank_value=val,
+            rank_display=label,
+            gddl_tier=tier,
+            demon_difficulty=classified.demon_difficulty,
+            is_approximate_order=False,
+            sort_basis="manual_hardest",
+            catalog=catalog,
+        )
+
+    # Plat manual hardest: allow TPL rank display even for Unrated levels.
+    arepl = catalog.arepl.get(level_id)
+    arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
+    plat = catalog.platinfo.get(level_id)
+    if not is_unrated and arepl_pos is not None:
+        source, val, label = "arepl", arepl_pos, f"AREPL #{arepl_pos}"
+    elif not is_unrated and plat is not None and plat.pemonlist is not None:
+        source, val, label = "pemonlist", plat.pemonlist, f"Pemon #{plat.pemonlist}"
+    elif plat is not None and plat.tpl is not None:
+        source = "tpl"
+        val = plat.tpl
+        label = f"TPL #{plat.tpl} · Unrated" if is_unrated else f"TPL #{plat.tpl}"
+    elif plat is not None and plat.tier:
+        source = "platinfo_tier"
+        val = parse_plat_tier_number(plat.tier)
+        label = f"{plat.tier} · Unrated" if is_unrated else plat.tier
+    else:
+        source = "manual_unranked"
+        val = None
+        label = "Unrated" if is_unrated else None
+
+    return _build_top_entry(
+        position=1,
+        namespace=level.namespace,
+        level_id=level_id,
+        mode="plat",
+        is_manual=True,
+        is_unrated=is_unrated,
+        rank_source=source,
+        rank_value=val,
+        rank_display=label,
+        gddl_tier=None,
+        demon_difficulty=None if is_unrated else classified.demon_difficulty,
+        is_approximate_order=source == "platinfo_tier",
+        sort_basis="manual_hardest_unrated" if is_unrated else "manual_hardest",
+        catalog=catalog,
+    )
+
+
+def _assemble_mode_top(
+    mode: str,
+    ranked_rows: list[tuple[tuple[Any, ...], dict[str, Any]]],
+    unranked_count: int,
+    manual_entry: TopEntry | None,
+    catalog: CatalogSnapshot,
+) -> tuple[tuple[TopEntry, ...], bool]:
+    entries: list[TopEntry] = []
+    seen_ids: set[tuple[str, int]] = set()
+    if manual_entry is not None:
+        entries.append(manual_entry)
+        seen_ids.add((manual_entry.namespace, manual_entry.level_id))
+
+    for _, meta in ranked_rows:
+        if len(entries) >= TOP_LIMIT:
+            break
+        identity = (meta["namespace"], meta["level_id"])
+        if identity in seen_ids:
+            continue
+        seen_ids.add(identity)
+        entries.append(
+            _build_top_entry(
+                position=len(entries) + 1,
+                namespace=meta["namespace"],
+                level_id=meta["level_id"],
+                mode=mode,
+                is_manual=False,
+                is_unrated=False,
+                rank_source=meta["rank_source"],
+                rank_value=meta["rank_value"],
+                rank_display=meta["rank_display"],
+                gddl_tier=meta["gddl_tier"],
+                demon_difficulty=meta["demon_difficulty"],
+                is_approximate_order=meta["is_approximate_order"],
+                sort_basis=meta["sort_basis"],
+                catalog=catalog,
+            )
+        )
+    return tuple(entries), manual_entry is not None
+
+
+def _evaluate_mode_expansion(
+    mode: str,
+    count: int,
+    total_demons: int,
+    mode_denominator: int | None,
+    has_candidates: bool,
+    has_manual: bool,
+) -> tuple[bool, str | None, str | None, float | None]:
+    completion_ratio: float | None = None
+    reliable_denom = mode_denominator is not None and mode_denominator > 0 and count <= mode_denominator
+    if reliable_denom and mode_denominator is not None:
+        completion_ratio = count / mode_denominator
+
+    if not has_candidates:
+        return False, None, "no_candidates", completion_ratio
+    if has_manual:
+        return True, "manual_hardest", None, completion_ratio
+    if total_demons > 0 and 100 * count >= MODE_SHARE_THRESHOLD_PCT * total_demons:
+        return True, "share_gte_20pct", None, completion_ratio
+    if (
+        reliable_denom
+        and mode_denominator is not None
+        and 100 * count >= MODE_COMPLETION_THRESHOLD_PCT * mode_denominator
+    ):
+        return True, "completion_gte_50pct", None, completion_ratio
+    return False, None, "below_expansion_threshold", completion_ratio
+
+
+# ---------------------------------------------------------------------------
+# GDDL Tier Split & Collection
+# ---------------------------------------------------------------------------
+
+
+def _build_gddl_tier_split(
+    classic_demons: list[ClassifiedLevel],
+) -> GddlTierSplitSection:
+    counts_by_tier: dict[int, int] = {}
+    untiered = 0
+    for item in classic_demons:
+        if item.gddl_tier is None:
+            untiered += 1
+        else:
+            counts_by_tier[item.gddl_tier] = counts_by_tier.get(item.gddl_tier, 0) + 1
+
+    tiered_total = sum(counts_by_tier.values())
+    if tiered_total == 0:
+        return GddlTierSplitSection(
+            visible=False,
+            hidden_reason="no_tiered_classic_demons",
+            tiered_total=0,
+            untiered_classic_demons=untiered,
+            max_tier=0,
+            max_cell_count=0,
+            column_count=0,
+            rows_per_column=TIER_ROWS_PER_COL,
+            columns=(),
+        )
+
+    max_tier = max(counts_by_tier)
+    max_cell_count = max(counts_by_tier.values())
+    col_count = (max_tier + TIER_ROWS_PER_COL - 1) // TIER_ROWS_PER_COL
+    upper_bound = max(DEFAULT_MAX_GDDL_TIER, max_tier)
+    columns: list[tuple[TierCell, ...]] = []
+    for col_idx in range(col_count):
+        start_tier = col_idx * TIER_ROWS_PER_COL + 1
+        end_tier = min(start_tier + TIER_ROWS_PER_COL - 1, upper_bound)
+        cells = tuple(
+            TierCell(
+                tier=t,
+                count=counts_by_tier.get(t, 0),
+                is_zero=counts_by_tier.get(t, 0) == 0,
+            )
+            for t in range(start_tier, end_tier + 1)
+        )
+        columns.append(cells)
+
+    return GddlTierSplitSection(
+        visible=True,
+        hidden_reason=None,
+        tiered_total=tiered_total,
+        untiered_classic_demons=untiered,
+        max_tier=max_tier,
+        max_cell_count=max_cell_count,
+        column_count=col_count,
+        rows_per_column=TIER_ROWS_PER_COL,
+        columns=tuple(columns),
+    )
+
+
+def _build_collection(
+    demon_counts: dict[str, dict[str, int]],
+    denominators: DemonDenominators | None,
+    *,
+    gddl_available: bool,
+    incomplete_modes: set[str],
+) -> CollectionSection:
+    if denominators is None:
+        return CollectionSection(
+            visible=False,
+            hidden_reason="missing_denominators",
+            denominator_as_of=None,
+            items=(),
+        )
+    if not gddl_available:
+        return CollectionSection(
+            visible=False,
+            hidden_reason="catalog_unavailable",
+            denominator_as_of=denominators.as_of,
+            items=(),
+        )
+
+    items: list[CollectionItem] = []
+    skipped: dict[str, str] = {}
+    for mode in ("classic", "plat"):
+        for diff in DEMON_DIFFICULTIES:
+            key = f"{mode}:{diff}"
+            denom = denominators.get(mode, diff)
+            completed = demon_counts[mode][diff]
+            if denom is None or denom <= 0:
+                skipped[key] = "missing_denominator"
+                continue
+            # A stale total must never lower the player's confirmed count.
+            denom = max(completed, denom)
+            if mode in incomplete_modes:
+                skipped[key] = "incomplete_numerator"
+                continue
+            if 100 * completed < COLLECTION_THRESHOLD_PCT * denom:
+                continue
+            ratio = completed / denom
+            items.append(
+                CollectionItem(
+                    mode=mode,
+                    difficulty=diff,
+                    completed=completed,
+                    denominator=denom,
+                    ratio=ratio,
+                    percent=ratio * 100.0,
+                    is_complete=completed == denom,
+                )
+            )
+
+    return CollectionSection(
+        visible=bool(items),
+        hidden_reason=None if items else "no_qualified_tiers",
+        denominator_as_of=denominators.as_of,
+        items=tuple(items),
+        skipped_reasons=skipped,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Entry Counts
+# ---------------------------------------------------------------------------
+
+
+def _compute_entry_counts(
+    account: NormalizedAccountInput,
+    classified_levels: Mapping[str, ClassifiedLevel],
+) -> tuple[EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem]:
+    """Compute verifiable entry counts (never added into Split All)."""
+    weekly_slots: set[int] = set()
+    daily_slots: set[int] = set()
+    event_demon_slots: set[int] = set()
+    event_non_demon_slots: set[int] = set()
+    event_unknown_slots: set[int] = set()
+
+    gauntlet_demon = 0
+    gauntlet_non_demon = 0
+    gauntlet_unknown = 0
+
+    for original_key, level in account.levels.items():
+        if not level.completed or level.excluded or level.namespace != "online":
+            continue
+        classified = classified_levels[original_key]
+        for src in level.sources.values():
+            if not src.completed:
+                continue
+            if src.origin == "weekly" and src.slot is not None:
+                weekly_slots.add(src.slot)
+            elif src.origin == "daily" and src.slot is not None:
+                daily_slots.add(src.slot)
+            elif src.origin == "event" and src.slot is not None:
+                if classified.category == "demon":
+                    event_demon_slots.add(src.slot)
+                elif classified.category == "non_demon":
+                    event_non_demon_slots.add(src.slot)
+                elif classified.category in ("unknown", "conflict"):
+                    event_unknown_slots.add(src.slot)
+            elif src.origin == "gauntlet":
+                if classified.category == "demon":
+                    gauntlet_demon += 1
+                elif classified.category == "non_demon":
+                    gauntlet_non_demon += 1
+                elif classified.category in ("unknown", "conflict"):
+                    gauntlet_unknown += 1
+
+    unresolved_daily = sum(1 for s in account.unresolved_slots if s < 100_000)
+    unresolved_weekly = sum(
+        1 for s in account.unresolved_slots if 100_000 <= s < 200_000
+    )
+    unresolved_event = sum(1 for s in account.unresolved_slots if s >= 200_000)
+
+    weekly_verifiable = unresolved_weekly == 0
+    weekly = EntryCountItem(
+        key="weekly",
+        count=len(weekly_slots) if weekly_verifiable else None,
+        resolved_count=len(weekly_slots),
+        unresolved_count=unresolved_weekly,
+        verifiable=weekly_verifiable,
+        visible=weekly_verifiable and len(weekly_slots) > 0,
+        reason=None if weekly_verifiable else "unresolved_slots",
+    )
+
+    daily_verifiable = unresolved_daily == 0
+    daily = EntryCountItem(
+        key="daily",
+        count=len(daily_slots) if daily_verifiable else None,
+        resolved_count=len(daily_slots),
+        unresolved_count=unresolved_daily,
+        verifiable=daily_verifiable,
+        visible=daily_verifiable and len(daily_slots) > 0,
+        reason=None if daily_verifiable else "unresolved_slots",
+    )
+
+    gauntlet_verifiable = gauntlet_unknown == 0
+    demon_gauntlet = EntryCountItem(
+        key="gauntlet",
+        count=gauntlet_demon if gauntlet_verifiable else None,
+        resolved_count=gauntlet_demon,
+        unresolved_count=gauntlet_unknown,
+        verifiable=gauntlet_verifiable,
+        visible=gauntlet_verifiable and gauntlet_demon > 0,
+        reason=None if gauntlet_verifiable else "missing_level_metadata",
+    )
+    non_demon_gauntlet = EntryCountItem(
+        key="gauntlet",
+        count=gauntlet_non_demon if gauntlet_verifiable else None,
+        resolved_count=gauntlet_non_demon,
+        unresolved_count=gauntlet_unknown,
+        verifiable=gauntlet_verifiable,
+        visible=gauntlet_verifiable and gauntlet_non_demon > 0,
+        reason=None if gauntlet_verifiable else "missing_level_metadata",
+    )
+
+    event_verifiable = unresolved_event == 0 and len(event_unknown_slots) == 0
+    demon_event = EntryCountItem(
+        key="event",
+        count=len(event_demon_slots) if event_verifiable else None,
+        resolved_count=len(event_demon_slots),
+        unresolved_count=unresolved_event + len(event_unknown_slots),
+        verifiable=event_verifiable,
+        visible=event_verifiable and len(event_demon_slots) > 0,
+        reason=(
+            None
+            if event_verifiable
+            else ("unresolved_slots" if unresolved_event else "missing_level_metadata")
+        ),
+    )
+    non_demon_event = EntryCountItem(
+        key="event",
+        count=len(event_non_demon_slots) if event_verifiable else None,
+        resolved_count=len(event_non_demon_slots),
+        unresolved_count=unresolved_event + len(event_unknown_slots),
+        verifiable=event_verifiable,
+        visible=event_verifiable and len(event_non_demon_slots) > 0,
+        reason=(
+            None
+            if event_verifiable
+            else ("unresolved_slots" if unresolved_event else "missing_level_metadata")
+        ),
+    )
+    return weekly, demon_gauntlet, demon_event, daily, non_demon_gauntlet, non_demon_event
+
+
+# ---------------------------------------------------------------------------
+# Main Pure Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def build_profile_model(
+    account: NormalizedAccountInput,
+    catalog: CatalogSnapshot,
+    *,
+    denominators: DemonDenominators | None = None,
+    activity_view: Mapping[str, Any] | None = None,
+    activity_degraded_reason: str | None = None,
+) -> ProfileViewModel:
+    """Compute the complete *gdprofile view model from offline inputs."""
+    classified_levels: dict[str, ClassifiedLevel] = {}
+    for original_key, level in account.levels.items():
+        classified_levels[original_key] = classify_level(
+            level.namespace,
+            level.level_id,
+            stars=level.stars,
+            length=level.length,
+            stars_conflict=level.stars_conflict,
+            mode_conflict=level.mode_conflict,
+            catalog=catalog,
+        )
+
+    demon_counts = {
+        "classic": dict.fromkeys(DEMON_DIFFICULTIES, 0),
+        "plat": dict.fromkeys(DEMON_DIFFICULTIES, 0),
+    }
+    demon_unclassified = {"classic": 0, "plat": 0}
+    unknown_mode_demons = 0
+
+    non_demon_counts = {
+        "classic": dict.fromkeys(NON_DEMON_BUCKETS, 0),
+        "plat": dict.fromkeys(NON_DEMON_BUCKETS, 0),
+    }
+    unknown_mode_non_demons = 0
+
+    classic_demons: list[ClassifiedLevel] = []
+    plat_demons: list[ClassifiedLevel] = []
+
+    official_completed = 0
+    unrated_completed = 0
+    unknown_completed = 0
+    conflict_completed = 0
+    completed_online_with_stars = 0
+    completed_online_total = 0
+
+    for original_key, level in account.levels.items():
+        if not level.completed or level.excluded:
+            continue
+        classified = classified_levels[original_key]
+        if classified.category == "official":
+            official_completed += 1
+            continue
+        completed_online_total += 1
+        if level.stars is not None:
+            completed_online_with_stars += 1
+
+        if classified.category == "unrated":
+            unrated_completed += 1
+        elif classified.category == "conflict":
+            conflict_completed += 1
+        elif classified.category == "unknown":
+            unknown_completed += 1
+        elif classified.category == "demon":
+            if classified.mode == "classic":
+                classic_demons.append(classified)
+                if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
+                    demon_counts["classic"][classified.demon_difficulty] += 1
+                else:
+                    demon_unclassified["classic"] += 1
+            elif classified.mode == "plat":
+                plat_demons.append(classified)
+                if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
+                    demon_counts["plat"][classified.demon_difficulty] += 1
+                else:
+                    demon_unclassified["plat"] += 1
+            else:
+                unknown_mode_demons += 1
+        elif classified.category == "non_demon":
+            if classified.mode in ("classic", "plat") and classified.non_demon_bucket:
+                non_demon_counts[classified.mode][classified.non_demon_bucket] += 1
+            else:
+                unknown_mode_non_demons += 1
+
+    # Manual Hardest validation (must be an effective clear; affects its own mode only).
+    manual_classic: TopEntry | None = None
+    manual_plat: TopEntry | None = None
+    manual_ignored_reason: str | None = None
+    if account.manual_hardest:
+        m_level = account.levels.get(account.manual_hardest)
+        if m_level is None or not m_level.completed or m_level.excluded:
+            manual_ignored_reason = "not_effectively_completed"
+        else:
+            m_class = classified_levels[account.manual_hardest]
+            if m_class.mode == "classic":
+                manual_classic = _manual_hardest_entry(m_level, m_class, "classic", catalog)
+            elif m_class.mode == "plat":
+                manual_plat = _manual_hardest_entry(m_level, m_class, "plat", catalog)
+            else:
+                manual_ignored_reason = "unknown_mode"
+
+    # Top 5 ranking & mode expansion.
+    classic_ranked, classic_unranked = rank_classic_candidates(classic_demons, catalog)
+    plat_ranked, plat_unranked = rank_plat_candidates(plat_demons, catalog)
+
+    classic_entries, classic_manual_applied = _assemble_mode_top(
+        "classic", classic_ranked, classic_unranked, manual_classic, catalog
+    )
+    plat_entries, plat_manual_applied = _assemble_mode_top(
+        "plat", plat_ranked, plat_unranked, manual_plat, catalog
+    )
+
+    c_count = len(classic_demons)
+    p_count = len(plat_demons)
+    total_demons = c_count + p_count
+    classic_denom_total = denominators.mode_total("classic") if denominators else None
+    plat_denom_total = denominators.mode_total("plat") if denominators else None
+
+    classic_vis, classic_exp, classic_hid, classic_ratio = _evaluate_mode_expansion(
+        "classic",
+        c_count,
+        total_demons,
+        classic_denom_total,
+        bool(classic_entries),
+        classic_manual_applied,
+    )
+    plat_vis, plat_exp, plat_hid, plat_ratio = _evaluate_mode_expansion(
+        "plat",
+        p_count,
+        total_demons,
+        plat_denom_total,
+        bool(plat_entries),
+        plat_manual_applied,
+    )
+
+    visible_entry_count = len(classic_entries if classic_vis else ()) + len(
+        plat_entries if plat_vis else ()
+    )
+    compact_mode = (0 < total_demons < COMPACT_DEMON_TOTAL_LIMIT) or (
+        total_demons == 0 and visible_entry_count > 0
+    )
+    if classic_vis and plat_vis:
+        top_layout = "dual"
+    elif classic_vis:
+        top_layout = "classic_only"
+    elif plat_vis:
+        top_layout = "plat_only"
+    else:
+        top_layout = "undetermined"
+
+    top_section = TopOverviewSection(
+        layout=top_layout,
+        compact=compact_mode,
+        classic=ModeTopSection(
+            mode="classic",
+            visible=classic_vis,
+            expanded_reason=classic_exp,
+            hidden_reason=classic_hid,
+            compact=compact_mode,
+            demon_count=c_count,
+            total_denominator=classic_denom_total,
+            completion_ratio=classic_ratio,
+            hardest=classic_entries[0] if classic_entries else None,
+            entries=classic_entries,
+            unranked_demon_count=classic_unranked,
+            manual_hardest_applied=classic_manual_applied,
+        ),
+        plat=ModeTopSection(
+            mode="plat",
+            visible=plat_vis,
+            expanded_reason=plat_exp,
+            hidden_reason=plat_hid,
+            compact=compact_mode,
+            demon_count=p_count,
+            total_denominator=plat_denom_total,
+            completion_ratio=plat_ratio,
+            hardest=plat_entries[0] if plat_entries else None,
+            entries=plat_entries,
+            unranked_demon_count=plat_unranked,
+            manual_hardest_applied=plat_manual_applied,
+        ),
+        classic_demons=c_count,
+        plat_demons=p_count,
+        manual_hardest_ignored_reason=manual_ignored_reason,
+    )
+
+    # Activity depends on the static classification types above.
+    from .profile_activity import compute_focus, compute_wins, evaluate_history_gate
+
+    gate = evaluate_history_gate(
+        source_kind=account.source_kind,
+        activity_view=activity_view,
+        activity_degraded_reason=activity_degraded_reason,
+    )
+    (
+        demon_deltas,
+        demon_unclassified_deltas,
+        non_demon_deltas,
+        ignored_non_strict_wins,
+        wins_reason,
+    ) = compute_wins(gate, activity_view, account, classified_levels, catalog)
+
+    last_7_days = compute_focus(
+        gate, activity_view, account, classified_levels, catalog
+    )
+
+    # Entry counts (Weekly, Daily, Gauntlet, Event).
+    (
+        weekly_entry,
+        demon_gauntlet,
+        demon_event,
+        daily_entry,
+        non_demon_gauntlet,
+        non_demon_event,
+    ) = _compute_entry_counts(account, classified_levels)
+
+    # Demon Split section.
+    c_demon_classified = sum(demon_counts["classic"].values())
+    p_demon_classified = sum(demon_counts["plat"].values())
+    c_demon_all = c_demon_classified + demon_unclassified["classic"]
+    p_demon_all = p_demon_classified + demon_unclassified["plat"]
+
+    if demon_deltas is not None and demon_unclassified_deltas is not None:
+        c_demon_delta_all = (
+            sum(demon_deltas["classic"].values()) + demon_unclassified_deltas["classic"]
+        )
+        p_demon_delta_all = (
+            sum(demon_deltas["plat"].values()) + demon_unclassified_deltas["plat"]
+        )
+        total_demon_delta = c_demon_delta_all + p_demon_delta_all
+        demon_delta_visible = total_demon_delta > 0
+        demon_delta_status = "shown" if demon_delta_visible else "confirmed_zero"
+        demon_delta_reason = None if demon_delta_visible else "confirmed_zero"
+    else:
+        c_demon_delta_all = None
+        p_demon_delta_all = None
+        demon_delta_visible = False
+        demon_delta_status = (
+            "hidden_gate"
+            if gate.status in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps")
+            else "unavailable"
+        )
+        demon_delta_reason = wins_reason or gate.reason
+
+    demon_split = DemonSplitSection(
+        visible=True,
+        classic=DemonSplitRow(
+            mode="classic",
+            counts=demon_counts["classic"],
+            unclassified=demon_unclassified["classic"],
+            classified_total=c_demon_classified,
+            all=c_demon_all,
+            deltas=demon_deltas["classic"] if demon_deltas is not None else None,
+            unclassified_delta=(
+                demon_unclassified_deltas["classic"]
+                if demon_unclassified_deltas is not None
+                else None
+            ),
+            all_delta=c_demon_delta_all,
+        ),
+        plat=DemonSplitRow(
+            mode="plat",
+            counts=demon_counts["plat"],
+            unclassified=demon_unclassified["plat"],
+            classified_total=p_demon_classified,
+            all=p_demon_all,
+            deltas=demon_deltas["plat"] if demon_deltas is not None else None,
+            unclassified_delta=(
+                demon_unclassified_deltas["plat"]
+                if demon_unclassified_deltas is not None
+                else None
+            ),
+            all_delta=p_demon_delta_all,
+        ),
+        unknown_mode_demons=unknown_mode_demons,
+        weekly=weekly_entry,
+        gauntlet=demon_gauntlet,
+        event=demon_event,
+        delta_status=demon_delta_status,
+        delta_visible=demon_delta_visible,
+        delta_reason=demon_delta_reason,
+    )
+
+    # Non-Demon Split section (hide when profile lacks star metadata rather than showing fake zeros).
+    c_nondemon_all = sum(non_demon_counts["classic"].values())
+    p_nondemon_all = sum(non_demon_counts["plat"].values())
+    total_nondemon = c_nondemon_all + p_nondemon_all
+    metadata_complete = not (unknown_completed or conflict_completed or unknown_mode_non_demons)
+    missing_star_metadata = (
+        total_nondemon == 0
+        and completed_online_total > 0
+        and completed_online_with_stars == 0
+    )
+    non_demon_visible = not missing_star_metadata
+    non_demon_hidden_reason = "missing_level_metadata" if missing_star_metadata else None
+
+    if non_demon_deltas is not None:
+        c_nd_delta_all = sum(non_demon_deltas["classic"].values())
+        p_nd_delta_all = sum(non_demon_deltas["plat"].values())
+        total_nd_delta = c_nd_delta_all + p_nd_delta_all
+        if total_nd_delta > NON_DEMON_DELTA_MIN_TOTAL:
+            nd_delta_visible = True
+            nd_delta_status = "shown"
+            nd_delta_reason = None
+        elif total_nd_delta > 0:
+            nd_delta_visible = False
+            nd_delta_status = "below_threshold"
+            nd_delta_reason = "below_threshold"
+        else:
+            nd_delta_visible = False
+            nd_delta_status = "confirmed_zero"
+            nd_delta_reason = "confirmed_zero"
+    else:
+        c_nd_delta_all = None
+        p_nd_delta_all = None
+        total_nd_delta = None
+        nd_delta_visible = False
+        nd_delta_status = (
+            "hidden_gate"
+            if gate.status in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps")
+            else "unavailable"
+        )
+        nd_delta_reason = wins_reason or gate.reason
+
+    non_demon_split = NonDemonSplitSection(
+        visible=non_demon_visible,
+        hidden_reason=non_demon_hidden_reason,
+        metadata_complete=metadata_complete,
+        classic=NonDemonSplitRow(
+            mode="classic",
+            counts=non_demon_counts["classic"],
+            all=c_nondemon_all,
+            deltas=non_demon_deltas["classic"] if non_demon_deltas is not None else None,
+            all_delta=c_nd_delta_all,
+        ),
+        plat=NonDemonSplitRow(
+            mode="plat",
+            counts=non_demon_counts["plat"],
+            all=p_nondemon_all,
+            deltas=non_demon_deltas["plat"] if non_demon_deltas is not None else None,
+            all_delta=p_nd_delta_all,
+        ),
+        unknown_mode_non_demons=unknown_mode_non_demons,
+        daily=daily_entry,
+        gauntlet=non_demon_gauntlet,
+        event=non_demon_event,
+        delta_status=nd_delta_status,
+        delta_visible=nd_delta_visible and non_demon_visible,
+        delta_total=total_nd_delta,
+        delta_threshold=NON_DEMON_DELTA_MIN_TOTAL,
+        delta_reason=nd_delta_reason,
+    )
+
+    # GDDL Tier Split & Collection.
+    gddl_tier_split = _build_gddl_tier_split(classic_demons)
+    incomplete_modes = {mode for mode, count in demon_unclassified.items() if count}
+    for key, level in account.levels.items():
+        if not level.completed or level.excluded:
+            continue
+        item = classified_levels[key]
+        if item.category in ("unknown", "conflict") or (
+            item.category == "demon" and item.mode == "unknown"
+        ):
+            if item.mode == "unknown":
+                incomplete_modes.update(("classic", "plat"))
+                break
+            incomplete_modes.add(item.mode)
+    collection = _build_collection(
+        demon_counts, denominators, gddl_available=catalog.gddl_available,
+        incomplete_modes=incomplete_modes,
+    )
+
+    # Single placement of the green "+7 Days" legend.
+    if last_7_days.visible:
+        legend_anchor: str | None = "last_7_days"
+    elif demon_split.delta_visible:
+        legend_anchor = "demon_split"
+    elif non_demon_split.delta_visible:
+        legend_anchor = "non_demon_split"
+    else:
+        legend_anchor = None
+
+    degraded_reasons: list[str] = []
+    if activity_degraded_reason:
+        degraded_reasons.append(activity_degraded_reason)
+    if missing_star_metadata:
+        degraded_reasons.append("missing_level_metadata")
+    if not catalog.gddl_available:
+        degraded_reasons.append("gddl_catalog_unavailable")
+    if denominators is None:
+        degraded_reasons.append("missing_denominators")
+    if gate.reason and gate.reason not in degraded_reasons:
+        degraded_reasons.append(gate.reason)
+
+    header = HeaderModel(
+        username=account.username,
+        source_kind=account.source_kind,
+        profile_mode=account.profile_mode,
+        stars=account.stats.get("stars"),
+        moons=account.stats.get("moons"),
+        demons=account.stats.get("demons"),
+        stats=dict(account.stats),
+        icons=dict(account.icons),
+        account_id=account.account_id,
+    )
+
+    diagnostics = DiagnosticsSummary(
+        official_completed_count=official_completed,
+        unrated_completed_count=unrated_completed,
+        unknown_level_count=unknown_completed,
+        conflict_level_count=conflict_completed,
+        unresolved_slots_count=len(account.unresolved_slots),
+        ignored_non_strict_wins=ignored_non_strict_wins,
+        catalog_gddl_available=catalog.gddl_available,
+        catalog_gddl_fetched_at=catalog.gddl_fetched_at,
+        activity_degraded_reason=activity_degraded_reason,
+        degraded_reasons=tuple(degraded_reasons),
+    )
+
+    return ProfileViewModel(
+        header=header,
+        top=top_section,
+        last_7_days=last_7_days,
+        demon_split=demon_split,
+        non_demon_split=non_demon_split,
+        gddl_tier_split=gddl_tier_split,
+        collection=collection,
+        history_gate=gate,
+        seven_day_legend_anchor=legend_anchor,
+        diagnostics=diagnostics,
+    )
