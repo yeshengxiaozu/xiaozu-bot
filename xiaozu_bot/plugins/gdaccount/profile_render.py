@@ -7,7 +7,7 @@ from io import BytesIO
 from math import ceil
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from ..gdlevelsearch.render import iconrender
 from ..gdlevelsearch.render.icons import FORMS
@@ -210,7 +210,7 @@ def _header(canvas, draw, player, height):
         _label(draw, cx, icon_cy, "--", 24, 90, "#bcadba", "mm")
 
 
-def _cover(canvas, images, entry, x, y, w, h):
+def _cover(canvas, images, entry, x, y, w, h, face_dy=None):
     data = images.get(entry.level_id) if entry.namespace == "online" else None
     thumb = None
     if data:
@@ -225,10 +225,20 @@ def _cover(canvas, images, entry, x, y, w, h):
         thumb = Image.new("RGB", (w, h), "#f2e9f3")
         size = round(h * 0.58)
         _paste(thumb, _face(10 + DEMON_DIFFICULTY.get(entry.demon_difficulty, 0)),
-               w // 2, h // 2 + (15 if h > 100 else 0), size, size)
+               w // 2, h // 2 + ((15 if h > 100 else 0) if face_dy is None else face_dy), size, size)
     mask = Image.new("L", (w, h))
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 18, 255)
     canvas.paste(thumb, (x, y), mask)
+    return mask
+
+
+def _scrim(canvas, mask, x, y, depth=130, peak=200):
+    """Darken the bottom of a pasted cover so overlaid text stays readable."""
+    w, h = mask.size
+    depth = min(depth, h)
+    ramp = Image.linear_gradient("L").resize((w, depth)).point(lambda v: v * peak // 255)
+    alpha = ImageChops.multiply(ramp, mask.crop((0, h - depth, w, h)))
+    canvas.paste(Image.new("RGB", (w, depth), INK), (x, y + h - depth), alpha)
 
 
 def _row(draw, entry, left, right, cy, large):
@@ -241,6 +251,48 @@ def _row(draw, entry, left, right, cy, large):
     _label(draw, left, cy, entry.display_name, 40 if large else 26, right - left)
 
 
+def _overlay_row(draw, entry, left, right, cy):
+    """Hero name row drawn on top of a darkened cover."""
+    rank = entry.rank_display or ""
+    if rank:
+        span = min(round((right - left) * 0.47), ceil(_font(28, False, False).getlength(rank)) + 3)
+        _label(draw, right, cy, rank, 28, span, "#ffe3ee", "rm", False, outline=3)
+        right -= span + 18
+    _label(draw, left, cy, entry.display_name, 40, right - left, "white", outline=5)
+
+
+# Hardest panel geometry. Offsets are relative to the panel origin and are
+# shared by _tops_height() and _tops() so the two cannot drift apart.
+TOP_PAD = 13            # cover inset from the panel edge
+TOP_EMPTY_H = 80        # "No ranked clears yet" placeholder panel
+TOP_MIN_H = 315         # solo panel height and side-layout minimum
+TOP_DUAL_COVER_H = 280  # dual hero cover height (about 2.3:1 at half width)
+TOP_LIST_GAP = 24       # gap between the dual hero cover and its list
+TOP_LIST_STEP = 80      # pitch between ranked list rows
+TOP_THUMB_W, TOP_THUMB_H = 126, 70
+TOP_NAME_LIFT = 39      # overlaid name row center, measured up from cover bottom
+
+
+def _tops_height(sections) -> int:
+    if not sections:
+        return TOP_EMPTY_H
+    rows = max(len(s.entries) for s in sections) - 1
+    if len(sections) == 2:
+        list_h = TOP_LIST_GAP + rows * TOP_LIST_STEP - (TOP_LIST_STEP - TOP_THUMB_H) if rows else 0
+        return 2 * TOP_PAD + TOP_DUAL_COVER_H + list_h
+    if rows == 0:
+        return TOP_MIN_H
+    return max(TOP_MIN_H, rows * TOP_LIST_STEP + 2 * TOP_PAD)
+
+
+def _tag(draw, x, y, mode):
+    """Mode pill in the cover's top-left corner, sized to its text."""
+    tag = "Classic Hardest" if mode == "classic" else "Plat Hardest"
+    text_w = ceil(_font(21, True, False).getlength(tag))
+    draw.rounded_rectangle((x + 28, y + 26, x + 56 + text_w, y + 75), 16, "#fff6f9")
+    _label(draw, x + 42, y + 50, tag, 21, text_w + 2)
+
+
 def _tops(canvas, draw, sections, images, y, height):
     if not sections:
         _panel(draw, MARGIN, y, INNER, height)
@@ -249,24 +301,42 @@ def _tops(canvas, draw, sections, images, y, height):
     dual = len(sections) == 2
     for idx, section in enumerate(sections):
         x = MARGIN + idx * (HALF + 20)
-        _panel(draw, x, y, HALF if dual else INNER, height)
+        panel_w = HALF if dual else INNER
+        _panel(draw, x, y, panel_w, height)
         first = section.entries[0]
-        hero_w = HALF if dual or len(section.entries) > 1 else INNER
-        _cover(canvas, images, first, x + 13, y + 13, hero_w - 26, 214)
-        tag = "Classic Hardest" if section.mode == "classic" else "Plat Hardest"
-        draw.rounded_rectangle((x + 28, y + 26, x + 310, y + 75), 16, "#fff6f9")
-        _label(draw, x + 42, y + 50, tag, 21, 254)
-        _row(draw, first, x + 24, x + hero_w - 25, y + 270, True)
-        if not dual and len(section.entries) > 1:
+        rows = len(section.entries) - 1
+        cx, cy = x + TOP_PAD, y + TOP_PAD
+        if not dual and rows == 0:
+            # Solo: a 16:9 cover on the left, name and rank centered on the right.
+            cover_h = height - 2 * TOP_PAD
+            cover_w = round(cover_h * 16 / 9)
+            _cover(canvas, images, first, cx, cy, cover_w, cover_h)
+            _tag(draw, x, y, section.mode)
+            left, right, mid = cx + cover_w + 40, x + panel_w - 40, y + height // 2
+            rank = first.rank_display or ""
+            _label(draw, left, mid - 24 if rank else mid, first.display_name, 48, right - left)
+            if rank:
+                _label(draw, left, mid + 32, rank, 30, right - left, MUTED, display=False)
+            continue
+        # Dual / side list: the hero fills its column width and the name row is
+        # overlaid on a darkened cover bottom instead of taking its own row.
+        cover_h = TOP_DUAL_COVER_H if dual else height - 2 * TOP_PAD
+        mask = _cover(canvas, images, first, cx, cy, HALF - 2 * TOP_PAD, cover_h, face_dy=0)
+        _scrim(canvas, mask, cx, cy)
+        _tag(draw, x, y, section.mode)
+        _overlay_row(draw, first, x + 34, x + HALF - 34, cy + cover_h - TOP_NAME_LIFT)
+        if not dual and rows:
             draw.line((x + HALF + 8, y + 22, x + HALF + 8, y + height - 22), "#f7dbe6", 3)
-        if dual and len(section.entries) > 1:
-            draw.line((x + 24, y + 308, x + HALF - 24, y + 308), "#f7dbe6", 3)
+        list_top = cy + cover_h + TOP_LIST_GAP + TOP_THUMB_H // 2
         for n, entry in enumerate(section.entries[1:]):
-            left = x + 22 if dual else x + HALF + 28
-            cy = y + 359 + n * 80 if dual else y + height // 2 + (2 * n - len(section.entries) + 2) * 40
-            _cover(canvas, images, entry, left, cy - 35, 126, 70)
-            _label(draw, left + 143, cy, f"#{entry.position}", 21, 48, MUTED)
-            _row(draw, entry, left + 202, x + (HALF if dual else INNER) - 24, cy, False)
+            if dual:
+                left, row_cy = x + 22, list_top + n * TOP_LIST_STEP
+            else:
+                left = x + HALF + 28
+                row_cy = y + height // 2 + round((n - (rows - 1) / 2) * TOP_LIST_STEP)
+            _cover(canvas, images, entry, left, row_cy - TOP_THUMB_H // 2, TOP_THUMB_W, TOP_THUMB_H)
+            _label(draw, left + 143, row_cy, f"#{entry.position}", 21, 48, MUTED)
+            _row(draw, entry, left + 202, x + panel_w - 24, row_cy, False)
 
 
 def _legend(draw, y):
@@ -385,10 +455,7 @@ def render(
     legend = model.seven_day_legend_anchor
     sections = [s for s in (model.top.classic, model.top.plat) if s.visible and s.entries]
     show_top = bool(sections) or model.header.source_kind != "online"
-    top_h = 80
-    if sections:
-        rows = max(len(s.entries) for s in sections) - 1
-        top_h = 315 + rows * 80 + (18 if rows else 0) if len(sections) == 2 else max(315, rows * 80 + 26)
+    top_h = _tops_height(sections)
     heights = [top_h] if show_top else []
     if cards:
         heights.append(ACTIVITY_HEIGHT)
