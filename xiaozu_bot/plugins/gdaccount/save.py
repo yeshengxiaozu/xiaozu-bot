@@ -56,7 +56,9 @@ TABLES = {
 XOR = bytes(i ^ 11 for i in range(256))
 # Pre-XOR byte values that decode to b"=\0\r\n" so trailing trim stays zero-copy.
 _TRIM_PRE_XOR = frozenset(b ^ 11 for b in b"=\0\r\n")
-_LEVEL_FIELDS = frozenset({"k1", "k18", "k19", "k20", "k25", "k74", "k88"})
+_LEVEL_FIELDS = frozenset(
+    {"k1", "k18", "k19", "k20", "k23", "k25", "k26", "k74", "k88"}
+)
 _DOC_FIELDS = frozenset({"GJA_001", "GJA_003", "playerName", "playerUserID"})
 _SELECTED_SECTIONS = frozenset(TABLES.keys() | {"GS_value", "GS_completed"})
 
@@ -462,6 +464,8 @@ def detail(row, kind, raw_id):
             "normal_percent": normal,
             "practice_percent": number(row.get("k20"), 100),
             "progress_deltas": deltas,
+            "stars": number(row.get("k26"), 255),
+            "length": number(row.get("k23"), 5),
         },
     )
 
@@ -512,6 +516,9 @@ def parse(raw):
         completed = sorted(
             {key.split(":")[0] for key, item in sources.items() if item["completed"]}
         )
+        ordered = sorted(
+            sources.items(), key=lambda pair: (pair[0] != "normal", pair[0])
+        )
         record.update(
             completed=bool(completed),
             completed_sources=completed,
@@ -523,6 +530,15 @@ def parse(raw):
                     if r["practice_percent"] is not None
                 ),
                 default=None,
+            ),
+            # Prefer normal source metadata while keeping missing values as None.
+            stars=next(
+                (r["stars"] for _, r in ordered if r["stars"] is not None),
+                None,
+            ),
+            length=next(
+                (r["length"] for _, r in ordered if r["length"] is not None),
+                None,
             ),
         )
     return {

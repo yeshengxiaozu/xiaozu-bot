@@ -1712,3 +1712,59 @@ async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_
     qq_msg = [SimpleNamespace(type="mention_user", data={"user_id": "102"})]
     assert gdaccount._extract_profile_target(bot, qq_msg) == ("102", True)
 
+
+def test_local_save_parse_feeds_stars_and_length_into_profile_model():
+    import base64
+    import gzip
+
+    from xiaozu_bot.plugins.gdaccount import save
+
+    def row(level, attempts, progress, extra=""):
+        return (
+            f"<k>{level}</k><d><k>k1</k><i>{level}</i><k>k18</k><i>{attempts}</i>"
+            f"<k>k19</k><i>{progress}</i>{extra}</d>"
+        )
+
+    xml = (
+        "<plist><dict><k>GJA_001</k><s>SaveMeta</s><k>GJA_003</k><i>789</i>"
+        "<k>GS_value</k><d><k>5</k><s>2</s><k>6</k><s>30</s><k>28</k><s>25</s>"
+        "<k>8</k><s>0</s><k>12</k><s>0</s><k>13</k><s>0</s></d>"
+        "<k>GS_completed</k><d></d>"
+        "<k>GLM_03</k><d>"
+        # Classic Demon (k26=10, k23=3), even with GDDL rating=None -> classic via length.
+        + row(20001, 40, 100, "<k>k26</k><i>10</i><k>k23</k><i>3</i>")
+        # Plat Demon (k26=10, k23=5), not in AREPL/Platinfo -> plat via length.
+        + row(20002, 25, 100, "<k>k26</k><i>10</i><k>k23</k><i>5</i>")
+        # Classic Tiny Easy non-demon (k26=2, k23=0).
+        + row(20003, 3, 100, "<k>k26</k><i>2</i><k>k23</k><i>0</i>")
+        # Plat Insane non-demon (k26=9, k23=5).
+        + row(20004, 12, 100, "<k>k26</k><i>9</i><k>k23</k><i>5</i>")
+        # Explicit unrated level (k26=0, k23=2) -> unrated, not unknown.
+        + row(20005, 5, 100, "<k>k26</k><i>0</i><k>k23</k><i>2</i>")
+        + "</d></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(xml.encode())).translate(save.XOR)
+    parsed = save.parse(raw)
+    account = pm.normalize_local_profile(parsed)
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            20001: pm.GddlEntry(20001, "ClassicNoTier", "Hard", None),
+            20002: pm.GddlEntry(20002, "PlatNewDemon", "Medium", None),
+        }
+    )
+    model = pm.build_profile_model(account, catalog)
+    assert model.demon_split.classic.counts["Hard"] == 1
+    assert model.demon_split.classic.all == 1
+    assert model.demon_split.plat.counts["Medium"] == 1
+    assert model.demon_split.plat.all == 1
+    assert model.demon_split.unknown_mode_demons == 0
+    assert model.non_demon_split.visible is True
+    assert model.non_demon_split.metadata_complete is True
+    assert model.non_demon_split.classic.counts["easy"] == 1
+    assert model.non_demon_split.classic.all == 1
+    assert model.non_demon_split.plat.counts["insane"] == 1
+    assert model.non_demon_split.plat.all == 1
+    assert model.diagnostics.unrated_completed_count == 1
+    assert model.diagnostics.unknown_level_count == 0
+
+

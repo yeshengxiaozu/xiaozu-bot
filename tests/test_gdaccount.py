@@ -84,6 +84,91 @@ def test_sources(tmp_path):
     assert db.exclusions("a") == frozenset()
 
 
+def test_parse_preserves_stars_and_length_metadata(tmp_path):
+    def row(level, attempts, progress, extra=""):
+        return (
+            f"<k>{level}</k><d><k>k1</k><i>{level}</i><k>k18</k><i>{attempts}</i>"
+            f"<k>k19</k><i>{progress}</i>{extra}</d>"
+        )
+
+    xml = (
+        "<plist><dict><k>GJA_001</k><s>MetaUser</s><k>GJA_003</k><i>456</i>"
+        "<k>GS_value</k><d><k>5</k><s>2</s><k>6</k><s>50</s><k>28</k><s>20</s>"
+        "<k>8</k><s>0</s><k>12</k><s>0</s><k>13</k><s>0</s></d>"
+        "<k>GS_completed</k><d></d>"
+        "<k>GLM_01</k><d>"
+        + row(14, 10, 100, "<k>k26</k><i>14</i>")
+        + "</d>"
+        "<k>GLM_03</k><d>"
+        + row(1001, 5, 100, "<k>k26</k><i>0</i><k>k23</k><i>0</i>")
+        + row(1002, 8, 100, "<k>k26</k><i>10</i><k>k23</k><i>5</i>")
+        + row(1003, 3, 100, "<k>k26</k><i>256</i><k>k23</k><i>6</i>")
+        + row(1004, 4, 100, "<k>k26</k><i>-1</i><k>k23</k><s>bad</s>")
+        + row(1005, 6, 50)
+        + row(1006, 7, 100, "<k>k26</k><i>10</i><k>k23</k><i>3</i>")
+        + "</d>"
+        "<k>GLM_10</k><d>"
+        + row(1005, 2, 100, "<k>k74</k><i>100001</i><k>k26</k><i>10</i><k>k23</k><i>4</i>")
+        + "</d>"
+        "<k>GLM_16</k><d>"
+        + row(1006, 2, 100, "<k>k26</k><i>9</i><k>k23</k><i>5</i>")
+        + "</d></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(xml.encode())).translate(save.XOR)
+    parsed = save.parse(raw)
+    levels = parsed["levels"]
+
+    # Official level keeps its stars (>10) and leaves missing length as None.
+    assert levels["official:14"]["stars"] == 14
+    assert levels["official:14"]["length"] is None
+    assert levels["official:14"]["sources"]["normal"]["stars"] == 14
+    assert levels["official:14"]["sources"]["normal"]["length"] is None
+
+    # Explicit zeroes (unrated / Tiny) are preserved as 0, never None.
+    assert levels["online:1001"]["stars"] == 0
+    assert levels["online:1001"]["length"] == 0
+    assert levels["online:1001"]["sources"]["normal"]["stars"] == 0
+    assert levels["online:1001"]["sources"]["normal"]["length"] == 0
+
+    # Platformer Demon stores stars=10 and length=5.
+    assert levels["online:1002"]["stars"] == 10
+    assert levels["online:1002"]["length"] == 5
+
+    # Out-of-range or malformed values normalize to None.
+    assert levels["online:1003"]["stars"] is None
+    assert levels["online:1003"]["length"] is None
+    assert levels["online:1004"]["stars"] is None
+    assert levels["online:1004"]["length"] is None
+
+    # Missing normal metadata falls back to other sources at level summary,
+    # while keeping normal source values as None.
+    assert levels["online:1005"]["sources"]["normal"]["stars"] is None
+    assert levels["online:1005"]["sources"]["normal"]["length"] is None
+    assert levels["online:1005"]["sources"]["weekly:100001"]["stars"] == 10
+    assert levels["online:1005"]["sources"]["weekly:100001"]["length"] == 4
+    assert levels["online:1005"]["stars"] == 10
+    assert levels["online:1005"]["length"] == 4
+
+    # Conflicting sources keep per-source metadata intact; summary prefers normal.
+    assert levels["online:1006"]["stars"] == 10
+    assert levels["online:1006"]["length"] == 3
+    assert levels["online:1006"]["sources"]["normal"]["stars"] == 10
+    assert levels["online:1006"]["sources"]["gauntlet"]["stars"] == 9
+    assert levels["online:1006"]["sources"]["gauntlet"]["length"] == 5
+
+    # Upgrading an older stored profile (missing stars/length) does not trigger confirmation.
+    legacy = deepcopy(parsed)
+    for rec in legacy["levels"].values():
+        rec.pop("stars", None)
+        rec.pop("length", None)
+        for src in rec["sources"].values():
+            src.pop("stars", None)
+            src.pop("length", None)
+    db = state.AccountStore(tmp_path)
+    assert db.replace("u", legacy)
+    assert db.replace("u", parsed)
+
+
 def test_invalid_utf8_bytes_are_tolerated():
     data = (
         b'<?xml version="1.0"?><plist><dict><k>GJA_001</k><s>Demo</s>'
