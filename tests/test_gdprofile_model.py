@@ -1211,7 +1211,7 @@ def test_load_local_catalog_and_to_dict_serializable():
     assert payload["header"]["username"] == "SynthPlayer"
     assert payload["top"]["layout"] == "dual"
     assert isinstance(catalog.gddl, dict)
-
+    assert catalog.plat_two_player_ids == pm.PLAT_TWO_PLAYER_IDS
 
 
 def test_variant_rank_never_implies_solo_or_two_player_clear():
@@ -1220,23 +1220,56 @@ def test_variant_rank_never_implies_solo_or_two_player_clear():
         gddl={i: pm.GddlEntry(i, str(i), "Insane", 20.0) for i in (10, 11, 12)},
         aredl_solo={i: pm.AredlEntry(i, str(i), 3, "MainList") for i in (10, 11, 12)},
         aredl_two_player={10: pm.AredlEntry(10, "10", 200, "MainList", True)},
-        gddl_two_player_ids=frozenset({11}),
+        gddl_two_player_ids=frozenset({11, 31}),
         arepl={30: pm.AredlEntry(30, "YOU", 151, "MainList", True)},
         platinfo={i: pm.PlatCatalogEntry(i, str(i), pemonlist=3) for i in (30, 31)},
         other_two_player_ids=frozenset({31}),
+        plat_two_player_ids=frozenset(),
     )
     model = pm.build_profile_model(_make_account(levels), catalog)
     assert [e.level_id for e in model.top.classic.entries] == [12]
     assert model.top.classic.hardest.demon_difficulty == "Insane"
     assert model.demon_split.classic.counts["Insane"] == 3
     assert model.demon_split.plat.all == 2
-    assert not model.top.plat.entries
-    for number in (10, 30):
-        pinned = pm.build_profile_model(
-            _make_account(levels, manual_hardest=f"online:{number}"), catalog
-        )
-        entry = (pinned.top.classic if number == 10 else pinned.top.plat).hardest
-        assert entry.is_manual and entry.rank_value is None and entry.gddl_tier is None
+    assert [e.level_id for e in model.top.plat.entries] == [30, 31]
+    pinned = pm.build_profile_model(
+        _make_account(levels, manual_hardest="online:10"), catalog
+    )
+    entry = pinned.top.classic.hardest
+    assert entry.is_manual and entry.rank_value is None and entry.gddl_tier is None
+
+
+def test_plat_two_player_uses_manual_allowlist():
+    levels = [_make_level(i, stars=10, length=5) for i in (30, 31, 32)]
+    catalog = pm.CatalogSnapshot(
+        arepl={
+            30: pm.AredlEntry(30, "YOU", 151, "MainList", True),
+            31: pm.AredlEntry(31, "P31", 50, "MainList", False),
+        },
+        platinfo={
+            30: pm.PlatCatalogEntry(30, "P30", pemonlist=30),
+            31: pm.PlatCatalogEntry(31, "P31", pemonlist=31),
+            32: pm.PlatCatalogEntry(32, "P32", tier="9 - CRUEL"),
+        },
+        gddl_two_player_ids=frozenset({31, 32}),
+        other_two_player_ids=frozenset({32}),
+        plat_two_player_ids=frozenset({30}),
+    )
+    model = pm.build_profile_model(_make_account(levels), catalog)
+    assert [e.level_id for e in model.top.plat.entries] == [31, 32]
+    assert model.top.plat.unranked_demon_count == 1
+
+    pinned_31 = pm.build_profile_model(
+        _make_account(levels, manual_hardest="online:31"), catalog
+    )
+    assert pinned_31.top.plat.hardest.rank_display == "AREPL #50"
+
+    pinned_30 = pm.build_profile_model(
+        _make_account(levels, manual_hardest="online:30"), catalog
+    )
+    manual = pinned_30.top.plat.hardest
+    assert manual.is_manual and manual.sort_basis == "manual_variant_unknown"
+    assert manual.rank_value is None and manual.gddl_tier is None
 
 
 def test_incomplete_numerators_and_conflicts():

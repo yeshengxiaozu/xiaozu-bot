@@ -85,6 +85,16 @@ TOP_LIMIT = 5
 TIER_ROWS_PER_COL = 5
 DEFAULT_MAX_GDDL_TIER = 39
 
+# Manually curated Platformer 2P IDs. Plat defaults to not 2P: GDDL 2P sidecar
+# membership and derived "(2P)" variants share IDs with solo plat entries.
+PLAT_TWO_PLAYER_IDS: frozenset[int] = frozenset(
+    {
+        114697399,  # Ambidexter
+        151848388,  # Tethered
+        # did plat really have any other real 2-player levels lol
+    }
+)
+
 _ORIGINAL_KEY_RE = re.compile(r"^(official|online):([1-9][0-9]*)$")
 _PLAT_TIER_NUM_RE = re.compile(r"^\s*([1-9][0-9]*)\b")
 # Provisional ranking policy notes exposed for downstream callers and review.
@@ -205,8 +215,11 @@ class CatalogSnapshot:
     extra_name_lookup: Callable[[int], str | None] | None = None
 
     other_two_player_ids: frozenset[int] = frozenset()
+    plat_two_player_ids: frozenset[int] = PLAT_TWO_PLAYER_IDS
 
-    def has_two_player(self, level_id: int) -> bool:
+    def has_two_player(self, level_id: int, mode: str = "classic") -> bool:
+        if mode == "plat":
+            return level_id in self.plat_two_player_ids
         return (
             level_id in self.gddl_two_player_ids
             or level_id in self.aredl_two_player
@@ -1201,7 +1214,7 @@ def rank_classic_candidates(
     unranked = 0
     for item in classic_demons:
         level_id = item.level_id
-        if catalog.has_two_player(level_id):
+        if catalog.has_two_player(level_id, mode="classic"):
             unranked += 1
             continue
         solo = catalog.aredl_solo.get(level_id)
@@ -1264,7 +1277,7 @@ def rank_plat_candidates(
     unranked = 0
     for item in plat_demons:
         level_id = item.level_id
-        if catalog.has_two_player(level_id):
+        if catalog.has_two_player(level_id, mode="plat"):
             unranked += 1
             continue
         arepl = catalog.arepl.get(level_id)
@@ -1358,7 +1371,7 @@ def _manual_hardest_entry(
             catalog=catalog,
         )
 
-    if catalog.has_two_player(level_id):
+    if catalog.has_two_player(level_id, mode=mode):
         # A manual pin identifies the original, not the variant played.
         return _build_top_entry(
             position=1, namespace=level.namespace, level_id=level_id, mode=mode,

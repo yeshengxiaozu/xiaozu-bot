@@ -30,7 +30,7 @@
 - **外观优先使用档案数据**。此前误将 Mod/Server 协议键 `color`/`color3` 当成 `color1`/`glowColor` 读取，导致主色静默回退为 `0`（荧光绿）、辉光色丢失。现已通过 `read_model.normalize_icons` 统一兼容两套键名（经 `yeshengxiaozu` 实档验证 9 形态像素一致，主色 `#ff7d7d` 粉色、辉光 `#fdd4ce`），不再强制覆盖完整存档外观；仅在档案外观缺失或不完整时回退到 GD 公开资料（游客、查不到、错配或超时仍隐藏载具行）。昵称、统计和通关仍读选中档案。
 - 综合档宏观累计取逐项最大值，单设备只切统计和外观。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
 - 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。当前 [save.py](save.py) 导入路径尚未保留这两项。三份本地试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
-- 已知有 2P 版本的关卡保留通关和分档，自动 Hardest、Top 排除整个原关。即使有 Solo 榜也不能反推玩家单人完成。手选可展示原关，不赋予未经证实的排名或 Tier。回归用 YOU（127617498）。Top 与 Split 共用子难度，榜单名次不覆盖难度，回归用 Entwined Room（15875767）。
+- Classic 已知有 2P 版本的关卡保留通关和分档，自动 Hardest、Top 排除整个原关。即使有 Solo 榜也不能反推玩家单人完成。手选可展示原关，不赋予未经证实的排名或 Tier。Plat 默认不算 2P，只认 `profile_model.py` 手写白名单 `PLAT_TWO_PLAYER_IDS`（由维护者手写填入）。Top 与 Split 共用子难度，榜单名次不覆盖难度，回归用 Entwined Room（15875767）。
 - 有候选时模式占比达到 20% 或可靠全集完成率达到 50% 可展开，手选保留该侧，合计不足五张用紧凑布局。排名规则见模型的 `rank_classic_candidates`、`rank_plat_candidates`，Plat 混榜和并列仍属暂行口径。
 
 ## Collection 与 71681909

@@ -6,6 +6,8 @@
 
 私聊或群聊发送 *gdprofile 查看本人当前选用的档案，或发送 `*gdprofile <GD用户名/account_id/QQ号/@用户>` 查询指定用户；未导入/未同步的 GD 玩家会参考 `*gduser` 回退到 GD 公开资料（不展示 Hardest 与 GDDL Tier，分档与 Collection 按公开数据展示）。群里所有人都能看到昵称、外观、Hardest 和通关统计。暂不展示七日活动。载具和颜色优先使用完整存档外观，缺失时补全 GD 公开资料，游客或查询失败时隐藏载具行，成绩仍取当前档案。缺少封面时保留关名，导入档缺少逐关星月数据时隐藏非魔分档。生成期间切换档案会取消发送。发送 *gdprofile help 查看用法，私聊 *gdprofiles 管理档案。
 
+2P 判定按模式分开：Classic 沿用 AREDL 2P、GDDL 2P 等来源；Plat 默认不算 2P（GDDL 2P 快照、Platinfo `(2P)` 派生词条、AREPL `two_player` 均不再自动排除），只认 `profile_model.py` 里手写的 `PLAT_TWO_PLAYER_IDS` 白名单（由维护者手动填入）。白名单内的 Plat 关不进自动 Hardest/Top，手动指定 Hardest 时也不赋予榜单名次或 Tier。
+
 ## Demon B50
 
 私聊或群聊发 `*gdb50`，展示本人当前导入档或同步档已通关的传统模式 Demon。群里所有人都能看见昵称、星月、Demon 总数、载具和成绩单。统计和外观缺项沿用 `*gduser` 公开查询补齐，仍缺失时显示短横线。通关记录只读当前档案，沿用搜关的官方关映射和去重规则。
