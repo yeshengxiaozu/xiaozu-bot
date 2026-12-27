@@ -91,3 +91,18 @@ def test_only_selected_keys_are_exported(
 
     assert os.environ["GOOGLE_SHEETS_API_KEY"] == "from-file"
     assert "QQ_BOTS" not in os.environ
+
+
+def test_plugin_env_keys_exports_gdapi_name_search_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GDAPI_NAME_SEARCH_ENABLED is exported when loading plugin env keys."""
+    from xiaozu_bot.utils.env import PLUGIN_ENV_KEYS
+
+    env = tmp_path / ".env"
+    env.write_text("GDAPI_NAME_SEARCH_ENABLED=true\n", encoding="utf-8")
+    monkeypatch.delenv("GDAPI_NAME_SEARCH_ENABLED", raising=False)
+
+    load_env(env, keys=PLUGIN_ENV_KEYS)
+
+    assert os.environ["GDAPI_NAME_SEARCH_ENABLED"] == "true"

@@ -40,6 +40,7 @@ python -m pip install -e ".[tts]"      # say 用的 mlx_audio，仅 Apple Silico
 | --- | --- |
 | `GDDL_API_KEY` | **可以不配**：GDDL 的读接口目前免鉴权（实测不带 key 返回 200）。配了才会在请求里带 `Authorization`，留给以后要求 key 或给配额的情况 |
 | `GOOGLE_SHEETS_API_KEY` | 榜单表格抓取直接报错，`run_updater.py` 里 `nlw` / `ids` / `lw` / `hds` / `platdiff`（及其下游 `platbatch`）会失败，其它任务照常发布 |
+| `GDAPI_NAME_SEARCH_ENABLED` | **可以不配**：默认为 `False`（名称搜索和候选难度补全不请求官方 GD 服务器）。设成 `true` / `1` / `yes` / `on` 才启用，按 ID 查询不受此开关影响 |
 | `PROHIBITED_GROUPS` | **可以不配**：不配时沿用默认的那一个禁用群（`ai` / `joy` / `say` 共用）。写成 JSON 数组，值必须是 QQ `group_openid`：`PROHIBITED_GROUPS=["81E7771CC0429DD4FE726EC2B0234D0E"]`。写 `[]` 才会全部解禁 |
 
 两个 key 都只在运行时从环境变量读，源码里没有任何回退值。

@@ -14,7 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Only plugin keys need exporting. NoneBot parses its own settings from .env
 # and cannot accept some of them as raw strings (e.g. QQ_BOTS='' is a broken
 # JSON value once it reaches os.environ).
-PLUGIN_ENV_KEYS = ("GDDL_API_KEY", "GOOGLE_SHEETS_API_KEY", "BOT_LOG_DIR")
+PLUGIN_ENV_KEYS = (
+    "GDDL_API_KEY",
+    "GOOGLE_SHEETS_API_KEY",
+    "GDAPI_NAME_SEARCH_ENABLED",
+    "BOT_LOG_DIR",
+)
 
 
 def load_env(

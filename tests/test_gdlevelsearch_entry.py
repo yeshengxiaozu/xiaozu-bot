@@ -474,6 +474,40 @@ class TestSearchByName:
         """线上默认不打 gdapi；要打开这个开关就得同时改掉这条断言"""
         assert svc_search.GDAPI_NAME_SEARCH_ENABLED is False
 
+    @pytest.mark.parametrize("raw", ["1", "true", "TRUE", " True ", "yes", "on"])
+    def test_read_bool_env_truthy_values(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.setenv("GDAPI_NAME_SEARCH_ENABLED", raw)
+        assert svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED") is True
+
+    @pytest.mark.parametrize("raw", ["0", "false", "FALSE", "no", "off", "", "   "])
+    def test_read_bool_env_falsy_values(
+        self, monkeypatch: pytest.MonkeyPatch, raw: str
+    ) -> None:
+        monkeypatch.setenv("GDAPI_NAME_SEARCH_ENABLED", raw)
+        assert (
+            svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED", default=True)
+            is False
+        )
+
+    def test_read_bool_env_unset_and_invalid_fall_back_to_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("GDAPI_NAME_SEARCH_ENABLED", raising=False)
+        assert svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED") is False
+        assert (
+            svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED", default=True)
+            is True
+        )
+
+        monkeypatch.setenv("GDAPI_NAME_SEARCH_ENABLED", "maybe")
+        assert svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED") is False
+        assert (
+            svc_search._read_bool_env("GDAPI_NAME_SEARCH_ENABLED", default=True)
+            is True
+        )
+
     def test_nothing_anywhere_gives_an_empty_list(self, sources: Any) -> None:
         sources(gddl=[])
         assert svc_search.search_by_name("Nope") == []

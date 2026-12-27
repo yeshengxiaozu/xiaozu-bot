@@ -1,6 +1,7 @@
 """Shared search helpers for gdsearch, gdrandom, and dailydemon."""
 
 import asyncio
+import os
 from collections.abc import Iterable
 from concurrent.futures import (
     CancelledError,
@@ -38,12 +39,31 @@ if TYPE_CHECKING:
 
 _QQ_CONTENT_REJECTED = 40034006
 
-# Kill switch for the official GD server in *name* search. While it is off,
+def _read_bool_env(name: str, *, default: bool = False) -> bool:
+    """Parse a boolean environment variable, falling back to default."""
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    logger.warning(
+        f"Invalid boolean value {raw!r} for {name}; defaulting to {default}"
+    )
+    return default
+
+
+# Kill switch for the official GD server in *name* search, controlled via the
+# GDAPI_NAME_SEARCH_ENABLED env var (defaults to False). While it is off,
 # neither the fuzzy name endpoint nor the per-result difficulty lookup calls
 # gdapi; the local indexes and GDDL stay the only sources. ID lookup
 # (getlevelinfo) is deliberately not covered by it: it has no replacement
 # source and rendering needs the official record anyway.
-GDAPI_NAME_SEARCH_ENABLED = False
+GDAPI_NAME_SEARCH_ENABLED = _read_bool_env(
+    "GDAPI_NAME_SEARCH_ENABLED", default=False
+)
 
 
 def get_difficulty(level_id: int) -> str | None:
