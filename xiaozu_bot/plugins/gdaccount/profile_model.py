@@ -91,6 +91,8 @@ PLAT_TWO_PLAYER_IDS: frozenset[int] = frozenset(
     {
         114697399,  # Ambidexter
         151848388,  # Tethered
+        99076862,  # Ice Climbers
+        115368094,  # ENTANGLEMENT
         # did plat really have any other real 2-player levels lol
     }
 )
