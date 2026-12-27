@@ -57,9 +57,19 @@ def _label(draw, x, y, text, size, width, color=INK, anchor="lm", display=True, 
         while text and font.getlength(text + "...") > width:
             text = text[:-1]
         text += "..."
-    stroke = outline or (0 if display else 1)
-    draw.text((x, y), text, fill=color, anchor=anchor, font=font,
-              stroke_width=stroke, stroke_fill=INK if outline else color)
+    if outline:
+        # FreeType stroke_width leaves hollow rings inside tight PUSAB counters;
+        # stamp solid circular offsets before painting the foreground fill.
+        r2 = outline * outline
+        for dx in range(-outline, outline + 1):
+            for dy in range(-outline, outline + 1):
+                if dx * dx + dy * dy <= r2:
+                    draw.text((x + dx, y + dy), text, fill=INK, anchor=anchor, font=font)
+        draw.text((x, y), text, fill=color, anchor=anchor, font=font)
+    else:
+        stroke = 0 if display else 1
+        draw.text((x, y), text, fill=color, anchor=anchor, font=font,
+                  stroke_width=stroke, stroke_fill=color)
 
 
 def _paste(canvas, src, x, y, w, h):
@@ -80,12 +90,38 @@ def _face(index):
     return _asset(f"diffIcon/diffIcon_{index}.png")
 
 
-@lru_cache(maxsize=1)
-def _star():
-    path = Path(__file__).parent / "resources" / "GJ_bigStar_noShadow_001.png"
+@lru_cache(maxsize=16)
+def _local_icon(name: str):
+    path = Path(__file__).parent / "resources" / name
     with Image.open(path) as src:
         image = src.convert("RGBA")
-    return image.crop(image.getbbox())
+    bbox = image.getbbox()
+    return image.crop(bbox) if bbox else image
+
+
+def _star():
+    return _local_icon("GJ_bigStar_noShadow_001.png")
+
+
+def _subtitle_items(player) -> list[tuple[str, str]]:
+    """Build ordered (icon_file, label) pairs for the header subtitle row."""
+    items: list[tuple[str, str]] = []
+    if player.global_rank and player.global_rank > 0:
+        items.append(("rank.png", f"#{player.global_rank:,}"))
+    stats = player.stats or {}
+    for key, icon in (
+        ("secret_coins", "secret_coin.png"),
+        ("user_coins", "user_coin.png"),
+        ("diamonds", "diamond.png"),
+    ):
+        value = stats.get(key)
+        if value is not None:
+            items.append((icon, f"{value:,}"))
+    if player.followers and player.followers > 0:
+        items.append(("followers.png", f"{player.followers:,}"))
+    if player.creator_points and player.creator_points > 0:
+        items.append(("creator_points.png", f"{player.creator_points:,}"))
+    return items
 
 
 def _mode(canvas, x, y, mode, size=48):
@@ -107,23 +143,57 @@ def _title(draw, y, title, hint=""):
 
 def _header(canvas, draw, player, height):
     _panel(draw, MARGIN, 24, INNER, height)
+    sub_items = _subtitle_items(player)
+    has_sub = bool(sub_items)
+    top_cy = 78 if has_sub else 86
     x = 1377
     stats = [(key, str(value) if value is not None else "--") for key, value in
              (("demons", player.demons), ("moons", player.moons), ("stars", player.stars))]
     size = 40
-    while size > 22 and sum(_font(size, True, False).getlength(n) for _, n in stats) > 645:
+    # Reserve room for per-stat icon/gap columns (90px each) and the username.
+    max_stats_text = max(200, INNER - 90 * len(stats) - 460)
+    while size > 22 and sum(_font(size, True, False).getlength(n) for _, n in stats) > max_stats_text:
         size -= 1
     for key, number in stats:
         if key == "demons":
-            _paste(canvas, _face(10), x - 27, 86, 53, 53)
+            _paste(canvas, _face(10), x - 27, top_cy, 53, 53)
         else:
-            _mode(canvas, x - 27, 86, "plat" if key == "moons" else "classic", 51)
-        _label(draw, x - 68, 86, number, size, 300, INK, "rm")
-        x -= 90 + ceil(_font(size, True, False).getlength(number))
-    _label(draw, 65, 84, player.username or "GD Player", 54, max(160, x - 85), "white", outline=6)
+            _mode(canvas, x - 27, top_cy, "plat" if key == "moons" else "classic", 51)
+        num_w = ceil(_font(size, True, False).getlength(number))
+        _label(draw, x - 68, top_cy, number, size, max(num_w + 4, 80), INK, "rm")
+        x -= 90 + num_w
+    name_x = 65
+    if player.mod_level in (1, 2, 3):
+        _paste(canvas, _local_icon(f"mod_{player.mod_level}.png"), name_x + 25, top_cy, 50, 50)
+        name_x += 62
+    name_w = x - 20 - name_x
+    if name_w > 0:
+        _label(draw, name_x, top_cy - 2, player.username or "GD Player", 54, name_w, "white", outline=6)
+    if has_sub:
+        sub_cy = 130
+        icon_size = 30
+        icon_gap = 8
+        item_gap = 28
+        sub_pt = 23
+        max_sub_w = INNER - 78
+        while sub_pt > 18:
+            font = _font(sub_pt, False, False)
+            total_w = sum(icon_size + icon_gap + font.getlength(text) for _, text in sub_items)
+            total_w += item_gap * (len(sub_items) - 1)
+            if total_w <= max_sub_w:
+                break
+            sub_pt -= 1
+        font = _font(sub_pt, False, False)
+        sx = 66
+        for icon_name, text in sub_items:
+            _paste(canvas, _local_icon(icon_name), sx + icon_size / 2, sub_cy, icon_size, icon_size)
+            tw = ceil(font.getlength(text)) + 2
+            _label(draw, sx + icon_size + icon_gap, sub_cy, text, sub_pt, tw, MUTED, display=False)
+            sx += icon_size + icon_gap + tw + item_gap
     icons = read_model.normalize_icons(player.icons)
     if height < 200:
         return
+    icon_cy = 204 if has_sub else 175
     for i, form in enumerate(FORMS):
         cx = 112 + i * 152
         if icons.get(form.key):
@@ -133,11 +203,11 @@ def _header(canvas, draw, player, height):
                     icons.get("glow"), icons.get("glowColor"),
                 )
                 if src is not None and src.getbbox():
-                    _paste(canvas, src.crop(src.getbbox()), cx, 175, 120, 84)
+                    _paste(canvas, src.crop(src.getbbox()), cx, icon_cy, 120, 84)
                     continue
             except (KeyError, ValueError, TypeError, OSError, RuntimeError):
                 pass
-        _label(draw, cx, 175, "--", 24, 90, "#bcadba", "mm")
+        _label(draw, cx, icon_cy, "--", 24, 90, "#bcadba", "mm")
 
 
 def _cover(canvas, images, entry, x, y, w, h):
@@ -314,13 +384,16 @@ def render(
     cards = model.last_7_days.cards[:2] if activity and model.last_7_days.visible else ()
     legend = model.seven_day_legend_anchor
     sections = [s for s in (model.top.classic, model.top.plat) if s.visible and s.entries]
+    show_top = bool(sections) or model.header.source_kind != "online"
     top_h = 80
     if sections:
         rows = max(len(s.entries) for s in sections) - 1
         top_h = 315 + rows * 80 + (18 if rows else 0) if len(sections) == 2 else max(315, rows * 80 + 26)
-    heights = [top_h, 300]
+    heights = [top_h] if show_top else []
     if cards:
         heights.append(ACTIVITY_HEIGHT)
+    if model.demon_split.visible:
+        heights.append(300)
     if model.non_demon_split.visible:
         heights.append(300)
     if model.gddl_tier_split.visible:
@@ -328,19 +401,23 @@ def render(
     collection_h = 81 + 66 * ceil(len(model.collection.items) / 2)
     if model.collection.visible:
         heights.append(collection_h)
-    header_h = 204 if any(model.header.icons.get(f.key) for f in FORMS) else 120
+    has_icons = any(model.header.icons.get(f.key) for f in FORMS)
+    has_sub = bool(_subtitle_items(model.header))
+    header_h = (236 if has_sub else 204) if has_icons else (156 if has_sub else 120)
     height = 24 + header_h + sum(h + GAP for h in heights) + 30
     canvas = Image.new("RGB", (WIDTH, height), BG)
     draw = ImageDraw.Draw(canvas)
     _header(canvas, draw, model.header, header_h)
     y = 24 + header_h + GAP
-    _tops(canvas, draw, sections, images or {}, y, top_h)
-    y += top_h + GAP
+    if show_top:
+        _tops(canvas, draw, sections, images or {}, y, top_h)
+        y += top_h + GAP
     if cards:
         _activity(canvas, draw, cards, images or {}, y)
         y += ACTIVITY_HEIGHT + GAP
-    _split(canvas, draw, model.demon_split, y, True, activity, legend == "demon_split")
-    y += 300 + GAP
+    if model.demon_split.visible:
+        _split(canvas, draw, model.demon_split, y, True, activity, legend == "demon_split")
+        y += 300 + GAP
     if model.non_demon_split.visible:
         _split(canvas, draw, model.non_demon_split, y, False, activity, legend == "non_demon_split")
         y += 300 + GAP

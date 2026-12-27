@@ -541,6 +541,28 @@ def _apply_online_header(header, user):
             if val is not None:
                 updates[field] = val
                 stats[field] = val
+    for field, attr in (
+        ("secret_coins", "secret_coins"),
+        ("user_coins", "user_coins"),
+        ("diamonds", "diamonds"),
+    ):
+        if stats.get(field) is None:
+            val = _non_neg_int(getattr(user, attr, None))
+            if val is not None:
+                stats[field] = val
+    for field, attr, positive in (
+        ("global_rank", "global_rank", True),
+        ("followers", "follower_count", True),
+        ("creator_points", "creator_points", True),
+        ("mod_level", "modlevel", True),
+    ):
+        if getattr(header, field) is None:
+            raw_val = getattr(user, attr, None)
+            val = _positive_int(raw_val) if positive else _non_neg_int(raw_val)
+            if field == "mod_level" and val not in (1, 2, 3):
+                val = None
+            if val is not None:
+                updates[field] = val
     return replace(header, username=username, account_id=account_id, icons=icons, stats=stats, **updates)
 
 
@@ -698,6 +720,89 @@ async def _avatar(header):
     return _extract_icons(await _fetch_online_user(header))
 
 
+def _fetch_online_target(query: str):
+    """Fetch a public GD user profile when no local or synced archive matches."""
+    blocked_error: gdapi.GDAPIBlocked | None = None
+    if query.isascii() and query.isdigit():
+        account_id = _positive_int(int(query))
+        if account_id:
+            try:
+                user = gdapi.get_user_info(account_id)
+                if user and (not user.account_id or user.account_id == account_id):
+                    return user
+            except gdapi.GDAPIBlocked as exc:
+                blocked_error = exc
+    user = gdapi.get_user_by_name(query)
+    if user is not None:
+        return user
+    if blocked_error is not None:
+        raise blocked_error
+    return None
+
+
+def _build_online_model(user):
+    """Build a static profile model from public Boomlings/GDBrowser user data."""
+    from ..gdlevelsearch.api import demon_totals
+
+    username = (getattr(user, "user_name", None) or "").strip() or "GD Player"
+    account = profile_model.NormalizedAccountInput(
+        source_kind="online",
+        profile_mode="online",
+        username=username,
+        stats={
+            "stars": _non_neg_int(getattr(user, "stars", None)),
+            "moons": _non_neg_int(getattr(user, "moons", None)),
+            "demons": _non_neg_int(getattr(user, "demons_count", None)),
+            "secret_coins": _non_neg_int(getattr(user, "secret_coins", None)),
+            "user_coins": _non_neg_int(getattr(user, "user_coins", None)),
+            "diamonds": _non_neg_int(getattr(user, "diamonds", None)),
+        },
+        icons=_extract_icons(user),
+        levels={},
+        excluded=frozenset(),
+        manual_hardest=None,
+        account_id=_positive_int(getattr(user, "account_id", None)),
+    )
+    totals = demon_totals.snapshot()
+    denominators = (
+        profile_model.DemonDenominators(
+            classic=totals.classic, plat=totals.plat, as_of=totals.as_of
+        )
+        if totals is not None
+        else None
+    )
+    model = profile_model.build_profile_model(
+        account, profile_model.CatalogSnapshot(), denominators=denominators
+    )
+    has_demon = _valid_counts(
+        getattr(user, "demons_breakdown", None), len(DEMON_DIFFICULTIES) * 2 + 2
+    )
+    demon_split = (
+        _apply_online_demon(model.demon_split, user)
+        if has_demon
+        else replace(model.demon_split, visible=False)
+    )
+    non_demon_split = _apply_online_non_demon(model.non_demon_split, user)
+    if non_demon_split is model.non_demon_split:
+        non_demon_split = replace(non_demon_split, visible=False)
+    collection = model.collection
+    if has_demon and denominators is not None:
+        # Both numerator (field 55) and denominator come from Boomlings.
+        collection = profile_model._build_collection(
+            {"classic": demon_split.classic.counts, "plat": demon_split.plat.counts},
+            denominators,
+            gddl_available=True,
+            incomplete_modes=set(),
+        )
+    return replace(
+        model,
+        header=_apply_online_header(model.header, user),
+        demon_split=demon_split,
+        non_demon_split=non_demon_split,
+        collection=collection,
+    )
+
+
 async def generate(
     owner: str,
     target: str | None = None,
@@ -714,6 +819,26 @@ async def generate(
                     _load_target, owner, query, is_mention=is_mention
                 )
                 if loaded is None:
+                    if not is_mention:
+                        try:
+                            online_user = await asyncio.wait_for(
+                                asyncio.to_thread(_fetch_online_target, query),
+                                timeout=10,
+                            )
+                        except gdapi.GDAPIBlocked:
+                            return "GD 服务器返回 1005（当前 IP 被拦截），请换网络或稍后再试"
+                        except asyncio.TimeoutError:
+                            online_user = None
+                        except Exception as exc:
+                            logger.debug(
+                                f"[gdprofile] online target unavailable: {type(exc).__name__}"
+                            )
+                            online_user = None
+                        if online_user is not None:
+                            model = await asyncio.to_thread(
+                                _build_online_model, online_user
+                            )
+                            return await asyncio.to_thread(profile_render.render, model)
                     hint = (
                         "（同步服务暂不可用，仅检索了本地导入档）"
                         if remote_failed

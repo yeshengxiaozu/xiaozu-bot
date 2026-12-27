@@ -451,14 +451,18 @@ class ClassifiedLevel:
 @dataclass(frozen=True)
 class HeaderModel:
     username: str
-    source_kind: str  # "service" | "local"
-    profile_mode: str  # "merged" | "single" | "local"
+    source_kind: str  # "service" | "local" | "online"
+    profile_mode: str  # "merged" | "single" | "local" | "online"
     stars: int | None
     moons: int | None
     demons: int | None
     stats: dict[str, int | None]
     icons: dict[str, Any]
     account_id: int | None = None
+    global_rank: int | None = None
+    followers: int | None = None
+    creator_points: int | None = None
+    mod_level: int | None = None
 
 
 @dataclass(frozen=True)

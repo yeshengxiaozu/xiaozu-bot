@@ -1768,3 +1768,209 @@ def test_local_save_parse_feeds_stars_and_length_into_profile_model():
     assert model.diagnostics.unknown_level_count == 0
 
 
+async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount import profile_render as render
+    from xiaozu_bot.plugins.gdaccount import state as acc_state
+    from xiaozu_bot.plugins.gdlevelsearch.api import demon_totals
+
+    store = acc_state.AccountStore(tmp_path)
+    sel = remote.Selections(tmp_path / "selection.json")
+    monkeypatch.setattr(command, "store", store)
+    monkeypatch.setattr(ps, "store", store)
+    monkeypatch.setattr(remote, "selected", sel)
+    monkeypatch.setattr(
+        demon_totals,
+        "snapshot",
+        lambda: demon_totals.Snapshot(
+            as_of="2026-12-27",
+            classic=dict(SAMPLE_DENOMINATORS.classic),
+            plat=dict(SAMPLE_DENOMINATORS.plat),
+        ),
+    )
+
+    online_grinder = SimpleNamespace(
+        user_name="MrSpaghetti",
+        account_id=1711800,
+        stars=393377,
+        moons=13427,
+        demons_count=10066,
+        secret_coins=164,
+        user_coins=48484,
+        diamonds=373260,
+        color=12,
+        color2=13,
+        color3=98,
+        acc_glow=1,
+        acc_icon=459,
+        acc_ship=17,
+        acc_ball=117,
+        acc_bird=64,
+        acc_dart=18,
+        acc_robot=30,
+        acc_spider=35,
+        acc_swing=21,
+        acc_jetpack=8,
+        global_rank=1,
+        follower_count=182807,
+        creator_points=112,
+        modlevel=1,
+        demons_breakdown=[2816, 2561, 1766, 1330, 431, 273, 167, 106, 24, 12, 484, 70],
+        classic_levels=[811, 827, 2257, 14007, 19517, 8953, 3675, 183],
+        platformer_levels=[25, 65, 122, 489, 468, 215, 0],
+    )
+    monkeypatch.setattr(
+        command.gdapi,
+        "get_user_by_name",
+        lambda name: online_grinder if name.casefold() == "mrspaghetti" else None,
+    )
+    monkeypatch.setattr(
+        command.gdapi,
+        "get_user_info",
+        lambda aid: online_grinder if aid == 1711800 else None,
+    )
+
+    captured_models = []
+    real_render = render.render
+
+    def spy_render(model, images=None, *, show_activity=False):
+        captured_models.append(model)
+        return real_render(model, images, show_activity=show_activity)
+
+    monkeypatch.setattr(command.profile_render, "render", spy_render)
+
+    # Username lookup falls back to online profile without local/synced data.
+    png = await command.generate("qq:bot:999", target="mrspaghetti")
+    assert png.startswith(b"\x89PNG")
+    model = captured_models[-1]
+    assert model.header.source_kind == "online"
+    assert model.header.username == "MrSpaghetti"
+    assert model.header.global_rank == 1
+    assert model.header.followers == 182807
+    assert model.header.creator_points == 112
+    assert model.header.mod_level == 1
+    assert render._subtitle_items(model.header) == [
+        ("rank.png", "#1"),
+        ("secret_coin.png", "164"),
+        ("user_coin.png", "48,484"),
+        ("diamond.png", "373,260"),
+        ("followers.png", "182,807"),
+        ("creator_points.png", "112"),
+    ]
+    assert model.demon_split.visible and model.demon_split.classic.all == 8904
+    assert model.demon_split.plat.all == 582
+    assert model.non_demon_split.visible and model.non_demon_split.classic.all == 46372
+    assert model.collection.visible and len(model.collection.items) == 7
+
+    # Rendered online card omits empty Hardest panel (shorter than local empty top).
+    with Image.open(BytesIO(png)) as online_img:
+        online_img.load()
+        assert online_img.width == 1440
+        local_equiv = replace_header_source(model, "local")
+        with Image.open(BytesIO(real_render(local_equiv))) as local_img:
+            local_img.load()
+            assert local_img.height - online_img.height == 80 + render.GAP
+
+    # Pure digits fall back to get_user_info(account_id).
+    png_by_id = await command.generate("qq:bot:999", target="1711800")
+    assert png_by_id.startswith(b"\x89PNG")
+    assert captured_models[-1].header.account_id == 1711800
+
+    # @mention never falls back to public GD username search.
+    mention_miss = await command.generate("qq:bot:999", target="MrSpaghetti", is_mention=True)
+    assert isinstance(mention_miss, str) and "未找到" in mention_miss
+
+    # Missing breakdowns hide Demon Split / Non-Demons instead of showing fake zeros.
+    sparse_user = SimpleNamespace(
+        user_name="SparseUser",
+        account_id=42,
+        stars=10,
+        moons=0,
+        demons_count=1,
+        color=0,
+        color2=3,
+        color3=None,
+        acc_glow=0,
+        acc_icon=1,
+        demons_breakdown=None,
+        classic_levels=None,
+        platformer_levels=None,
+    )
+    sparse_model = command._build_online_model(sparse_user)
+    assert not sparse_model.demon_split.visible
+    assert not sparse_model.non_demon_split.visible
+    assert not sparse_model.collection.visible
+    assert real_render(sparse_model).startswith(b"\x89PNG")
+
+    # GDAPIBlocked surfaces the friendly 1005 message.
+    def blocked(_):
+        raise command.gdapi.GDAPIBlocked("1005")
+
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", blocked)
+    blocked_msg = await command.generate("qq:bot:999", target="BlockedPlayer")
+    assert isinstance(blocked_msg, str) and "1005" in blocked_msg
+
+    # Extreme stats + max-length username never overlap past stat icon boundary.
+    labels = []
+    orig_label = render._label
+
+    def track_label(draw, x, y, text, size, width, *args, **kwargs):
+        labels.append((x, text, width))
+        return orig_label(draw, x, y, text, size, width, *args, **kwargs)
+
+    monkeypatch.setattr(render, "_label", track_label)
+    extreme = pm.HeaderModel(
+        username="W" * 15,
+        source_kind="online",
+        profile_mode="online",
+        stars=999_999_999,
+        moons=99_999_999,
+        demons=99_999_999,
+        stats={},
+        icons={},
+        mod_level=3,
+    )
+    canvas = Image.new("RGB", (render.WIDTH, 200), render.BG)
+    render._header(canvas, render.ImageDraw.Draw(canvas), extreme, 120)
+    name_call = next(item for item in labels if item[1] == "W" * 15)
+    min_stat_x = min(item[0] - item[2] for item in labels if item[1] != "W" * 15)
+    assert name_call[0] + name_call[2] < min_stat_x
+
+    # Mod badges 1/2/3 all load cleanly; invalid modlevel is dropped.
+    for level in (1, 2, 3):
+        assert render._local_icon(f"mod_{level}.png").mode == "RGBA"
+    zero_header = pm.HeaderModel(
+        username="NoMod",
+        source_kind="online",
+        profile_mode="online",
+        stars=10,
+        moons=0,
+        demons=0,
+        stats={"secret_coins": 0, "user_coins": 0, "diamonds": 0},
+        icons={},
+        global_rank=0,
+        followers=0,
+        creator_points=0,
+    )
+    assert render._subtitle_items(zero_header) == [
+        ("secret_coin.png", "0"),
+        ("user_coin.png", "0"),
+        ("diamond.png", "0"),
+    ]
+    bad_mod = command._apply_online_header(
+        zero_header, SimpleNamespace(color=None, color2=None, modlevel=99)
+    )
+    assert bad_mod.mod_level is None
+
+
+def replace_header_source(model, source_kind):
+    from dataclasses import replace
+
+    return replace(model, header=replace(model.header, source_kind=source_kind))
+
+
+
