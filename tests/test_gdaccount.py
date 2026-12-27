@@ -200,6 +200,61 @@ def test_failed_import_cache_prunes_old_and_excess(monkeypatch, tmp_path):
     assert remaining == sorted(names[-2:])
 
 
+def test_streaming_save_skips_platsave_blobs_and_forbids_entities(monkeypatch):
+    import tracemalloc
+
+    from defusedxml.common import EntitiesForbidden
+
+    # Large k4 / k128 / k131 blobs (>2 MiB XML) should stream through without
+    # retaining the blobs in Python allocations.
+    blob = b"A" * (1 << 20)
+    data = (
+        b'<?xml version="1.0"?>'
+        b"<!DOCTYPE plist PUBLIC '-//Apple//DTD PLIST 1.0//EN' 'http://example.com/p.dtd'>"
+        b"<plist><dict><k>GJA_001</k><s>Demo</s>"
+        b"<k>GJA_003</k><i>123</i><k>GS_value</k><d><k>6</k><s>5</s></d>"
+        b"<k>GLM_03</k><d><k>11</k><d>"
+        b"<k>k1</k><i>11</i><k>k18</k><i>4</i><k>k19</k><i>100</i>"
+        b"<k>k4</k><s>" + blob + b"</s>"
+        b"<k>k128</k><s>" + blob + b"</s>"
+        b"<k>k131</k><s>" + blob + b"</s>"
+        b"</d></d></dict></plist>"
+    )
+    encoded = (
+        base64.urlsafe_b64encode(gzip.compress(data)) + b"\r\n"
+    ).translate(save.XOR) + b"\0\0"
+    raw = bytearray(encoded)
+
+    tracemalloc.start()
+    try:
+        profile = save.parse(raw)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert profile["account"]["username"] == "Demo"
+    assert profile["levels"]["online:11"]["completed"] is True
+    # Peak traced Python heap stays well under the 3 MiB uncompressed blobs.
+    assert peak < 1_500_000
+
+    # download() releases the bytearray buffer immediately after parsing.
+    buf = bytearray(encoded)
+    monkeypatch.setattr(network, "request", lambda *a, **kw: buf)
+    downloaded = network.download("https://grouptalk.c2c.qq.com/file")
+    assert downloaded["levels"]["online:11"]["completed"] is True
+    assert len(buf) == 0
+
+    # Entity declarations remain forbidden (matches defusedxml).
+    xxe = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE plist [<!ENTITY x "boom">]>'
+        b"<plist><dict><k>GJA_001</k><s>&x;</s></dict></plist>"
+    )
+    xxe_raw = base64.urlsafe_b64encode(gzip.compress(xxe)).translate(save.XOR)
+    with pytest.raises(EntitiesForbidden):
+        save.parse(xxe_raw)
+
+
 def test_random(monkeypatch):
     query = rnd.parse_args("-u 15 20 7 -d extreme")
     assert query.uncompleted and not rnd.parse_args("15").uncompleted

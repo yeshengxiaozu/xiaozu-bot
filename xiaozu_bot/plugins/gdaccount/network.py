@@ -81,7 +81,7 @@ def _cache_failed_import(raw: bytes) -> str | None:
         return None
 
 
-def request(url, form=None, limit=4096, deadline_seconds=45):
+def request(url, form=None, limit=4096, deadline_seconds=45, *, as_bytearray=False):
     parts = urlsplit(url)
     deadline = time.monotonic() + deadline_seconds
     client = HTTPSConnection(parts.hostname, timeout=10)
@@ -104,6 +104,14 @@ def request(url, form=None, limit=4096, deadline_seconds=45):
             or response.getheader("Content-Encoding", "identity") != "identity"
         ):
             raise ValueError("Invalid response")
+        content_length = response.getheader("Content-Length")
+        if limit is not None and content_length is not None:
+            try:
+                if int(content_length) > limit:
+                    raise ValueError("Response exceeds limit")
+            except ValueError as exc:
+                if str(exc) == "Response exceeds limit":
+                    raise
         chunks = bytearray()
         while chunk := response.read(65536):
             if time.monotonic() > deadline:
@@ -111,7 +119,7 @@ def request(url, form=None, limit=4096, deadline_seconds=45):
             if limit is not None and len(chunks) + len(chunk) > limit:
                 raise ValueError("Response exceeds limit")
             chunks.extend(chunk)
-        return bytes(chunks)
+        return chunks if as_bytearray else bytes(chunks)
     finally:
         client.close()
 
@@ -125,18 +133,21 @@ def download(url):
         raise ValueError("Unknown attachment origin")
     started = time.monotonic()
     try:
-        raw = request(url, limit=MAX_FILE, deadline_seconds=DOWNLOAD_DEADLINE)
+        raw = request(
+            url, limit=MAX_FILE, deadline_seconds=DOWNLOAD_DEADLINE, as_bytearray=True
+        )
     except Exception as exc:
         exc._gdaccount_phase = "download"
         exc._gdaccount_download_s = round(time.monotonic() - started, 2)
         raise
     download_s = time.monotonic() - started
+    encoded_bytes = len(raw)
     parse_started = time.monotonic()
     try:
         profile = parse(raw)
     except Exception as exc:
         exc._gdaccount_phase = "parse"
-        exc._gdaccount_encoded_bytes = len(raw)
+        exc._gdaccount_encoded_bytes = encoded_bytes
         exc._gdaccount_download_s = round(download_s, 2)
         position = getattr(exc, "position", None)
         if isinstance(position, tuple) and len(position) == 2:
@@ -157,9 +168,13 @@ def download(url):
         if failed_file:
             exc._gdaccount_failed_file = failed_file
         raise
+    finally:
+        # Release the download buffer promptly so large saves do not linger in RSS.
+        if isinstance(raw, bytearray):
+            raw.clear()
     parse_s = time.monotonic() - parse_started
     logger.info(
-        f"[gdaccount] import processed encoded_bytes={len(raw)} "
+        f"[gdaccount] import processed encoded_bytes={encoded_bytes} "
         f"download_s={download_s:.2f} parse_s={parse_s:.2f} "
         f"levels={len(profile['levels'])}"
     )

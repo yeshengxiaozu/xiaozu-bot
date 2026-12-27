@@ -6,10 +6,13 @@ import gzip
 import io
 import re
 import time
+from xml.parsers import expat
 
 from defusedxml import ElementTree
+from defusedxml.common import EntitiesForbidden, ExternalReferenceForbidden
 
-# Generous caps sized for a 16 GB host: raw decode peaks ~3-4x MAX_FILE, while XML is streamed.
+# Generous caps sized for a 16 GB host: streaming XOR/base64/gzip/Expat keeps
+# parser working set tiny so transient peak is ~1x MAX_FILE (the download buffer).
 MAX_FILE = 128 << 20
 MAX_XML = 1 << 30
 # XML 1.0 forbids C0 controls (except tab/LF/CR) and noncharacters U+FFFE/U+FFFF.
@@ -51,6 +54,11 @@ TABLES = {
     "GLM_16": "gauntlet",
 }
 XOR = bytes(i ^ 11 for i in range(256))
+# Pre-XOR byte values that decode to b"=\0\r\n" so trailing trim stays zero-copy.
+_TRIM_PRE_XOR = frozenset(b ^ 11 for b in b"=\0\r\n")
+_LEVEL_FIELDS = frozenset({"k1", "k18", "k19", "k20", "k25", "k74", "k88"})
+_DOC_FIELDS = frozenset({"GJA_001", "GJA_003", "playerName", "playerUserID"})
+_SELECTED_SECTIONS = frozenset(TABLES.keys() | {"GS_value", "GS_completed"})
 
 
 def number(value, maximum=2147483647):
@@ -94,76 +102,220 @@ class _BoundedXML:
             return text.encode("utf-8")
 
 
-def _value(node):
-    return "1" if node.tag in ("t", "true") else node.text
+class _XorBase64Stream(io.RawIOBase):
+    """Stream XOR(11) + URL-safe base64 decoding in fixed chunks without full copies."""
 
+    def __init__(self, raw) -> None:
+        self._view = memoryview(raw)
+        end = len(self._view)
+        while end > 0 and self._view[end - 1] == 0:
+            end -= 1
+        while end > 0 and self._view[end - 1] in _TRIM_PRE_XOR:
+            end -= 1
+        self._end = end
+        self._pos = 0
+        self._buf = bytearray()
 
-def _fields(node):
-    if len(node) % 2:
-        raise ValueError("Invalid dictionary")
-    row = {}
-    for i in range(0, len(node), 2):
-        if node[i].tag not in ("k", "key"):
-            raise ValueError("Invalid key")
-        field = node[i].text
-        if field in ("k1", "k18", "k19", "k20", "k25", "k74", "k88"):
-            row[field] = _value(node[i + 1])
-    return row
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = 65536
+        while len(self._buf) < size and self._pos < self._end:
+            # 65536 is divisible by 4 so non-final chunks decode without carryover.
+            step = min(65536, self._end - self._pos)
+            chunk = bytes(self._view[self._pos : self._pos + step]).translate(XOR)
+            self._pos += step
+            if b"=" in chunk:
+                raise ValueError("Invalid base64 padding")
+            if self._pos == self._end and len(chunk) % 4:
+                chunk += b"=" * (-len(chunk) % 4)
+            self._buf.extend(base64.b64decode(chunk, altchars=b"-_", validate=True))
+        out = bytes(self._buf[:size])
+        del self._buf[:size]
+        return out
+
+    def close(self) -> None:
+        if not self.closed:
+            self._buf.clear()
+            self._view.release()
+            super().close()
 
 
 def _entries(stream):
-    """Yield top-level scalars and one child at a time from selected tables."""
+    """Stream top-level scalars and selected tables directly via Expat.
+
+    Avoids building ElementTree nodes and skips character data for unneeded
+    blobs such as k4 (level string), k128/k131 (platformer saves), and death
+    tracker logs.
+    """
     stack = []
-    section = key = None
     root_seen = False
-    selected = TABLES.keys() | {"GS_value", "GS_completed"}
-    for event, node in ElementTree.iterparse(
-        _BoundedXML(stream), events=("start", "end")
-    ):
-        if event == "start":
-            stack.append(node)
-            if len(stack) > 128:
-                raise ValueError("Excessive XML nesting")
-            if len(stack) == 1 and node.tag != "plist":
+    section = None
+    key = None
+    in_level_dict = False
+    row = None
+    field_key = None
+    field_count = 0
+    capture = False
+    buf = []
+    out = []
+
+    def start(tag, _attrs):
+        nonlocal root_seen, in_level_dict, row, field_key, field_count, capture
+        stack.append(tag)
+        depth = len(stack)
+        if depth > 128:
+            raise ValueError("Excessive XML nesting")
+        if depth == 1:
+            if tag != "plist":
                 raise ValueError("Invalid plist")
-            if len(stack) == 2:
-                if root_seen or node.tag not in ("dict", "d"):
-                    raise ValueError("Invalid root dictionary")
-                root_seen = True
-            continue
+            return
+        if depth == 2:
+            if root_seen or tag not in ("dict", "d"):
+                raise ValueError("Invalid root dictionary")
+            root_seen = True
+            return
+        if depth == 3:
+            if section is None:
+                if tag not in ("k", "key"):
+                    raise ValueError("Invalid key")
+                capture = True
+                buf.clear()
+            elif section in _DOC_FIELDS:
+                capture = True
+                buf.clear()
+            else:
+                capture = False
+            return
+        if depth == 4 and section in _SELECTED_SECTIONS:
+            if key is None:
+                if tag not in ("k", "key"):
+                    raise ValueError("Invalid table key")
+                capture = True
+                buf.clear()
+            elif section in TABLES:
+                if tag in ("d", "dict"):
+                    in_level_dict = True
+                    row = {}
+                    field_key = None
+                    field_count = 0
+                else:
+                    in_level_dict = False
+                capture = False
+            else:
+                capture = True
+                buf.clear()
+            return
+        if depth == 5 and in_level_dict:
+            if field_count % 2 == 0:
+                if tag not in ("k", "key"):
+                    raise ValueError("Invalid key")
+                capture = True
+                buf.clear()
+            elif field_key in _LEVEL_FIELDS:
+                capture = True
+                buf.clear()
+            else:
+                capture = False
+            return
+        capture = False
+
+    def chars(data):
+        if capture:
+            buf.append(data)
+
+    def end(tag):
+        nonlocal section, key, in_level_dict, row, field_key, field_count, capture
         depth = len(stack)
         stack.pop()
-        # Retain only the direct fields of the current level until its end.
-        if depth == 5 and section in TABLES:
-            continue
-        if depth == 4 and section in selected:
+        if depth == 5 and in_level_dict:
+            text = "".join(buf) if buf else None
+            capture = False
+            buf.clear()
+            if field_count % 2 == 0:
+                field_key = text
+            else:
+                if field_key in _LEVEL_FIELDS:
+                    row[field_key] = "1" if tag in ("t", "true") else text
+                field_key = None
+            field_count += 1
+            return
+        if depth == 4 and section in _SELECTED_SECTIONS:
+            text = "".join(buf) if buf else None
+            capture = False
+            buf.clear()
             if key is None:
-                if node.tag not in ("k", "key") or not node.text:
+                if not text:
                     raise ValueError("Invalid table key")
-                key = node.text
+                key = text
             else:
                 if section in TABLES:
-                    if node.tag in ("d", "dict"):
-                        yield section, key, _fields(node)
+                    if in_level_dict:
+                        if field_count % 2:
+                            raise ValueError("Invalid dictionary")
+                        out.append((section, key, row))
+                    in_level_dict = False
+                    row = None
+                    field_key = None
+                    field_count = 0
                 else:
-                    yield section, key, _value(node)
+                    out.append((section, key, "1" if tag in ("t", "true") else text))
                 key = None
-        elif depth == 3:
+            return
+        if depth == 3:
+            text = "".join(buf) if buf else None
+            capture = False
+            buf.clear()
             if section is None:
-                if node.tag not in ("k", "key") or not node.text:
+                if not text:
                     raise ValueError("Invalid key")
-                section = node.text
+                section = text
             else:
-                if section in selected:
-                    if key is not None or node.tag not in ("d", "dict"):
+                if section in _SELECTED_SECTIONS:
+                    if key is not None or tag not in ("d", "dict"):
                         raise ValueError("Invalid table")
-                    yield section, None, None
-                elif section in ("GJA_001", "GJA_003", "playerName", "playerUserID"):
-                    yield None, section, _value(node)
+                    out.append((section, None, None))
+                elif section in _DOC_FIELDS:
+                    out.append((None, section, "1" if tag in ("t", "true") else text))
                 section = None
-        if stack:
-            stack[-1].remove(node)
-        node.clear()
+
+    def forbid_entity(
+        name, is_parameter_entity, value, base, sysid, pubid, notation_name
+    ):
+        raise EntitiesForbidden(name, value, base, sysid, pubid, notation_name)
+
+    def forbid_unparsed(name, base, sysid, pubid, notation_name):
+        raise EntitiesForbidden(name, None, base, sysid, pubid, notation_name)
+
+    def forbid_external(context, base, sysid, pubid):
+        raise ExternalReferenceForbidden(context, base, sysid, pubid)
+
+    parser = expat.ParserCreate("utf-8")
+    parser.buffer_text = True
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = chars
+    parser.EntityDeclHandler = forbid_entity
+    parser.UnparsedEntityDeclHandler = forbid_unparsed
+    parser.ExternalEntityRefHandler = forbid_external
+
+    bounded = _BoundedXML(stream)
+    try:
+        while True:
+            chunk = bounded.read(65536)
+            parser.Parse(chunk, not chunk)
+            if out:
+                yield from out
+                out.clear()
+            if not chunk:
+                break
+    except expat.ExpatError as exc:
+        err = ElementTree.ParseError(str(exc))
+        err.code = exc.code
+        err.position = (exc.lineno, exc.offset)
+        raise err from exc
     if not root_seen or section is not None:
         raise ValueError("Invalid plist")
 
@@ -199,11 +351,10 @@ def parse_error_summary(raw, line, col, radius=16):
     ):
         return None
     try:
-        encoded = raw.rstrip(b"\0").translate(XOR).rstrip(b"=\0\r\n")
-        packed = base64.b64decode(
-            encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True
-        )
-        with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream:
+        with (
+            _XorBase64Stream(raw) as b64_stream,
+            gzip.GzipFile(fileobj=b64_stream) as stream,
+        ):
             bounded = _BoundedXML(stream)
             cur_line = 1
             cur_col = 0
@@ -267,11 +418,10 @@ def parse_error_summary(raw, line, col, radius=16):
 def decode(raw):
     if not raw or len(raw) > MAX_FILE:
         raise ValueError("Invalid size")
-    encoded = raw.rstrip(b"\0").translate(XOR).rstrip(b"=\0\r\n")
-    packed = base64.b64decode(
-        encoded + b"=" * (-len(encoded) % 4), altchars=b"-_", validate=True
-    )
-    with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream:
+    with (
+        _XorBase64Stream(raw) as b64_stream,
+        gzip.GzipFile(fileobj=b64_stream) as stream,
+    ):
         yield from _entries(stream)
 
 
