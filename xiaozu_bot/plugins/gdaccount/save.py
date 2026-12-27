@@ -9,8 +9,9 @@ import time
 
 from defusedxml import ElementTree
 
-MAX_FILE = 32 << 20
-MAX_XML = 128 << 20
+# Generous caps sized for a 16 GB host: raw decode peaks ~3-4x MAX_FILE, while XML is streamed.
+MAX_FILE = 128 << 20
+MAX_XML = 1 << 30
 STATS = {
     "stars": "6",
     "moons": "28",

@@ -65,7 +65,7 @@ python bot.py
 | --- | --- |
 | `ai <文本>` | 和本地 LLM 聊 |
 | `say <文本>` | 文本转语音发出去 |
-| `gdimport` / `gdaccinfo` / `gdlogout` | [GD 个人档案](xiaozu_bot/plugins/gdaccount/README.md)（QQ 好友私聊导入），搜关显示进度，随机推关可加 `-u` 排除已通关 |
+| `gdimport` / `gdaccinfo` / `gdlogout` / `gdlink`（`gdbind`、`gdpair`） / `gdprofiles` / `gduse` / `gdunlink` | [GD 个人档案](xiaozu_bot/plugins/gdaccount/README.md)（QQ 好友私聊导入或本机 Mod 同步），搜关显示进度，随机推关可加 `-u` 排除已通关 |
 | `gdb50` | 本人 Demon 成绩单，旧版 B35 + 2.2 起 B15，按 AREDL 名次与 GDDL Tier 排序 |
 | `gdsearch <id/name>` | 查关卡（本地榜单 + GD 官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
 | `gdfullsearch <关键词> [-a] [-d 难度] [-u 难度]` | 直连 GD 服务器搜；`-a` 连未评级，`-d` 只搜 demon，`-u` 只搜非 demon |

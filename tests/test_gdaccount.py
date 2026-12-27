@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from xiaozu_bot.plugins import gdaccount as ga
-from xiaozu_bot.plugins.gdaccount import network, save, state
+from xiaozu_bot.plugins.gdaccount import network, remote, save, state
 from xiaozu_bot.plugins.gdlevelsearch.commands import random as rnd
 from xiaozu_bot.utils import qq_ingress as ingress
 
@@ -139,7 +139,16 @@ def test_random(monkeypatch):
 def replies(monkeypatch):
     from unittest.mock import AsyncMock
 
-    for matcher in (ga.gdimport, ga.gdaccinfo, ga.gdlogout, ga.account_reply):
+    for matcher in (
+        ga.gdimport,
+        ga.gdaccinfo,
+        ga.gdlogout,
+        ga.gdpair,
+        ga.gdprofiles,
+        ga.gduse,
+        ga.gdunlink,
+        ga.account_reply,
+    ):
         monkeypatch.setattr(matcher, "finish", AsyncMock())
 
 
@@ -322,6 +331,8 @@ async def test_parallel_cards_and_derived(monkeypatch):
     async def card(mark):
         return (await draw.create_image_from_gdlevel(12345, personal=mark)).tobytes()
 
+    # Production may choose a random background on each render.
+    monkeypatch.setattr(draw, "pick_special_theme", lambda: None, raising=False)
     standard = draw.create_level_image(draw._build_render_data(fetched)).tobytes()
     a, b, c = await asyncio.gather(card(36), card(100), card(None))
     assert len({a, b, c}) == 3 and c == standard
@@ -392,6 +403,10 @@ def test_unavailable_plugin(monkeypatch):
         (ga.gdimport, ga.handle_gdimport),
         (ga.gdaccinfo, ga.handle_gdaccinfo),
         (ga.gdlogout, ga.handle_gdlogout),
+        (ga.gdpair, ga.handle_gdpair),
+        (ga.gdprofiles, ga.handle_gdprofiles),
+        (ga.gduse, ga.handle_gduse),
+        (ga.gdunlink, ga.handle_gdunlink),
     ],
 )
 async def test_group_account_command_only_sends_hint(monkeypatch, matcher, handler):
@@ -412,10 +427,26 @@ async def test_command_routing_and_session_replies(monkeypatch, tmp_path):
         TrieRule.get_value(bot, ev, data)
         return [
             m
-            for m in (ga.gdimport, ga.gdaccinfo, ga.gdlogout, ga.account_reply)
+            for m in (
+                ga.gdimport,
+                ga.gdaccinfo,
+                ga.gdlogout,
+                ga.gdpair,
+                ga.gdprofiles,
+                ga.gduse,
+                ga.gdunlink,
+                ga.account_reply,
+            )
             if await m.check_rule(bot, ev, data)
         ]
 
+    for name in ("gdlink", "gdbind", "gdpair"):
+        for suffix in ("", " 查看", " 确认", " 拒绝"):
+            assert await matches(f"*{name}{suffix}") == [ga.gdpair]
+        assert await matches(f"*{name}extra") == []
+    assert await matches("*gdprofiles") == [ga.gdprofiles]
+    assert await matches("*gduse") == [ga.gduse]
+    assert await matches("*gdunlink") == [ga.gdunlink]
     assert await matches("*gdimport") == [ga.gdimport]
     assert await matches("*gdimportextra") == []
     assert await matches("同意") == []
@@ -495,3 +526,404 @@ def test_deep_xml_rejected():
     )
     with pytest.raises(ValueError):
         save.parse(base64.urlsafe_b64encode(gzip.compress(xml)).translate(save.XOR))
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch, stub_httpx):
+    monkeypatch.setattr(
+        remote, "selected", remote.Selections(tmp_path / "selection.json")
+    )
+    from collections import OrderedDict
+
+    monkeypatch.setattr(remote, "_sessions", OrderedDict())
+    monkeypatch.setenv("GD_PROFILE_URL", "http://127.0.0.1:18766")
+    monkeypatch.setenv("GD_BOT_TOKEN", "x" * 32)
+    return stub_httpx
+
+
+@pytest.mark.asyncio
+async def test_private_pair_review(service, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from nonebot.adapters.qq import Message
+
+    code = "K7ZM4RXAHP93V6QT"
+    service.post("/v1/bot/start", json={"code": code, "pairing": "private-id"})
+    service.post(
+        "/v1/bot/pending",
+        json={
+            "state": "pending",
+            "username": "Test",
+            "platform": "windows",
+            "accountId": 987654,
+        },
+    )
+    service.post("/v1/bot/decide", json={"state": "approved"})
+    import httpx
+
+    old = {"id": "old", "revoked": 0}
+    new = {"id": "new", "revoked": 0, "seq": 1, "diskKnown": True}
+    devices = iter(([old], [old, dict(new, seq=0, diskKnown=False)], [new, old]))
+    service.post(
+        "/v1/bot/profiles",
+        lambda _: httpx.Response(
+            200, json=[{"id": "a" * 32, "active": "old", "devices": next(devices)}]
+        ),
+    )
+    service.post("/v1/bot/activate", json={"ok": True})
+    bot, ev = event("*gdpair")
+    send = AsyncMock()
+    monkeypatch.setattr(type(bot), "send_to_c2c", send)
+    monkeypatch.setattr(ga.pairing, "POLL_SECONDS", 0.05)
+    monkeypatch.setattr(ga.pair_reply, "finish", AsyncMock())
+    await ga.handle_gdpair(bot, ev, Message(""))
+    assert "K7ZM-4RXA-HP93-V6QT" in send.await_args.kwargs["message"]
+    key = ga.owner(bot, ev)
+    assert key not in service.requests[0].content.decode()
+    assert code not in repr(remote._sessions)
+    remote.run(key, remote.pair, "确认")
+    remote.run("QQ:other:test", remote.pair, "确认")
+    assert len(service.requests) == 1
+    _, confirm = event("确认")
+    state = {}
+    assert not await ga.is_pair_reply(bot, confirm, state)
+    await ga.pairing.pending[key].task
+    first, second = send.await_args_list
+    assert first.kwargs["msg_id"] == second.kwargs["msg_id"] == ev.id
+    assert first.kwargs["msg_seq"] + 1 == second.kwargs["msg_seq"]
+    preview = second.kwargs["message"]
+    assert "Test" in preview and "windows" in preview
+    assert "987654" not in preview and "private-id" not in preview
+    assert await ga.is_pair_reply(bot, confirm, state)
+    await ga.handle_pair_reply(bot, confirm, state)
+    assert send.await_count == 3
+    assert send.await_args.kwargs["msg_id"] == confirm.id
+    assert "已确认" in send.await_args.kwargs["message"]
+    ga.pair_reply.finish.assert_not_awaited()
+    assert not await ga.is_pair_reply(bot, confirm, {})
+    remote.run(key, remote.pair, "确认")
+    assert json.loads(service.requests[-1].content)["approve"] is True
+    assert remote.selected.lookup(key) is None
+    await ga.pairing.switch_tasks[key]
+    assert remote.selected.lookup(key) == "a" * 32
+    assert json.loads(service.requests[-1].content)["device"] == "new"
+    assert key not in ga.pairing.switch_tasks
+    remote.run(key, remote.pair, "")
+    remote.run(key, remote.pair, "查看")
+    remote._sessions[key].expires = 0
+    remote.run(key, remote.pair, "确认")
+    assert len(service.requests) == 9
+
+
+@pytest.mark.asyncio
+async def test_pair_fallback_and_stale_reply(service, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service.post("/v1/bot/start", json={"code": "K7ZM4RXAHP93V6QT", "pairing": "p"})
+    service.post(
+        "/v1/bot/pending",
+        json={"state": "pending", "username": "Test", "platform": "windows"},
+    )
+    service.post("/v1/bot/decide", json={"state": "rejected"})
+    bot, ev = event("*gdpair")
+    send = AsyncMock(side_effect=[None, TimeoutError(), None, None, None])
+    monkeypatch.setattr(type(bot), "send_to_c2c", send)
+    monkeypatch.setattr(ga.pairing, "POLL_SECONDS", 0.01)
+    key = ga.owner(bot, ev)
+    await ga.pairing.handle(key, bot, ev, "")
+    old = ga.pairing.pending[key]
+    await old.task
+    assert not old.reviewed
+    assert not remote._sessions[key].reviewed
+    await ga.pairing.handle(key, bot, ev, "查看")
+    assert old.reviewed
+    await ga.pairing.handle(key, bot, ev, "")
+    assert await ga.pairing.handle(key, bot, ev, "确认", old) is None
+    newer = ga.pairing.pending[key]
+    ga.pairing.close(key, old)
+    await newer.task
+    assert newer.reviewed
+    assert not any(req.url.path.endswith("/decide") for req in service.requests)
+    await ga.pairing.handle(key, bot, ev, "拒绝", newer)
+    assert key not in ga.pairing.pending
+    assert not json.loads(service.requests[-1].content)["approve"]
+
+
+def test_guest_archive(service):
+    key, pid = "QQ:bot:guest", "b" * 32
+    service.post("/v1/bot/pending", json={
+        "identity": "guest", "state": "pending", "platform": "android",
+    })
+    assert "独立游客档" in remote.preview(key, "pair")
+    service.post("/v1/bot/profiles", json=[{
+        "id": pid, "identity": "guest", "username": "游客 · android #1",
+        "devices": [{"id": "old", "revoked": True, "diskKnown": True}],
+        "active": "old", "displayDevice": None,
+    }])
+    service.post("/v1/bot/activate", json={"ok": True})
+    assert "已解绑历史档" in remote.run(key, remote.profiles, "")
+    assert "不能解绑" in remote.run(key, remote.unlink, "1")
+    remote.run(key, remote.choose, "1")
+    assert remote.selected.lookup(key) == pid
+
+
+def test_merged_mode_and_pin(service):
+    key = "QQ:bot:user"
+    pid = "a" * 32
+    remote.selected.put(key, pid)
+    devices = [
+        {"id": name, "platform": name, "seq": 1, "revoked": False}
+        for name in ("windows", "android")
+    ]
+    row = {"id": pid, "username": "Demo", "devices": devices,
+           "active": "windows", "displayDevice": None}
+    service.post("/v1/bot/profiles", json=[row])
+    service.post("/v1/bot/activate", json={"ok": True})
+    listing = remote.run(key, remote.profiles, "")
+    assert "1. Demo · 综合档案 ✓" in listing
+    assert "不能解绑" in remote.run(key, remote.unlink, "1")
+    remote.run(key, remote.choose, "3")
+    assert json.loads(service.requests[-1].content)["device"] == "android"
+    session = remote._sessions[key]
+    session.switching = "pair"
+    session.expires = remote.time.monotonic() + 30
+    session.previous_devices = frozenset({"android"})
+    assert remote.run(key, remote.select_claimed, "pair") is True
+    assert service.requests[-1].url.path.endswith("/profiles")
+    remote.run(key, remote.profiles, "")
+    remote.run(key, remote.choose, "1")
+    assert json.loads(service.requests[-1].content)["device"] == "merged"
+
+
+def test_profiles_recycle_revoked_slots(service):
+    key = "QQ:bot:user"
+
+    def device(name, revoked):
+        return {"id": name, "platform": "windows", "seq": 1, "revoked": revoked}
+
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": "a" * 32,
+                "username": "Old",
+                "active": "old",
+                "devices": [device("old", True)],
+            },
+            {
+                "id": "b" * 32,
+                "username": "New",
+                "active": "retired",
+                "devices": [
+                    device("retired", True),
+                    device("first", False),
+                    device("gone", True),
+                    device("second", False),
+                ],
+            },
+        ],
+    )
+    service.post("/v1/bot/activate", json={"ok": True})
+    service.post("/v1/bot/revoke", json={"ok": True})
+    listing = remote.run(key, remote.profiles, "")
+    assert "Old" not in listing
+    lines = listing.splitlines()
+    assert lines[0].startswith("0. 本地")
+    for n in (1, 2):
+        assert lines[n].startswith(f"{n}. New") and f"#{n}" in lines[n]
+    assert len(lines) == 4
+    remote.selected.put(key, "a" * 32)
+    retained = remote.run(key, remote.profiles, "").splitlines()
+    assert retained[1:3] == lines[1:3]
+    assert "已解绑设备的最后记录" in retained[3]
+    remote.run(key, remote.choose, "1")
+    assert json.loads(service.requests[-1].content)["device"] == "first"
+    remote.run(key, remote.unlink, "2")
+    remote.run(key, remote.unlink, "确认")
+    assert json.loads(service.requests[-1].content)["device"] == "second"
+    assert remote.run(key, remote.choose, "1") == remote.REFRESH
+
+
+@pytest.mark.parametrize(
+    "reason", ["manual", "ambiguous", "revoked", "expired", "replaced"]
+)
+def test_auto_select_does_not_override_choice(service, reason):
+    key = "QQ:test:owner"
+    remote.selected.put(key, "b" * 32)
+    session = remote.Session(switching="p", expires=0 if reason == "expired" else 1e12)
+    remote._sessions[key] = session
+    devices = [{"id": "first", "revoked": reason == "revoked"}]
+    if reason == "ambiguous":
+        devices.append({"id": "second", "revoked": False})
+    if reason == "manual":
+        remote.run(key, remote.choose, "0")
+    service.post("/v1/bot/profiles", json=[{"id": "a" * 32, "devices": devices}])
+    assert (
+        remote.run(key, remote.select_claimed, "other" if reason == "replaced" else "p")
+        is False
+    )
+    assert remote.selected.lookup(key) == (None if reason == "manual" else "b" * 32)
+    assert not any(req.url.path.endswith("/activate") for req in service.requests)
+
+
+def test_first_snapshot_and_write_failure(service, monkeypatch):
+    owner = "QQ:bot:write"
+    profile = "a" * 32
+    remote.selected.put(owner, "b" * 32)
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": profile,
+                "username": "Test",
+                "active": "old",
+                "devices": [
+                    {
+                        "id": "new",
+                        "platform": "windows",
+                        "seq": 1,
+                        "diskKnown": False,
+                        "revoked": False,
+                    },
+                    {
+                        "id": "old",
+                        "platform": "windows",
+                        "seq": 1,
+                        "diskKnown": True,
+                        "revoked": False,
+                    },
+                ],
+            }
+        ],
+    )
+    service.post("/v1/bot/activate", json={"ok": True})
+    remote.run(owner, remote.profiles, "")
+    remote.run(owner, remote.choose, "1")
+    assert len(service.requests) == 1
+
+    def fail(*args):
+        raise OSError("simulated write failure")
+
+    monkeypatch.setattr(remote.selected, "put", fail)
+    assert remote.run(owner, remote.choose, "2") == remote.UNAVAILABLE
+    assert remote.selected.lookup(owner) == "b" * 32
+    assert len(service.requests) == 1
+
+
+def test_activate_failed_keeps_old_selection(service):
+    owner = "QQ:bot:failed"
+    remote.selected.put(owner, "b" * 32)
+    service.post("/v1/bot/activate", status_code=404)
+    remote.run(owner, remote.activate, "a" * 32, "gone")
+    assert remote.Selections(remote.selected.file_path).lookup(owner) == "b" * 32
+
+
+def test_switch_and_revoke(service):
+    a, b = "a" * 32, "b" * 32
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": p,
+                "username": "Test",
+                "active": d,
+                "devices": [{"id": d, "platform": "windows", "seq": 2, "revoked": 0}],
+            }
+            for p, d in ((a, "first"), (b, "second"))
+        ],
+    )
+    service.post("/v1/bot/activate", json={"ok": True})
+    service.post("/v1/bot/revoke", json={"ok": True})
+    service.post(
+        "/v1/bot/level",
+        json={
+            "profile": b,
+            "level": {"namespace": "official", "id": 14},
+            "completed": False,
+            "normal": 53,
+        },
+    )
+    service.post(
+        "/v1/bot/completed", json={"profile": b, "official": [14], "online": [1, 27]}
+    )
+    key = "QQ:bot:user"
+    assert remote.read(key, lambda *_: 7, 1) == 7
+    assert not service.requests
+    listing = remote.run(key, remote.profiles, "")
+    assert a not in listing
+    assert (
+        listing.splitlines()[0].startswith("0. 本地") and "✓" in listing.splitlines()[0]
+    )
+    assert listing.splitlines()[1].startswith("1. Test")
+    remote.run(key, remote.unlink, "1")
+    hint = remote.run(key, remote.unlink, "0")
+    assert "*gdlogout" in hint and "确认删除" in hint
+    remote.run(key, remote.unlink, "确认")
+    remote.run("QQ:bot:other", remote.choose, "1")
+    assert len(service.requests) == 1
+    remote.run(key, remote.choose, "1")
+    assert remote.read(key, lambda *_: 7, 1) is None
+    remote.run(key, remote.choose, "2")
+    assert remote.Selections(remote.selected.file_path).lookup(key) == b
+    lines = remote.run(key, remote.profiles, "").splitlines()
+    assert "✓" not in lines[0] and "✓" in lines[2]
+    assert remote.read(key, None, 1) == 53
+    assert json.loads(service.requests[-1].content)["level"] == {
+        "namespace": "official",
+        "id": 14,
+    }
+    assert remote.read(key, None) == {1, 27}
+    assert remote.read(key, None, -4) is None
+    remote.run(key, remote.unlink, "2")
+    remote.run("QQ:bot:other", remote.unlink, "确认")
+    assert service.requests[-1].url.path.endswith("/completed")
+    remote.run(key, remote.unlink, "确认")
+    assert service.requests[-1].url.path.endswith("/revoke")
+    assert json.loads(service.requests[-1].content)["device"] == "second"
+    remote.run(key, remote.choose, "本地")
+    assert remote.read(key, lambda *_: 7, 1) == 7
+
+
+@pytest.mark.parametrize("status", [401, 404, 429, 500, 307])
+def test_unavailable_never_substitutes_other_account(service, status):
+    remote.selected.put("owner", "a" * 32)
+    for action in ("level", "completed", "summary"):
+        service.post(
+            "/v1/bot/" + action,
+            status_code=status,
+            headers={"location": "https://example.invalid"},
+        )
+    assert remote.read("owner", lambda *_: 100, 1) is None
+    assert remote.read("owner", lambda *_: {42}) is None
+    assert remote.run("owner", remote.summary)
+    assert len(service.requests) == 3
+
+
+@pytest.mark.parametrize("arg", ["0", "本地"])
+def test_local_choice_offline(service, monkeypatch, arg):
+    monkeypatch.delenv("GD_PROFILE_URL")
+    remote.selected.put("owner", "a" * 32)
+    assert remote.run("owner", remote.profiles, "").startswith("0. 本地")
+    remote.run("owner", remote.choose, arg)
+    assert remote.selected.lookup("owner") is None
+    assert not service.requests
+
+
+def test_private_tunnel_isolation(service, monkeypatch, tmp_path):
+    local = remote.selection_path(tmp_path)
+    remote.Selections(local).put("owner", "a" * 32)
+    monkeypatch.setenv("GD_PROFILE_URL", remote.TUNNEL_URL)
+    tunnel = remote.selection_path(tmp_path)
+    assert local != tunnel and remote.Selections(tunnel).lookup("owner") is None
+    service.post("/v1/bot/start", json={"code": "K7ZM4RXAHP93V6QT", "pairing": "p"})
+    assert "公网版" in remote.run("owner", remote.pair, "")
+    assert str(service.requests[-1].url) == remote.TUNNEL_URL + "/v1/bot/start"
+    monkeypatch.setenv("GD_PROFILE_URL", "https://gdaccount.yeshengxiaozu.bot.cd")
+    remote.run("owner", remote.pair, "")
+    assert len(service.requests) == 1
+
+
+def test_loopback_only(service, monkeypatch):
+    monkeypatch.setenv("GD_PROFILE_URL", "http://example.invalid")
+    assert remote.run("owner", remote.pair, "")
+    assert not service.requests

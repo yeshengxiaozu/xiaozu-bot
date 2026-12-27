@@ -4,14 +4,17 @@ import time
 from http.client import HTTPSConnection
 from urllib.parse import urlencode, urlsplit
 
+from nonebot import logger
+
 from .save import MAX_FILE, parse
 
 DATABASE = "https://www.boomlings.com/database"
+DOWNLOAD_DEADLINE = 180
 
 
-def request(url, form=None, limit=4096):
+def request(url, form=None, limit=4096, deadline_seconds=45):
     parts = urlsplit(url)
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + deadline_seconds
     client = HTTPSConnection(parts.hostname, timeout=10)
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -36,7 +39,7 @@ def request(url, form=None, limit=4096):
         while chunk := response.read(65536):
             if time.monotonic() > deadline:
                 raise TimeoutError("Response deadline exceeded")
-            if len(chunks) + len(chunk) > limit:
+            if limit is not None and len(chunks) + len(chunk) > limit:
                 raise ValueError("Response exceeds limit")
             chunks.extend(chunk)
         return bytes(chunks)
@@ -51,21 +54,33 @@ def download(url):
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.netloc != "grouptalk.c2c.qq.com" or "\\" in url:
         raise ValueError("Unknown attachment origin")
+    started = time.monotonic()
     try:
-        raw = request(url, limit=MAX_FILE)
+        raw = request(url, limit=MAX_FILE, deadline_seconds=DOWNLOAD_DEADLINE)
     except Exception as exc:
         exc._gdaccount_phase = "download"
+        exc._gdaccount_download_s = round(time.monotonic() - started, 2)
         raise
+    download_s = time.monotonic() - started
+    parse_started = time.monotonic()
     try:
-        return parse(raw)
+        profile = parse(raw)
     except Exception as exc:
         exc._gdaccount_phase = "parse"
         exc._gdaccount_encoded_bytes = len(raw)
+        exc._gdaccount_download_s = round(download_s, 2)
         position = getattr(exc, "position", None)
         if isinstance(position, tuple) and len(position) == 2:
             exc._gdaccount_parse_line = position[0]
             exc._gdaccount_parse_col = position[1]
         raise
+    parse_s = time.monotonic() - parse_started
+    logger.info(
+        f"[gdaccount] import processed encoded_bytes={len(raw)} "
+        f"download_s={download_s:.2f} parse_s={parse_s:.2f} "
+        f"levels={len(profile['levels'])}"
+    )
+    return profile
 
 
 def compare(profile):

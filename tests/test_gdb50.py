@@ -107,6 +107,11 @@ async def test_b50_group_image(monkeypatch, charts):
 
     monkeypatch.setattr(b50.thumbnail, "fetch_thumbnail", fetch)
     monkeypatch.setattr(gdaccount, "owner", lambda bot, event: "test")
+    monkeypatch.setattr(
+        b50.remote,
+        "selected",
+        SimpleNamespace(read_only=False, lookup=lambda key: None),
+    )
     local = {
         "account": {"username": "Demo"},
         "stats": {"stars": 0},
@@ -131,3 +136,33 @@ async def test_b50_group_image(monkeypatch, charts):
         image.load()
     assert isinstance(await b50.generate(set(), {}), str)
     assert isinstance(await b50.generate({999}, {}), str)
+
+
+def test_synced_profile_fills_only_missing_fields(monkeypatch):
+    monkeypatch.setattr(
+        b50.remote, "selected", SimpleNamespace(read_only=False, lookup=lambda key: "p")
+    )
+
+    def request(owner, action, profile):
+        if action == "completed":
+            return {"profile": profile, "online": [99], "official": [14]}
+        return {
+            "profile": profile,
+            "username": "Demo",
+            "stats": {"stars": 0},
+            "icons": {"cube": 3},
+            "manualHardest": None,
+        }
+
+    monkeypatch.setattr(b50.remote, "request", request)
+    completed, header = b50.profile("test", None)
+    assert completed == {1, 99}
+    user = SimpleNamespace(
+        stars=55, moons=1, demons_count=4, acc_icon=5, acc_ship=6, color=0
+    )
+    monkeypatch.setattr(b50.gdapi, "get_user_by_name", lambda name: user)
+    player = b50.supplement(header)
+    assert player["stats"] == {"stars": 0, "moons": 1, "demons": 4}
+    assert player["icons"]["cube"] == 3
+    assert player["icons"]["ship"] == 6
+    assert player["icons"]["color1"] == 0

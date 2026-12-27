@@ -122,7 +122,7 @@ async def handle_gdrandom(bot: Bot, event: Event, arg: Message = CommandArg()) -
     if query.uncompleted:
         excluded = await asyncio.to_thread(account_read, "exclusions", bot, event)
         if excluded is None:
-            await gdrandom.finish("暂无可用个人档案，请先私聊 *gdimport 导入存档")
+            await gdrandom.finish("暂无可用个人档案，请稍后重试或私聊 *gdaccinfo 查看。")
         level_id, error = await asyncio.to_thread(choose_uncompleted, query, excluded)
         if error:
             await gdrandom.finish(error)

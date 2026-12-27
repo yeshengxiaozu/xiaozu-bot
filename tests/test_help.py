@@ -7,6 +7,12 @@ from xiaozu_bot.plugins import xiaozubot_help as helpmod
 from xiaozu_bot.plugins.xiaozubot_help.commands import CATEGORIES, COMMANDS, Cmd
 
 
+def test_gdlink_aliases() -> None:
+    assert COMMANDS["gdlink"].usage == "*gdlink"
+    for name in ("gdbind", "gdpair"):
+        assert helpmod.ALIASES[name] == "gdlink"
+
+
 def test_registry_entries_are_well_formed() -> None:
     assert COMMANDS
     for name, command in COMMANDS.items():

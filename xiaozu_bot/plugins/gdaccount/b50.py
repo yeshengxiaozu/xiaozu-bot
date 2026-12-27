@@ -10,6 +10,7 @@ from ..gdlevelsearch.api import gdapi, gddl_store, thumbnail
 from ..gdlevelsearch.api.aredlapi import Aredl
 from ..gdlevelsearch.render.icons import FORMS
 from ..gdlevelsearch.services.search import _coerce_level_id
+from . import read_model, remote
 from .b50_render import render
 from .state import store
 
@@ -86,15 +87,28 @@ async def covers(entries):
     return images
 
 
-def profile(owner):
-    with store.lock:
+def profile(owner, session):
+    """Read the header and clears for one selection under remote.run's owner lock."""
+    if remote.selected.read_only:
+        raise remote.ServiceError(remote.UNAVAILABLE)
+    key = remote.selected.lookup(owner)
+    if key is None:
         local = None if store.profiles.read_only else store.profiles.lookup(owner)
         if not local:
             return None
-        return store.exclusions(owner), {
+        return read_model.exclusions(local), {
             **local["account"],
             "stats": local["stats"],
         }
+    completed = read_model.service_exclusions(
+        remote.request(owner, "completed", profile=key), key
+    )
+    view = remote.request(owner, "summary", profile=key)
+    header = read_model.service_summary(view, key)
+    header["account_id"] = view.get("accountId")
+    if remote.selected.lookup(owner) != key:
+        raise remote.ServiceError(remote.UNAVAILABLE)
+    return completed, header
 
 
 def supplement(header):

@@ -5,15 +5,10 @@ from threading import RLock
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
-OFFICIAL = {1: 14, 2: 18, 3: 20}
+from . import read_model
 
-
-def level_key(level_id):
-    return (
-        f"official:{OFFICIAL[level_id]}"
-        if level_id in OFFICIAL
-        else f"online:{level_id}"
-    )
+OFFICIAL = read_model.OFFICIAL
+level_key = read_model.level_key
 
 
 class Profiles(PluginState):
@@ -73,34 +68,12 @@ class AccountStore:
     def status(self, key, level_id):
         if self.profiles.read_only:
             return None
-        profile = self.profiles.lookup(key)
-        if not profile or level_id <= 0:
-            return None
-        item = profile["levels"].get(level_key(level_id))
-        if item:
-            percent = item["normal_percent"]
-            if item["completed"]:
-                return 100
-            return percent if percent is not None and 0 <= percent < 100 else None
-        return None
+        return read_model.status(self.profiles.lookup(key), level_id)
 
     def exclusions(self, key):
         if self.profiles.read_only:
             return None
-        profile = self.profiles.lookup(key)
-        if not profile:
-            return None
-        result = {
-            i
-            for i, n in OFFICIAL.items()
-            if profile["levels"].get(f"official:{n}", {}).get("completed")
-        }
-        for name, item in profile["levels"].items():
-            if name.startswith("online:") and item["completed"]:
-                level = int(name.split(":")[1])
-                if level > 3:
-                    result.add(level)
-        return frozenset(result)
+        return read_model.exclusions(self.profiles.lookup(key))
 
 
 store = AccountStore(Path(__file__).parent / "data")

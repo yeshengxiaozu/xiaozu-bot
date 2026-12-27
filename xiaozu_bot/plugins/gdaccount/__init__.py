@@ -5,8 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from nonebot import logger, on_command, on_message
-from nonebot.internal.adapter import Bot, Event
+from nonebot.internal.adapter import Bot, Event, Message
+from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
+from nonebot.typing import T_State
 from pydantic import BaseModel
 
 from xiaozu_bot.utils.adapter_compat import (
@@ -23,7 +25,7 @@ from xiaozu_bot.utils.qq_ingress import (
     take_upload,
 )
 
-from . import network
+from . import network, pairing, remote
 from .state import store
 
 
@@ -34,10 +36,16 @@ class Config(BaseModel):
 __plugin_meta__ = PluginMetadata(
     name="GD 个人档案",
     description="私聊管理个人存档",
-    usage="*gdimport / *gdaccinfo / *gdlogout / *gdb50",
+    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50",
     config=Config,
 )
 
+gdpair = on_command(
+    "gdlink", aliases={"gdbind", "gdpair"}, force_whitespace=True, block=True
+)
+gdprofiles = on_command("gdprofiles", force_whitespace=True, block=True)
+gduse = on_command("gduse", force_whitespace=True, block=True)
+gdunlink = on_command("gdunlink", force_whitespace=True, block=True)
 gdimport = on_command("gdimport", force_whitespace=True, block=True)
 gdaccinfo = on_command("gdaccinfo", force_whitespace=True, block=True)
 gdlogout = on_command("gdlogout", force_whitespace=True, block=True)
@@ -53,7 +61,7 @@ PRIVATE_ONLY = "这条指令只能私聊使用，记得别把存档发到群里�
 
 NOTICE = (
     "QQ 平台及客户端可能保留私聊和文件，原存档可能含登录凭据。Bot 仅保存账号标识、导入时间、六项统计、关卡来源、通关、普通及练习进度、尝试次数和进度增量。"
-    "本人群聊搜关会显示个人状态，随机推关 -u 可排除已通关。存档不证明账号归属。用 *gdlogout 删除。"
+    "本人群聊搜关会显示个人状态，随机推关 -u 可排除已通关。存档不证明账号归属。用 *gdlogout 删除本地导入档。"
 )
 
 
@@ -71,6 +79,65 @@ def prepare_command(bot, event):
     return None
 
 
+async def manage(matcher, operation, bot, event, arg):
+    if error := prepare_command(bot, event):
+        await matcher.finish(error)
+        return
+    text = arg.extract_plain_text().strip()
+    reply = await asyncio.to_thread(remote.run, owner(bot, event), operation, text)
+    await matcher.finish(reply)
+
+
+@gdpair.handle()
+async def handle_gdpair(bot: Bot, event: Event, arg: Message = CommandArg()):
+    if error := prepare_command(bot, event):
+        await gdpair.finish(error)
+        return
+    result = await pairing.handle(owner(bot, event), bot, event, arg.extract_plain_text().strip())
+    if result:
+        await gdpair.finish(result)
+
+
+async def is_pair_reply(bot: Bot, event: Event, state: T_State) -> bool:
+    if not isinstance(event, QQC2CMessageCreateEvent) or not isinstance(bot.adapter, SanitizingQQAdapter):
+        return False
+    if event.get_plaintext().strip() not in ("确认", "拒绝"):
+        return False
+    key = owner(bot, event)
+    item = pairing.pending.get(key)
+    if not pairing.current(key, item) or not item.reviewed:
+        return False
+    state["pair_request"] = item
+    return True
+
+
+pair_reply = on_message(rule=is_pair_reply, priority=1, block=True)
+
+
+@pair_reply.handle()
+async def handle_pair_reply(bot: Bot, event: Event, state: T_State):
+    result = await pairing.handle(
+        owner(bot, event), bot, event, event.get_plaintext().strip(), state["pair_request"]
+    )
+    if result:
+        await pair_reply.finish(result)
+
+
+@gdprofiles.handle()
+async def handle_gdprofiles(bot: Bot, event: Event, arg: Message = CommandArg()):
+    await manage(gdprofiles, remote.profiles, bot, event, arg)
+
+
+@gduse.handle()
+async def handle_gduse(bot: Bot, event: Event, arg: Message = CommandArg()):
+    await manage(gduse, remote.choose, bot, event, arg)
+
+
+@gdunlink.handle()
+async def handle_gdunlink(bot: Bot, event: Event, arg: Message = CommandArg()):
+    await manage(gdunlink, remote.unlink, bot, event, arg)
+
+
 @gdimport.handle()
 async def handle_gdimport(bot: Bot, event: Event):
     if error := prepare_command(bot, event):
@@ -86,6 +153,10 @@ async def handle_gdimport(bot: Bot, event: Event):
 async def handle_gdaccinfo(bot: Bot, event: Event):
     if error := prepare_command(bot, event):
         await gdaccinfo.finish(error)
+        return
+    reply = await asyncio.to_thread(remote.run, owner(bot, event), remote.summary)
+    if reply is not None:
+        await gdaccinfo.finish(reply)
         return
     profile = await asyncio.to_thread(store.profiles.lookup, owner(bot, event))
     if not profile:
@@ -110,7 +181,7 @@ async def handle_gdlogout(bot: Bot, event: Event):
         await gdlogout.finish(error)
         return
     begin(session_key(bot, event), "delete")
-    await gdlogout.finish("回复「确认删除」删除个人进度档案，或回复「取消」。")
+    await gdlogout.finish("回复「确认删除」仅删除本地导入档案（不影响同步设备），或回复「取消」。")
 
 
 def owner(bot, event):
@@ -118,23 +189,23 @@ def owner(bot, event):
 
 
 def status(bot, event, level_id):
-    return store.status(owner(bot, event), level_id)
+    return remote.read(owner(bot, event), store.status, level_id)
 
 
 def exclusions(bot, event):
-    return store.exclusions(owner(bot, event))
+    return remote.read(owner(bot, event), store.exclusions)
 
 
 @gdb50.handle()
 async def handle_gdb50(bot: Bot, event: Event):
     from . import b50
 
-    data = await asyncio.to_thread(b50.profile, owner(bot, event))
+    data = await asyncio.to_thread(remote.run, owner(bot, event), b50.profile)
     if isinstance(data, str):
         await gdb50.finish(data)
         return
     if data is None:
-        await gdb50.finish("当前档案不可用。请私聊 *gdimport 导入。")
+        await gdb50.finish("当前档案不可用。请检查同步服务，或私聊 *gdlink 绑定、*gdimport 导入。")
         return
     result = await b50.generate(*data)
     if isinstance(result, str):
@@ -171,11 +242,11 @@ def begin(key, stage):
     return session
 
 
-def advance(session, stage):
+def advance(session, stage, timeout=180):
     if session.timer:
         session.timer.cancel()
     session.stage = stage
-    session.timer = asyncio.get_running_loop().call_later(180, close, session)
+    session.timer = asyncio.get_running_loop().call_later(timeout, close, session)
 
 
 def current(s):
@@ -218,7 +289,7 @@ async def commit(s, key, confirmed=False):
     if not current(s):
         return None
     close(s)
-    return "个人档案已更新。"
+    return "本地导入档已更新。"
 
 
 async def process_reply(s, key, event, text):
@@ -235,7 +306,7 @@ async def process_reply(s, key, event, text):
             s.timer.cancel()
         await asyncio.to_thread(store.delete, key)
         close(s)
-        return "个人档案已删除。"
+        return "本地导入档已删除。"
     if s.stage == "consent" and text == "同意":
         advance(s, "file")
         s.started = datetime.now().timestamp()
@@ -252,7 +323,8 @@ async def process_reply(s, key, event, text):
             )
             return "未收到有效输入，请重新发送或取消。"
         discard_uploads(s.key, s)
-        advance(s, "downloading")
+        # Keep the session alive past the download deadline plus streaming parse time.
+        advance(s, "downloading", timeout=network.DOWNLOAD_DEADLINE + 60)
         profile = await asyncio.to_thread(network.download, url)
         if current(s):
             s.profile = profile
@@ -297,6 +369,9 @@ def _log_import_failure(session, exc):
     size = getattr(exc, "_gdaccount_encoded_bytes", None)
     if isinstance(size, int) and size >= 0:
         fields.append(f"encoded_bytes={size}")
+    download_s = getattr(exc, "_gdaccount_download_s", None)
+    if isinstance(download_s, (int, float)) and download_s >= 0:
+        fields.append(f"download_s={download_s:.2f}")
     for name, attr in (
         ("parse_line", "_gdaccount_parse_line"),
         ("parse_col", "_gdaccount_parse_col"),
