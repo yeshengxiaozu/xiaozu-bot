@@ -498,7 +498,7 @@ def test_top_ranking_manual_hardest_and_unrated_tpl():
 
 
 def test_gddl_tier_split_columns_and_log_bar_widths():
-    # Check exact pixel targets from GDPROFILE_PLAN.md (8 columns, M=1054, W=103).
+    # Check exact pixel targets from GDPROFILE_HANDOFF.md (8 columns, M=1054, W=103).
     samples = [0, 1, 3, 10, 100, 500, 1000, 1054]
     widths = [pm.log_bar_width(n, 1054, 103) for n in samples]
     assert widths == [0, 15, 26, 41, 71, 93, 102, 103]
@@ -1418,3 +1418,252 @@ async def test_online_avatar_replaces_complete_save_palette(monkeypatch):
     assert not await command._avatar(header)
     monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
     assert not await command._avatar(header)
+
+
+async def test_online_non_demon_split_fallback_in_profile_command(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: None))
+    local_profile = {
+        "account": {"username": "demo", "account_id": 12},
+        "levels": {
+            "online:12345": {
+                "completed": True,
+                "sources": {"normal": {"completed": True}},
+            }
+        },
+        "stats": {"stars": 500, "moons": 50, "demons": 10},
+    }
+    monkeypatch.setattr(
+        ps.store, "profiles", SimpleNamespace(read_only=False, lookup=lambda owner: local_profile)
+    )
+    calls = []
+
+    def fake_user(name):
+        calls.append(name)
+        return SimpleNamespace(
+            user_name="DEMO",
+            account_id=12,
+            color=0,
+            color2=15,
+            color3=7,
+            acc_glow=True,
+            acc_icon=18,
+            classic_levels=[1, 2, 3, 4, 5, 6, 7, 8],
+            platformer_levels=[9, 10, 11, 12, 13, 14],
+        )
+
+    captured = {}
+
+    def fake_render(model, images):
+        captured["model"] = model
+        return b"\x89PNG"
+
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", fake_user)
+    monkeypatch.setattr(command.profile_render, "render", fake_render)
+
+    assert await command.generate("synthetic") == b"\x89PNG"
+    assert calls == ["demo"]
+    nd = captured["model"].non_demon_split
+    assert nd.visible and nd.metadata_complete and nd.hidden_reason is None
+    assert nd.classic.counts == {
+        "auto": 1, "easy": 2, "normal": 3, "hard": 4, "harder": 5, "insane": 6,
+    }
+    assert nd.classic.all == 21
+    assert nd.plat.counts == {
+        "auto": 9, "easy": 10, "normal": 11, "hard": 12, "harder": 13, "insane": 14,
+    }
+    assert nd.plat.all == 69
+    assert nd.daily.verifiable and nd.daily.visible and nd.daily.count == 7
+    assert nd.gauntlet.verifiable and nd.gauntlet.visible and nd.gauntlet.count == 8
+    assert not nd.delta_visible
+
+    # Empty platformer list defaults to zeros when classic_levels is valid.
+    empty_plat = SimpleNamespace(classic_levels=[1, 0, 0, 0, 0, 0, 0, 0], platformer_levels=[])
+    patched = command._apply_online_non_demon(
+        pm.build_profile_model(_make_account([_make_level(12345)]), pm.CatalogSnapshot()).non_demon_split,
+        empty_plat,
+    )
+    assert patched.visible and patched.classic.all == 1 and patched.plat.all == 0
+    assert not patched.daily.visible and not patched.gauntlet.visible
+
+    # Malformed data leaves the hidden section untouched.
+    hidden = pm.build_profile_model(_make_account([_make_level(12345)]), pm.CatalogSnapshot()).non_demon_split
+    assert command._apply_online_non_demon(hidden, SimpleNamespace(classic_levels=[1, -2, 3, 4, 5, 6])) is hidden
+    assert command._apply_online_non_demon(hidden, SimpleNamespace(classic_levels=[1, 2], platformer_levels=None)) is hidden
+
+    # Existing non-demon split from the original source is preserved.
+    local_nd = pm.build_profile_model(
+        _make_account([_make_level(100, stars=4, length=3)]), pm.CatalogSnapshot()
+    ).non_demon_split
+    assert not command._needs_online_non_demon(local_nd)
+
+
+def test_online_header_and_demon_split_fallbacks_preserve_collection(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    # Header fallback via account_id when username is missing.
+    online = SimpleNamespace(
+        user_name="Recovered",
+        account_id=77,
+        stars=5000,
+        moons=300,
+        demons_count=120,
+        color=1,
+        color2=2,
+        color3=3,
+        acc_glow=False,
+        acc_icon=5,
+        demons_breakdown=[10, 20, 30, 40, 50, 1, 2, 3, 4, 5, 6, 7],
+    )
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
+    monkeypatch.setattr(command.gdapi, "get_user_info", lambda aid: online if aid == 77 else None)
+
+    header = pm.HeaderModel(
+        username="游客",
+        source_kind="local",
+        profile_mode="local",
+        stars=None,
+        moons=250,
+        demons=None,
+        stats={"moons": 250},
+        icons={},
+        account_id=77,
+    )
+    fetched = command._online_user(header)
+    assert fetched is online
+    updated_header = command._apply_online_header(header, fetched)
+    assert updated_header.username == "Recovered"
+    assert updated_header.stars == 5000
+    assert updated_header.moons == 250  # Existing non-None value is never overwritten.
+    assert updated_header.demons == 120
+    assert updated_header.stats["stars"] == 5000
+    assert updated_header.stats["moons"] == 250
+
+    # Demon split fallback uses field 55 and does not alter Collection.
+    account, catalog = _make_bulk_demons(0, 84, plat_easy_count=84)
+    account.levels["online:99999"] = _make_level(99999, length=5)  # Unclassified demon
+    model = pm.build_profile_model(account, catalog, denominators=SAMPLE_DENOMINATORS)
+    original_collection = model.collection
+    assert command._needs_online_demon(model)
+    patched = command._apply_online_demon(model.demon_split, online)
+    assert patched.classic.counts == {
+        "Easy": 10, "Medium": 20, "Hard": 30, "Insane": 40, "Extreme": 50,
+    }
+    assert patched.classic.all == 150 and patched.classic.unclassified == 0
+    assert patched.plat.counts == {
+        "Easy": 1, "Medium": 2, "Hard": 3, "Insane": 4, "Extreme": 5,
+    }
+    assert patched.plat.all == 15 and patched.plat.unclassified == 0
+    assert patched.weekly.count == 6 and patched.gauntlet.count == 7
+    assert not patched.delta_visible
+    assert model.collection is original_collection
+
+    # Short/invalid field 55 leaves original Demon Split untouched.
+    assert command._apply_online_demon(model.demon_split, SimpleNamespace(demons_breakdown=[1, 2])) is model.demon_split
+
+
+def _make_import_record(username, account_id, stats, imported_at, completed_ids=()):
+    return {
+        "account": {"username": username, "account_id": account_id},
+        "snapshot": {"imported_at": imported_at},
+        "stats": stats,
+        "levels": {
+            f"online:{lid}": {"completed": True, "sources": {"normal": {"completed": True}}}
+            for lid in completed_ids
+        },
+    }
+
+
+async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_path, stub_httpx):
+    from xiaozu_bot.plugins import gdaccount
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount import state as acc_state
+
+    store = acc_state.AccountStore(tmp_path)
+    sel = remote.Selections(tmp_path / "selection.json")
+    idx = remote.RemoteIndex(tmp_path / "remote_index.json")
+    monkeypatch.setattr(command, "store", store)
+    monkeypatch.setattr(ps, "store", store)
+    monkeypatch.setattr(remote, "selected", sel)
+    monkeypatch.setattr(remote, "index", idx)
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
+    monkeypatch.setattr(command.gdapi, "get_user_info", lambda aid: None)
+    monkeypatch.setattr(command.profile_render, "render", lambda model, images: b"\x89PNG" + model.header.username.encode())
+    monkeypatch.setattr(command.b50, "covers", lambda entries: _empty_dict())
+
+    async def _empty_dict():
+        return {}
+
+    # 3 different owner IDs imported the same GD account (account_id=42).
+    # u1 is dominated by u2 despite newer imported_at; u2 and u3 are mixed -> newer timestamp wins.
+    base_stats = {"stars": 100, "moons": 10, "demons": 5, "secret_coins": 3, "user_coins": 4, "diamonds": 50}
+    u1_stats = {**base_stats, "stars": 90}  # Strictly behind u2
+    u2_stats = {**base_stats, "stars": 100, "moons": 20}
+    u3_stats = {**base_stats, "stars": 110, "moons": 15}  # Mixed with u2, older imported_at
+    store.profiles.put("qq:bot:101", _make_import_record("Alice", 42, u1_stats, 300, (1,)))
+    store.profiles.put("qq:bot:102", _make_import_record("Alice", 42, u2_stats, 200, (1, 2)))
+    store.profiles.put("qq:bot:103", _make_import_record("Alice", 42, u3_stats, 100, (1, 2, 3)))
+
+    # By GD username -> u2 wins (dominates u1, newer than mixed u3).
+    loaded, failed = command._load_target("qq:bot:999", "alice")
+    assert not failed and loaded[0] == "qq:bot:102"
+    # By GD account_id -> same winner.
+    loaded, failed = command._load_target("qq:bot:999", "42")
+    assert not failed and loaded[0] == "qq:bot:102"
+    # By QQ user_id (explicitly selects that owner's archive).
+    loaded, failed = command._load_target("qq:bot:999", "101")
+    assert not failed and loaded[0] == "qq:bot:101"
+
+    # Tied stats + tied timestamp -> more completed levels wins.
+    store.profiles.put("qq:bot:201", _make_import_record("Bob", 77, base_stats, 500, (1,)))
+    store.profiles.put("qq:bot:202", _make_import_record("Bob", 77, base_stats, 500, (1, 2, 3)))
+    loaded, _ = command._load_target("qq:bot:999", "Bob")
+    assert loaded[0] == "qq:bot:202"
+
+    # Remote index: first lookup scans summary and indexes it; second lookup skips summary scan.
+    pid = "a" * 32
+    sel.put("qq:bot:301", pid)
+    monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
+    monkeypatch.setenv("GD_BOT_TOKEN", "t" * 32)
+    remote_view = _sample_query_view(profile=pid)
+    remote_view["username"] = "RemoteGuy"
+    stub_httpx.post(
+        "/v1/bot/summary",
+        json={
+            "schemaVersion": 1,
+            "profile": pid,
+            "device": None,
+            "username": "RemoteGuy",
+            "accountId": 888,
+            "stats": base_stats,
+            "lastDiskAt": "2026-12-27T00:00:00.000Z",
+        },
+    )
+    stub_httpx.post("/v1/bot/query", json=remote_view)
+    result = await command.generate("qq:bot:999", target="RemoteGuy")
+    assert result == b"\x89PNGRemoteGuy"
+    assert idx.lookup("qq:bot:301")["username"] == "RemoteGuy"
+    summary_hits = sum(1 for r in stub_httpx.requests if r.url.path == "/v1/bot/summary")
+    assert summary_hits == 2  # 1 scan + 1 _unchanged check
+
+    # Second lookup hits local index directly (only 1 _unchanged summary check, no scan!).
+    result = await command.generate("qq:bot:999", target="RemoteGuy")
+    assert result == b"\x89PNGRemoteGuy"
+    summary_hits_after = sum(1 for r in stub_httpx.requests if r.url.path == "/v1/bot/summary")
+    assert summary_hits_after - summary_hits == 1
+
+    # Missing user returns clear message.
+    missing = await command.generate("qq:bot:999", target="NobodyHere")
+    assert isinstance(missing, str) and "未找到" in missing
+
+    # Command arg extraction handles mention segments (ignoring bot self-mention).
+    bot = SimpleNamespace(self_id="99999")
+    msg = [
+        SimpleNamespace(type="at", data={"qq": "99999"}),
+        SimpleNamespace(type="at", data={"qq": "101"}),
+    ]
+    assert gdaccount._extract_profile_target(bot, msg) == ("101", True)
+    qq_msg = [SimpleNamespace(type="mention_user", data={"user_id": "102"})]
+    assert gdaccount._extract_profile_target(bot, qq_msg) == ("102", True)
+

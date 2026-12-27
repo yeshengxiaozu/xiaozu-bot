@@ -1062,7 +1062,8 @@ def test_private_tunnel_isolation(service, monkeypatch, tmp_path):
     tunnel = remote.selection_path(tmp_path)
     assert local != tunnel and remote.Selections(tunnel).lookup("owner") is None
     service.post("/v1/bot/start", json={"code": "K7ZM4RXAHP93V6QT", "pairing": "p"})
-    assert "公网版" in remote.run("owner", remote.pair, "")
+    reply = remote.run("owner", remote.pair, "")
+    assert "群文件" in reply and "公网版" not in reply
     assert str(service.requests[-1].url) == remote.TUNNEL_URL + "/v1/bot/start"
     monkeypatch.setenv("GD_PROFILE_URL", "https://gdaccount.yeshengxiaozu.bot.cd")
     remote.run("owner", remote.pair, "")

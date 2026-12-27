@@ -74,7 +74,7 @@ _OFFICIAL_TO_GDDL_ID: dict[int, int] = {
     official_num: gddl_id for gddl_id, official_num in read_model.OFFICIAL.items()
 }
 
-# Threshold constants from GDPROFILE_PLAN.md and ACTIVITY_API.md.
+# Threshold constants from GDPROFILE_HANDOFF.md and ACTIVITY_API.md.
 EXPECTED_ACTIVITY_WINDOW = "rolling168h"
 MODE_SHARE_THRESHOLD_PCT = 20
 MODE_COMPLETION_THRESHOLD_PCT = 50

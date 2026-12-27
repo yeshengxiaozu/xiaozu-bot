@@ -199,16 +199,40 @@ def exclusions(bot, event):
     return remote.read(owner(bot, event), store.exclusions)
 
 
+def _extract_profile_target(bot, arg):
+    if isinstance(arg, str):
+        return arg.strip(), False
+    bot_id = str(getattr(bot, "self_id", ""))
+    for seg in arg:
+        seg_type = getattr(seg, "type", None)
+        data = getattr(seg, "data", None) or {}
+        if seg_type == "at":
+            qq = str(data.get("qq") or "").strip()
+            if qq and qq not in ("all", bot_id):
+                return qq, True
+        elif seg_type == "mention_user":
+            uid = str(data.get("user_id") or "").strip()
+            if uid and uid != bot_id:
+                return uid, True
+    return arg.extract_plain_text().strip(), False
+
+
 @gdprofile.handle()
 async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
     from .profile_command import generate
 
-    if str(arg).strip():
+    target, is_mention = _extract_profile_target(bot, arg)
+    if not is_mention and target.casefold() in ("help", "帮助"):
         await gdprofile.finish(
-            "发送 *gdprofile 查看本人当前档案。群内可见昵称、外观和成绩。私聊 *gdprofiles 管理档案。"
+            "发送 *gdprofile 查看本人当前档案，或 *gdprofile <GD用户名/account_id/QQ号/@用户> 查询指定用户。"
+            "群内可见昵称、外观和成绩。私聊 *gdprofiles 管理档案。"
         )
         return
-    result = await generate(owner(bot, event))
+    result = await generate(
+        owner(bot, event),
+        target=target or None,
+        is_mention=is_mention,
+    )
     if isinstance(result, str):
         await gdprofile.finish(result)
         return

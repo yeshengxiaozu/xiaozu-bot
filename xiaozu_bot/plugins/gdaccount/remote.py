@@ -31,6 +31,21 @@ class Selections(PluginState):
                 raise ValueError("Invalid selection")
 
 
+class RemoteIndex(PluginState):
+    name = "gdaccount"
+    sections = ("index",)
+    expiring = "index"
+
+    def validate(self, data):
+        super().validate(data)
+        for record in data["index"].values():
+            entry = record["value"]
+            if not isinstance(entry, dict) or not re.fullmatch(
+                "[a-f0-9]{32}", str(entry.get("profile") or "")
+            ):
+                raise ValueError("Invalid remote index entry")
+
+
 LOCAL_URL = "http://127.0.0.1:18766"
 TUNNEL_URL = "http://127.0.0.1:18769"
 
@@ -40,7 +55,62 @@ def selection_path(folder):
     return folder / ("selection-remote.json" if url == TUNNEL_URL else "selection.json")
 
 
+def index_path(folder):
+    url = os.getenv("GD_PROFILE_URL", "").rstrip("/")
+    return folder / ("remote_index-remote.json" if url == TUNNEL_URL else "remote_index.json")
+
+
 selected = Selections(selection_path(Path(__file__).parent / "data"))
+index = RemoteIndex(index_path(Path(__file__).parent / "data"))
+
+
+def record_index(owner, profile_id, view, *, preserve_existing=False):
+    """Best-effort update of the local owner->profile metadata index."""
+    if not profile_id or not re.fullmatch("[a-f0-9]{32}", str(profile_id)):
+        return
+    if index.read_only or not isinstance(view, dict):
+        return
+    try:
+        previous = index.lookup(owner) if preserve_existing else None
+        if previous and previous.get("profile") != profile_id:
+            previous = None
+        username = view.get("username")
+        if not isinstance(username, str) or not username.strip():
+            username = (previous or {}).get("username") or ""
+        raw_aid = view.get("accountId")
+        if isinstance(raw_aid, bool) or not isinstance(raw_aid, int) or raw_aid <= 0:
+            raw_aid = (previous or {}).get("account_id")
+        raw_stats = view.get("stats")
+        stats = (
+            dict(raw_stats)
+            if isinstance(raw_stats, dict)
+            else dict((previous or {}).get("stats") or {})
+        )
+        last_disk_at = view.get("lastDiskAt")
+        if not isinstance(last_disk_at, str) or not last_disk_at:
+            last_disk_at = (previous or {}).get("last_disk_at")
+        entry = {
+            "profile": profile_id,
+            "username": username.strip(),
+            "account_id": raw_aid if isinstance(raw_aid, int) and raw_aid > 0 else None,
+            "stats": stats,
+            "last_disk_at": last_disk_at,
+            "updated_at": time.time(),
+        }
+        index.put(owner, entry)
+    except Exception:
+        return
+
+
+def drop_index(owner):
+    """Best-effort removal of an owner from the local remote index."""
+    if index.read_only:
+        return
+    try:
+        with index.change() as draft:
+            draft["index"].pop(str(owner), None)
+    except Exception:
+        return
 
 
 class ServiceError(Exception):
@@ -116,6 +186,7 @@ def summary(owner):
         return None
     view = request(owner, "summary", profile=profile)
     info = read_model.service_summary(view, profile)
+    record_index(owner, profile, view)
     stats = info["stats"]
     mode = "单设备资料" if view.get("device") else "综合档案（各项取最高）"
     if not stats:
@@ -244,6 +315,7 @@ def select_claimed(owner, session, pairing):
         # Pairing must never override a manually pinned device.
         if selected.lookup(owner) != profile:
             selected.put(owner, profile)
+        drop_index(owner)
         session.switching = ""
         session.previous_devices = frozenset()
     else:
@@ -270,14 +342,20 @@ def pair(owner, session, arg):
             raise ServiceError(UNAVAILABLE)
         session.pairing = result["pairing"]
         session.expires = time.monotonic() + 300
-        destination = (
-            "公网版 Mod"
-            if os.getenv("GD_PROFILE_URL", "").rstrip("/") == TUNNEL_URL
-            else "本机 Mod"
-        )
         grouped = "-".join(code[i : i + 4] for i in range(0, 16, 4))
+        is_tunnel = os.getenv("GD_PROFILE_URL", "").rstrip("/") == TUNNEL_URL
+        if is_tunnel:
+            guide = (
+                "请在 5 分钟内在游戏内的 GD Profile Sync Mod 中填入以上配对码，请勿转发。"
+                "还没有安装？可前往群文件下载安装。"
+            )
+        else:
+            guide = (
+                "请在 5 分钟内在游戏内（本地测试环境）的 GD Profile Sync Mod 中填入以上配对码，请勿转发。"
+            )
         return (
-            f"{grouped}\n5 分钟内填入{destination}，勿转发。填码后请等私聊确认提示，未收到可发 *gdlink 查看。"
+            f"{grouped}\n{guide}\n"
+            "填码后请等待私聊确认提示，未收到可发 *gdlink 查看。"
             "首次同步后自动选用该账号，默认合并多设备资料，保留手选模式。群聊搜关会展示个人进度。"
         )
     if not session.pairing or time.monotonic() >= session.expires:
@@ -315,6 +393,8 @@ def profiles(owner, session, arg):
     lines = [local]
     retained = False
     for row in rows:
+        if current == row["id"]:
+            record_index(owner, row["id"], row, preserve_existing=True)
         linked = [d for d in row["devices"] if not d["revoked"]]
         display = row.get("displayDevice", row["active"])
         if current == row["id"] and (not linked or any(
@@ -366,6 +446,7 @@ def choose(owner, session, arg):
         session.switching = ""
         with selected.change() as draft:
             draft["selected"].pop(owner, None)
+        drop_index(owner)
         return "已切回本地导入档，可用 *gdaccinfo 查看。"
     profile, device, _, synced = choice(session, arg)
     if not synced:
@@ -385,6 +466,7 @@ def activate(owner, session, profile, device):
         request(owner, "activate", profile=profile, device=device)
     else:
         selected.put(owner, profile)
+        drop_index(owner)
         try:
             request(owner, "activate", profile=profile, device=device)
         except Exception:
