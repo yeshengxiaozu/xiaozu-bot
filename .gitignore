@@ -98,7 +98,7 @@ audio_*.wav
 /tmp*
 
 # Local model/cache folders (examples)
-models/
+/models/
 model_cache/
 .cache/
 

@@ -16,7 +16,7 @@ from .save import MAX_FILE, parse, parse_error_summary
 
 DATABASE = "https://www.boomlings.com/database"
 DOWNLOAD_DEADLINE = 180
-FAILED_IMPORTS_DIR = Path(__file__).resolve().parent / "data" / "failed_imports"
+FAILED_IMPORTS_DIR = Path(__file__).resolve().parents[1] / "data" / "failed_imports"
 FAILED_IMPORTS_MAX = 3
 FAILED_IMPORTS_TTL_SECONDS = 24 * 3600
 

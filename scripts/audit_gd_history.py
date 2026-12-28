@@ -11,7 +11,8 @@ from pathlib import Path
 
 # Use the standalone streaming reader without initializing NoneBot.
 sys.path.insert(
-    0, str(Path(__file__).resolve().parents[1] / "xiaozu_bot/plugins/gdaccount")
+    0,
+    str(Path(__file__).resolve().parents[1] / "xiaozu_bot/plugins/gdaccount/services"),
 )
 import save
 

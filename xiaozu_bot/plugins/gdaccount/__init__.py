@@ -26,8 +26,9 @@ from xiaozu_bot.utils.qq_ingress import (
     take_upload,
 )
 
-from . import config_command, network, pairing, remote
-from .state import store
+from .commands import config_command, pairing
+from .services import network, remote
+from .storage.state import store
 
 
 class Config(BaseModel):
@@ -270,7 +271,7 @@ def _extract_profile_target(bot, arg):
 
 @gdprofile.handle()
 async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
-    from .profile_command import generate
+    from .commands.profile_command import generate
 
     target, is_mention = _extract_profile_target(bot, arg)
     if not is_mention and target.casefold() in ("help", "帮助"):
@@ -292,7 +293,7 @@ async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
 
 @gdb50.handle()
 async def handle_gdb50(bot: Bot, event: Event):
-    from . import b50, profile_command
+    from .commands import b50, profile_command
 
     user = owner(bot, event)
 

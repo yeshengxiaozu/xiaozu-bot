@@ -14,7 +14,7 @@ from nonebot import logger
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
-from . import read_model
+from ..models import read_model
 
 UNAVAILABLE = "同步档案暂不可用。请稍后重试，或用 *gduse 0 切回导入档。"
 REFRESH = "请先用 *gdprofiles 查看本人的账号和设备编号。"
@@ -61,8 +61,8 @@ def index_path(folder):
     return folder / ("remote_index-remote.json" if url == TUNNEL_URL else "remote_index.json")
 
 
-selected = Selections(selection_path(Path(__file__).parent / "data"))
-index = RemoteIndex(index_path(Path(__file__).parent / "data"))
+selected = Selections(selection_path(Path(__file__).resolve().parents[1] / "data"))
+index = RemoteIndex(index_path(Path(__file__).resolve().parents[1] / "data"))
 
 
 def record_index(owner, profile_id, view, *, preserve_existing=False):

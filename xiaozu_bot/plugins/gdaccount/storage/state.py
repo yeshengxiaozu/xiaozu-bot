@@ -5,7 +5,7 @@ from threading import RLock
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
-from . import read_model
+from ..models import read_model
 
 OFFICIAL = read_model.OFFICIAL
 level_key = read_model.level_key
@@ -72,7 +72,8 @@ class AccountStore:
     def delete(self, key):
         with self.lock, self.profiles.change() as draft:
             draft["profiles"].pop(key, None)
-        from . import config_store, remote
+        from ..services import remote
+        from . import config_store
 
         config_store.prefs_store.clear_local(key)
         remote.bump_selection_version(key)
@@ -83,7 +84,8 @@ class AccountStore:
             if not confirmed and needs_confirmation(old, new):
                 return False
             self.profiles.put(key, new)
-        from . import config_store, remote
+        from ..services import remote
+        from . import config_store
 
         if old and not same_local_player(old, new):
             config_store.prefs_store.clear_local(key)
@@ -101,4 +103,4 @@ class AccountStore:
         return read_model.exclusions(self.profiles.lookup(key))
 
 
-store = AccountStore(Path(__file__).parent / "data")
+store = AccountStore(Path(__file__).resolve().parents[1] / "data")

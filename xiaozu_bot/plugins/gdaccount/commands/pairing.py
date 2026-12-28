@@ -7,7 +7,7 @@ from weakref import WeakValueDictionary
 
 from xiaozu_bot.utils.adapter_compat import send_with_keyboard
 
-from . import remote
+from ..services import remote
 
 
 @dataclass(eq=False, repr=False)

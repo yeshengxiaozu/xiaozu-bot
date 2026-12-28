@@ -11,16 +11,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 from xiaozu_bot.plugins import gdaccount as ga
-from xiaozu_bot.plugins.gdaccount import (
-    config_command,
-    config_store,
-    profile_command,
-    profile_render,
-    remote,
-    state,
-)
-from xiaozu_bot.plugins.gdaccount import profile_model as pm
-from xiaozu_bot.plugins.gdaccount import profile_source as ps
+from xiaozu_bot.plugins.gdaccount.commands import config_command, profile_command
+from xiaozu_bot.plugins.gdaccount.models import profile_model as pm
+from xiaozu_bot.plugins.gdaccount.render import profile_render
+from xiaozu_bot.plugins.gdaccount.services import profile_source as ps
+from xiaozu_bot.plugins.gdaccount.services import remote
+from xiaozu_bot.plugins.gdaccount.storage import config_store, state
 from xiaozu_bot.utils import qq_ingress as ingress
 
 PROFILE_A = "a" * 32
@@ -746,7 +742,7 @@ async def test_gdconfig_handler_and_session_mutual_exclusion(monkeypatch):
 
 
 def test_correction_read_and_generation(tmp_path):
-    from xiaozu_bot.plugins.gdaccount import read_model
+    from xiaozu_bot.plugins.gdaccount.models import read_model
 
     raw = _make_query_view(PROFILE_A)
     raw["corrections"] = {"online:101": {"solo": True}}
@@ -799,7 +795,7 @@ def test_correction_read_and_generation(tmp_path):
 def test_solo_duo_catalog_and_b50(monkeypatch):
     from dataclasses import replace
 
-    from xiaozu_bot.plugins.gdaccount import b50
+    from xiaozu_bot.plugins.gdaccount.commands import b50
 
     account = _make_account([_make_level(101), _make_level(114697399, length=5)])
     catalog = pm.CatalogSnapshot(

@@ -5,7 +5,7 @@ import pytest
 from PIL import Image
 
 from xiaozu_bot.plugins import gdaccount
-from xiaozu_bot.plugins.gdaccount import b50
+from xiaozu_bot.plugins.gdaccount.commands import b50
 
 
 @pytest.fixture
@@ -223,7 +223,7 @@ def test_synced_complete_wire_icons_skip_network(monkeypatch):
 
 
 def test_b50_dynamic_height_scales_with_rows():
-    from xiaozu_bot.plugins.gdaccount import b50_render
+    from xiaozu_bot.plugins.gdaccount.render import b50_render
 
     full_old = [
         b50.Entry(100 + i, f"Old {i}", "Easy", None, 2.0) for i in range(35)

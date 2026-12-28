@@ -9,7 +9,8 @@ from threading import RLock
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
-from . import profile_model, remote
+from ..models import profile_model
+from ..services import remote
 
 STORE_UNAVAILABLE = "本地展示偏好存储暂不可用，请稍后再试。"
 
@@ -193,4 +194,4 @@ class PreferenceStore:
         self.clear(profile_key(owner, None))
 
 
-prefs_store = PreferenceStore(prefs_path(Path(__file__).parent / "data"))
+prefs_store = PreferenceStore(prefs_path(Path(__file__).resolve().parents[1] / "data"))

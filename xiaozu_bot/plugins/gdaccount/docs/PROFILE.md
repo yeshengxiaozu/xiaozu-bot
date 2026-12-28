@@ -1,43 +1,27 @@
-# gdprofile 维护交接 · 2026-12-27
+# GD 个人主页 · 数据与展示规则
 
-**静态主页已在生产 Bot 试用，七日活动继续关闭。** 用户实测可正常出图，改用线上载具后未再反馈可见异常。当前决定是先积累活动样本，暂缓统计调整、存档颜色溯源和本地导入字段扩展。关卡 `71681909` 的评级变化留待后查。
+[Bot 维护交接](HANDOFF.md) · [配置与修正](PROFILE_SETTINGS.md)
 
-接手时先查两个工作区的 Git 状态和最近提交，再看本文。本文记录本轮实际交付及保留的设计基线；与现行实现有差异时，以代码和下列决策为准。
-
-## 交付边界
-
-个人配置一期已于 12 月 28 日上线。下表为 12 月 27 日历史情况，当前状态及待部署增量见 [gdconfig 交接](GDCONFIG_HANDOFF.md)。
-
-| 组件 | 本轮交付 | 验证与限制 |
-|---|---|---|
-| Bot | 本地 `main` 的 `8763354` 为十档分母更新器，`bb79003` 为主页、活动预览与线上外观。本轮未 push | Mac 按文件发布，不能用生产 Git HEAD 判断运行版本。用户可直接发送 `*gdprofile` |
-| 档案服务 | `D:\Code\gdaccount-server` 本地 `main` 的 `f2f05aa` 实现 SQLite v7，未 push | 本轮没有部署 v7。服务端交接记载 v6 自北京时间 2026-12-27 08:25:15 开始采集。本轮未直接核对线上库版本，接手先查实际版本 |
-| Mod | `D:\Code\gdaccount-mod` | 本轮主页工作未修改或发布 Mod。平台兼容性由对应窗口维护 |
-
-### 生产 Bot
-
-- `ssh mac`，目录 `/Users/ye/xiaozu-bot`，用户级 launchd 服务 `gui/501/com.xiaozu.bot`。初次发布 14 个文件，随后仅替换 `gdaccount/profile_command.py` 修正载具来源。交接时服务 running，按两份 manifest 合并核对 14 个文件全部一致，其中含会随每日更新变化的分母快照。
-- Mac 上 `~/gdprofile-rollout.h2x7kod7/` 和其 `avatar/` 子目录分别保存两次发布资料。各自的 `check/manifest.json` 记录文件，`original/` 保存被替换的原文件，`before.json` 可区分新增文件。仅回退外观修复时查后者。回退整次发布时先核对后续修改，避免覆盖生产已有变更或回退较新的数据。
-- 当时两个插件加载成功、QQ 已连接，合成不存在档对 query、summary 均返回预期 404。重启前后 `gdaccount/data/state.json`、`selection-remote.json` 哈希一致。生产工作区原有独立改动，后续仍按白名单备份、比对、替换，禁止整仓覆盖。不要复制真实存档、凭据或选档数据到测试包。
+静态主页已上线，七日活动暂未启用。下文保留活动复现案例与布局参数，便于对照模型和测试。
 
 ## 命令与数据流
 
-1. [__init__.py](__init__.py) 注册 `*gdprofile`。私聊、群聊只查调用者当前档案，不接受代查。带参数返回用法，试用期未列入公开帮助。区分 `*gdprofile help` 和管理命令 `*gdprofiles`。群图会公开昵称、外观及成绩。
-2. [profile_command.py](profile_command.py) 以适配器、Bot 和用户生成的 owner 读取选档，最多并发生成两张。同步档走 [profile_source.py](profile_source.py) 的 `POST /v1/bot/query`，无远端选择时读本地导入档。同步档异常不替换成其他账号。封面和线上外观并发获取，绘图后再核对选档，同档切设备用 summary 校验，变化时丢弃结果。发送走适配器兼容层。
-3. [read_model.py](read_model.py) 和 [profile_model.py](profile_model.py) 归一化、分类、排序，输出 ProfileViewModel。默认关闭整档缓存，避免大档案深拷贝常驻。可选增量路径遇 409、游标或设备不匹配回全量。若请求活动且两端 cursor 不同，最多补读一次 query，仍不一致只保留静态结果。
-4. [profile_render.py](profile_render.py) 用 Pillow 输出宽 1440 的动态高度 PNG。B2 单栏或双栏 Top、Demon 和非魔分档、GDDL Tier 对数条、Collection 按数据折叠。缺封面时保留关名。星星资源已随代码入库。早期 `docs/gdprofile/` 设计样图已内化并移除。合成预览留在 `temp/gdprofile-static/`、`temp/gdprofile-activity/`、`temp/gdprofile-acceptance/`，这些目录不随仓库分发。
+1. [__init__.py](../__init__.py) 注册 `*gdprofile`。私聊或群聊默认查本人，也支持用 GD 用户名、QQ 号或 @用户 查询指定玩家。区分 `*gdprofile help` 和管理命令 `*gdprofiles`。群图会公开昵称、外观及成绩。
+2. [profile_command.py](../commands/profile_command.py) 以适配器、Bot 和用户生成的 owner 读取选档，最多并发生成两张。同步档走 [profile_source.py](../services/profile_source.py) 的 `POST /v1/bot/query`，无远端选择时读本地导入档。同步档异常不替换成其他账号。封面和线上外观并发获取，绘图后再核对选档，同档切设备用 summary 校验，变化时丢弃结果。发送走适配器兼容层。
+3. [read_model.py](../models/read_model.py) 和 [profile_model.py](../models/profile_model.py) 归一化、分类、排序，输出 ProfileViewModel。同步档使用 `QueryViewCache`，在内存和 `data/query_cache/` 中缓存查询视图。增量路径遇 409、游标或设备不匹配回全量。若请求活动且两端 cursor 不同，最多补读一次 query，仍不一致只保留静态结果。
+4. [profile_render.py](../render/profile_render.py) 用 Pillow 输出宽 1440 的动态高度 PNG。B2 单栏或双栏 Top、Demon 和非魔分档、GDDL Tier 对数条、Collection 按数据折叠。缺封面时保留关名。星星资源已随代码入库。早期 `docs/gdprofile/` 设计样图已内化并移除。合成预览留在 `temp/gdprofile-static/`、`temp/gdprofile-activity/`、`temp/gdprofile-acceptance/`，这些目录不随仓库分发。
 
 ### 容易误改的口径
 
 - **外观优先使用档案数据**。此前误将 Mod/Server 协议键 `color`/`color3` 当成 `color1`/`glowColor` 读取，导致主色静默回退为 `0`（荧光绿）、辉光色丢失。现已通过 `read_model.normalize_icons` 统一兼容两套键名（经 `yeshengxiaozu` 实档验证 9 形态像素一致，主色 `#ff7d7d` 粉色、辉光 `#fdd4ce`），不再强制覆盖完整存档外观；仅在档案外观缺失或不完整时回退到 GD 公开资料（游客、查不到、错配或超时仍隐藏载具行）。昵称、统计和通关仍读选中档案。
 - 综合档宏观累计取逐项最大值，单设备只切统计和外观。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
-- 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。当前 [save.py](save.py) 导入路径尚未保留这两项。三份本地试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
-- 2P 与手选规则已由 [gdconfig 部署记录](GDCONFIG_HANDOFF.md) 更新，默认 Duo，可声明 Solo。
+- 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。[save.py](../services/save.py) 导入时读取这两项。早期三份试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
+- 2P 与手选规则已由 [配置说明](PROFILE_SETTINGS.md) 更新，默认 Duo，可声明 Solo。
 - 有候选时模式占比达到 20% 或可靠全集完成率达到 50% 可展开，手选保留该侧，合计不足五张用紧凑布局。排名规则见模型的 `rank_classic_candidates`、`rank_plat_candidates`，Plat 混榜和并列仍属暂行口径。
 
 ## Collection 与 71681909
 
-[更新任务](../gdlevelsearch/updater/jobs/demon_totals.py) 每日随主更新独立执行，串行读取 Boomlings 两种模式各五档的首页总数。十档齐全才发布 `gdlevelsearch/data/demon_totals.json`，[读取层](../gdlevelsearch/api/demon_totals.py) 随 reload_all 重载。遇限流、缺页、触顶或筛选错位保留旧快照。主页只读内存。单跑方法见 [MAINTAINING.md](../../../MAINTAINING.md)。
+[更新任务](../../gdlevelsearch/updater/jobs/demon_totals.py) 每日随主更新独立执行，串行读取 Boomlings 两种模式各五档的首页总数。十档齐全才发布 `gdlevelsearch/data/demon_totals.json`，[读取层](../../gdlevelsearch/api/demon_totals.py) 随 reload_all 重载。遇限流、缺页、触顶或筛选错位保留旧快照。主页只读内存。单跑方法见 [MAINTAINING.md](../../../../MAINTAINING.md)。
 
 - 2026-12-27 首轮实测 Classic 10,296、Plat 1,018。只核对首页与分页总数，没有逐关遍历。不要写死这些数字。
 - 单档按未舍入比例达到 30% 才展示。缺分母或分子明显不完整时隐藏相应比例。**若有效分子超过有效分母，展示分母取二者较大值**。例，Plat Easy 的 279/278 显示 279/279、100%，上游仍保留 278。排查请查原始快照，不能从图上 100% 反推真实全集。
@@ -46,7 +30,7 @@
 
 ## Activity 暂缓启用
 
-[profile_activity.py](profile_activity.py) 已拆出实验计算。生产命令使用 `include_activity=False`，渲染默认 `show_activity=False`。即使安装了 v7 也不会自动开放。B2 已能画单卡、双卡、PB 进度条、下界 ≥、同格绿色增量和唯一图例。预览使用合成数据，**画得出来不等于统计已验收**。
+[profile_activity.py](../models/profile_activity.py) 已拆出实验计算。生产命令使用 `include_activity=False`，渲染默认 `show_activity=False`。即使安装了 v7 也不会自动开放。B2 已能画单卡、双卡、PB 进度条、下界 ≥、同格绿色增量和唯一图例。预览使用合成数据，**画得出来不等于统计已验收**。
 
 服务端契约见 `D:\Code\gdaccount-server\docs\ACTIVITY_API.md`。v7 的 `activity_profile` 独立保存首次有效磁盘同步及最近磁盘时间。summary 顶层和 activity.coverage 提供 `firstBaselineAt`、`historyAvailableAt`、`lastDiskAt`。旧档从有效 ACK 和磁盘观测回溯，损坏 ACK 跳过，缺可靠证据保留 null。v7 生产迁移耗时及旧档覆盖率尚未验证。
 
@@ -101,4 +85,4 @@
 .\.venv\Scripts\python.exe -m ruff check .
 ```
 
-服务端仓库运行 `python -m unittest -q`。本轮服务端 49 项通过。Bot 分母阶段全量 2,214 项通过；接入命令后本地相关 331 项通过，最后外观修复后本地相关 46 项、Mac 隔离主页 41 项通过。上述为不同阶段记录，未在最终提交上重跑全量。后续验证重点包括命令单复数分流、切档取消发送、线上外观失败降级、活动默认关闭、分母兜底和旧快照保留。
+服务端仓库运行 `python -m unittest -q`。2026-12-27 历史回归中，服务端 49 项通过。Bot 分母阶段全量 2,214 项通过；接入命令后本地相关 331 项通过，最后外观修复后本地相关 46 项、Mac 隔离主页 41 项通过。上述为不同阶段记录，未在最终提交上重跑全量。后续验证重点包括命令单复数分流、切档取消发送、线上外观失败降级、活动默认关闭、分母兜底和旧快照保留。

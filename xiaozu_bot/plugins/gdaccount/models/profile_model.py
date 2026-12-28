@@ -74,7 +74,7 @@ _OFFICIAL_TO_GDDL_ID: dict[int, int] = {
     official_num: gddl_id for gddl_id, official_num in read_model.OFFICIAL.items()
 }
 
-# Threshold constants from GDPROFILE_HANDOFF.md and ACTIVITY_API.md.
+# Threshold constants from docs/PROFILE.md and ACTIVITY_API.md.
 EXPECTED_ACTIVITY_WINDOW = "rolling168h"
 MODE_SHARE_THRESHOLD_PCT = 20
 MODE_COMPLETION_THRESHOLD_PCT = 50
@@ -281,7 +281,7 @@ class CatalogSnapshot:
 
 def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
     """Snapshot the in-memory gdlevelsearch charts without touching the network."""
-    from ..gdlevelsearch.api import (
+    from ...gdlevelsearch.api import (
         aredlapi,
         cache,
         gddl_store,

@@ -1,14 +1,12 @@
 # GD 个人档案
 
-[Mod v1.0.0 三仓交接与 Bot 待部署增量](GDCONFIG_HANDOFF.md) · 先升级 Server，再部署 Bot。
-
-[gdprofile 维护交接](GDPROFILE_HANDOFF.md) · 生产版本、活动统计待办与 71681909 评级变化线索。
+[配置与修正](docs/PROFILE_SETTINGS.md) · [Bot 维护交接](docs/HANDOFF.md) · [主页数据与展示规则](docs/PROFILE.md)
 
 ## 个人主页（试用）
 
-私聊或群聊发送 *gdprofile 查看本人当前选用的档案，或发送 `*gdprofile <GD用户名/QQ号/@用户>` 查询指定用户；未导入/未同步的 GD 玩家会参考 `*gduser` 回退到 GD 公开资料（不展示 Hardest 与 GDDL Tier，分档与 Collection 按公开数据展示）。群里所有人都能看到昵称、外观、Hardest 和通关统计。暂不展示七日活动。已匹配的非游客档案会并行拉取一次 GD 公开资料以补齐排名、粉丝、CP 与 Mod 徽章（失败时优雅降级），完整存档外观与已有统计不会被覆盖；游客或查询失败时隐藏载具行。同步档通过进程级 `QueryViewCache`（内存热缓存 + `data/query_cache/` 本地 gzip 持久化）走 `/v1/bot/changes` 增量同步，遇 503 自动短退避重试一次，401/404/切设备/解绑即时失效。缺少封面时保留关名，导入档采集 `k76` 仅作线上分类缺失时的恶魔子难度兜底。生成期间切换档案或设备会取消发送。发送 *gdprofile help 查看用法，私聊 *gdprofiles 管理档案。
+私聊或群聊发送 `*gdprofile` 查看本人当前选用的档案，或发送 `*gdprofile <GD用户名/QQ号/@用户>` 查询指定用户；未导入/未同步的 GD 玩家会参考 `*gduser` 回退到 GD 公开资料（不展示 Hardest 与 GDDL Tier，分档与 Collection 按公开数据展示）。群里所有人都能看到昵称、外观、Hardest 和通关统计。暂不展示七日活动。已匹配的非游客档案会并行拉取一次 GD 公开资料以补齐排名、粉丝、CP 与 Mod 徽章（失败时优雅降级），完整存档外观与已有统计不会被覆盖；游客或查询失败时隐藏载具行。同步档通过进程级 `QueryViewCache`（内存热缓存 + `data/query_cache/` 本地 gzip 持久化）走 `/v1/bot/changes` 增量同步，遇 503 自动短退避重试一次，401/404/切设备/解绑即时失效。缺少封面时保留关名，导入档采集 `k76` 仅作线上分类缺失时的恶魔子难度兜底。生成期间切换档案或设备会取消发送。发送 `*gdprofile help` 查看用法，私聊 `*gdprofiles` 管理档案。
 
-私聊 `*gdconfig` 可查看 Hardest 和生效中的关卡调整，`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](PROFILE_SETTINGS.md) 和 [部署记录](GDCONFIG_HANDOFF.md)。
+私聊 `*gdconfig` 可查看 Hardest 和生效中的关卡调整，`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](docs/PROFILE_SETTINGS.md) 和 [部署记录](docs/HANDOFF.md)。
 
 Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_IDS 白名单。默认 Duo，可声明 Solo。按对应版本计算 Top 与难度，缺数据时不借另一侧排名。
 
@@ -20,7 +18,7 @@ Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_I
 - 每区先取对应通关方式的 AREDL 主榜，名次越小越靠前。其后依次为未获排名的 Extreme 和其余 Demon，组内按 GDDL 原始 Tier 降序，同值按 ID 升序。图上 Tier 保留两位小数。不计算 Rating。
 - 仅使用本地榜单快照。GDDL 已收录但两种指标都缺失的关卡计入底部跳过数，未收录且无排名的关卡不统计。封面不可用时显示难度图标。
 
-## 第六阶段 · 测试号联调
+## 配对、选档与解绑
 
 1. 在 QQ 官方机器人好友私聊发 `*gdlink`（别名 `*gdbind`、`*gdpair`）。公网联调用 GD Profile Sync。核对游戏内域名 gdaccount.yeshengxiaozu.bot.cd，再将 16 位码填入 Mod 的 Pair，5 分钟内有效。重新领码会让上一组码失效。不要把码发回聊天。
 2. 填码后等待 Bot 自动回复用户名和平台。确认是本人操作才回复「确认」，否则回复「拒绝」。未收到可发 `*gdlink 查看`。原有 `*gdlink 确认` 和 `*gdlink 拒绝` 仍有效。收到「已确认」并等游戏首次磁盘同步成功后，Bot 自动选用本次绑定的档案和设备。用 `*gdaccinfo` 查看。已解绑设备不占编号，刷新列表后仍绑定的设备从 1 连续编号。
@@ -28,7 +26,7 @@ Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_I
 4. `*gdaccinfo` 查看同步统计，搜关和随机推关 -u 分别只读单关和有效通关集合。服务异常时搜关省略个人标记，-u 暂停推荐。发 `*gduse 0` 或 *gduse 本地 随时切回原来的导入档，不要求服务在线。
 5. `*gdunlink 1` 核对目标后发 `*gdunlink 确认`。解绑只撤销这台设备，服务端仍保留最后数据，其他设备不会自动接管。`*gdlogout` 只删除本地导入档。发送 *gdunlink 0 只会提示删除指令，不会执行删除或解绑。`*gdimport` 也只更新本地导入档。
 
-默认不连接服务。GD_PROFILE_URL 只接受 http://127.0.0.1:18766（本地）和 http://127.0.0.1:18769（SSH 隧道转到远端 127.0.0.1:8766）。启动前设置目标与对应 GD_BOT_TOKEN，切换环境需重启。禁止将 Bot 凭据交给 Mod 或发往公网域名。Bot 用适配器、Bot 和用户组成的键的 SHA-256 摘要向服务标识归属。本机 data/selection.json 与远端 data/selection-remote.json 分开，分别只记录每个用户选用的服务档案标识。配对和待确认操作在内存中，重启需重新领码或列出设备。没有远端进度缓存。
+默认不连接服务。GD_PROFILE_URL 只接受 http://127.0.0.1:18766（本地）和 http://127.0.0.1:18769（SSH 隧道转到远端 127.0.0.1:8766）。启动前设置目标与对应 GD_BOT_TOKEN，切换环境需重启。禁止将 Bot 凭据交给 Mod 或发往公网域名。Bot 用适配器、Bot 和用户组成的键的 SHA-256 摘要向服务标识归属。本机 data/selection.json 与远端 data/selection-remote.json 分开，分别只记录每个用户选用的服务档案标识。配对和待确认操作在内存中，重启需重新领码或列出设备。选档与配对状态独立于主页的增量查询缓存。
 
 ## 本地导入档
 

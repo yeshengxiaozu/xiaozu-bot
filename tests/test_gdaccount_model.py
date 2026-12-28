@@ -2,7 +2,7 @@
 
 import pytest
 
-from xiaozu_bot.plugins.gdaccount import read_model as model
+from xiaozu_bot.plugins.gdaccount.models import read_model as model
 
 
 def test_read_view():

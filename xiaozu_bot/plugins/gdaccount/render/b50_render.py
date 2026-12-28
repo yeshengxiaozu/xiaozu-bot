@@ -7,10 +7,10 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from ..gdlevelsearch.render import iconrender
-from ..gdlevelsearch.render.icons import FORMS
-from ..gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
-from . import read_model
+from ...gdlevelsearch.render import iconrender
+from ...gdlevelsearch.render.icons import FORMS
+from ...gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
+from ..models import read_model
 
 W = 1600
 INK = "#2a2356"
@@ -64,7 +64,7 @@ def face(difficulty, size):
 
 @lru_cache(maxsize=8)
 def _local_icon(name: str, size: int):
-    path = Path(__file__).parent / "resources" / name
+    path = Path(__file__).resolve().parents[1] / "resources" / name
     with Image.open(path) as src:
         img = src.convert("RGBA")
     bbox = img.getbbox()

@@ -82,7 +82,7 @@
 
 - **2P 关卡判定口径（Classic 与 Plat 严格分离）**：
   - **Classic**：以 `GDDL` 2P 快照（`data/gddl_two_player_ids.json`）与 `AREDL` 2P 榜单（`aredl_two_player_dict`）为准，不混入 `AREPL` 或 `Plat` 表的 2P 标记。
-  - **Platformer（Plat）**：**仅以 `gdaccount/profile_model.py::PLAT_TWO_PLAYER_IDS` 手写白名单为准**（`114697399 Ambidexter`、`151848388 Tethered`、`99076862 Ice Climbers`、`115368094 ENTANGLEMENT`）。**禁止**使用 `AREPL` 的 `two_player` 字段（如 `127617498 YOU` 并非 2P 关，系上游误标），也不使用 `GDDL` 2P 快照或 `plat_combined.json` 派生名自动推断 Plat 2P。
+  - **Platformer（Plat）**：**仅以 `gdaccount/models/profile_model.py::PLAT_TWO_PLAYER_IDS` 手写白名单为准**（`114697399 Ambidexter`、`151848388 Tethered`、`99076862 Ice Climbers`、`115368094 ENTANGLEMENT`）。**禁止**使用 `AREPL` 的 `two_player` 字段（如 `127617498 YOU` 并非 2P 关，系上游误标），也不使用 `GDDL` 2P 快照或 `plat_combined.json` 派生名自动推断 Plat 2P。
   - **`Ambidexter`（`114697399`）特判**：Plat 2P 极少见，Solo 沿用主词条排名与难度，默认 Duo（2P）特判使用 `Ambidexter (2P)` 的派生分档（`5 - TOUGH`），不借用 Solo 的 AREPL / Pemonlist / TPL 排名；其余白名单 Plat 2P 关在默认 Duo 下暂无独立分档，不借用 Solo 排名。
 - **`Publisher` ≠ `Creator` ≠ `Verifier`**：多人合作关（Megacollab）有很多装饰/布局作者（常简写为 `作者 & more`），但 GD 服务器上只挂 1 个上传账号（`Publisher`，常由主持或代发号上传），`Verifier` 则是首通验证者。
 - **跨表重复与默认身份**：默认主键是游戏内关卡 ID。同一关卡往往同时出现在 `GDDL`、`AREDL`、`Rated+`、`NLW`、`IDL` 等多张表里，聚合查询（`services/search.py`）和渲染视图模型（`render/viewmodel.py`）按 ID 汇聚各源字段，不可把各源条目数直接相加。

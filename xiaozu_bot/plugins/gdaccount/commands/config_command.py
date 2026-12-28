@@ -9,8 +9,11 @@ from dataclasses import dataclass
 
 from nonebot import logger
 
-from . import config_store, profile_command, profile_model, profile_source, remote
-from .state import store
+from ..models import profile_model
+from ..services import profile_source, remote
+from ..storage import config_store
+from ..storage.state import store
+from . import profile_command
 
 PICKER_TIMEOUT_SECONDS = 120
 MAX_CANDIDATES = 15
@@ -119,7 +122,7 @@ def _format_level_id(namespace: str, level_id: int) -> str:
 def _lookup_author(namespace: str, level_id: int) -> str | None:
     if namespace == "official":
         return "RobTop"
-    from ..gdlevelsearch.api import cache, gddl_store, platapi
+    from ...gdlevelsearch.api import cache, gddl_store, platapi
 
     row = gddl_store.get_by_id(level_id)
     if isinstance(row, Mapping):

@@ -9,11 +9,11 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-from ..gdlevelsearch.render import iconrender
-from ..gdlevelsearch.render.icons import FORMS
-from ..gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
-from . import read_model
-from .profile_model import (
+from ...gdlevelsearch.render import iconrender
+from ...gdlevelsearch.render.icons import FORMS
+from ...gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
+from ..models import read_model
+from ..models.profile_model import (
     DEMON_DIFFICULTIES,
     NON_DEMON_BUCKETS,
     FocusLevelCard,
@@ -92,7 +92,7 @@ def _face(index):
 
 @lru_cache(maxsize=16)
 def _local_icon(name: str):
-    path = Path(__file__).parent / "resources" / name
+    path = Path(__file__).resolve().parents[1] / "resources" / name
     with Image.open(path) as src:
         image = src.convert("RGBA")
     bbox = image.getbbox()

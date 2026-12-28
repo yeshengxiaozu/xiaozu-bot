@@ -6,9 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from xiaozu_bot.plugins.gdaccount import profile_model as pm
-from xiaozu_bot.plugins.gdaccount import profile_source as ps
-from xiaozu_bot.plugins.gdaccount import remote
+from xiaozu_bot.plugins.gdaccount.models import profile_model as pm
+from xiaozu_bot.plugins.gdaccount.services import profile_source as ps
+from xiaozu_bot.plugins.gdaccount.services import remote
 
 SAMPLE_DENOMINATORS = pm.DemonDenominators(
     classic={
@@ -503,7 +503,7 @@ def test_top_ranking_manual_hardest_and_unrated_tpl():
 
 
 def test_gddl_tier_split_columns_and_log_bar_widths():
-    # Check exact pixel targets from GDPROFILE_HANDOFF.md (8 columns, M=1054, W=103).
+    # Check exact pixel targets from docs/PROFILE.md (8 columns, M=1054, W=103).
     samples = [0, 1, 3, 10, 100, 500, 1000, 1054]
     widths = [pm.log_bar_width(n, 1054, 103) for n in samples]
     assert widths == [0, 15, 26, 41, 71, 93, 102, 103]
@@ -1285,8 +1285,8 @@ def test_plat_two_player_uses_manual_allowlist():
 
 @pytest.fixture(autouse=True)
 def _isolate_query_cache(monkeypatch, tmp_path):
-    from xiaozu_bot.plugins.gdaccount import config_store
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.storage import config_store
 
     monkeypatch.setattr(
         command,
@@ -1366,7 +1366,7 @@ def test_static_profile_render_layouts():
 
     from PIL import Image
 
-    from xiaozu_bot.plugins.gdaccount import profile_render
+    from xiaozu_bot.plugins.gdaccount.render import profile_render
 
     header = {"username": "LongName" * 15, "stats": {"stars": 123456, "moons": 23456, "demons": 10123}}
     empty = pm.build_profile_model(_make_account([], **header), pm.CatalogSnapshot())
@@ -1392,7 +1392,7 @@ def test_activity_render_is_opt_in_and_preserves_static_layout(monkeypatch):
 
     from PIL import Image
 
-    from xiaozu_bot.plugins.gdaccount import profile_render as render
+    from xiaozu_bot.plugins.gdaccount.render import profile_render as render
 
     account, catalog = _make_bulk_demons(10, 0)
     baseline = render.render(pm.build_profile_model(account, catalog))
@@ -1434,7 +1434,7 @@ def test_activity_render_is_opt_in_and_preserves_static_layout(monkeypatch):
 
 async def test_homepage_command_static_and_selection_guard(monkeypatch, stub_httpx):
     from xiaozu_bot.plugins import gdaccount
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
 
     monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
     monkeypatch.setenv("GD_BOT_TOKEN", "t" * 32)
@@ -1496,7 +1496,7 @@ async def test_homepage_command_static_and_selection_guard(monkeypatch, stub_htt
 
 
 async def test_homepage_local_or_missing(monkeypatch):
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
 
     monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: None))
     monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
@@ -1508,7 +1508,7 @@ async def test_homepage_local_or_missing(monkeypatch):
 
 
 async def test_complete_save_icons_preserved_and_incomplete_falls_back(monkeypatch):
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
     from xiaozu_bot.plugins.gdlevelsearch.render.icons import FORMS
 
     user = SimpleNamespace(
@@ -1574,7 +1574,7 @@ async def test_complete_save_icons_preserved_and_incomplete_falls_back(monkeypat
 
 
 async def test_online_non_demon_split_fallback_in_profile_command(monkeypatch):
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
 
     monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: None))
     local_profile = {
@@ -1653,7 +1653,7 @@ async def test_online_non_demon_split_fallback_in_profile_command(monkeypatch):
 
 
 def test_online_header_and_demon_split_fallbacks_preserve_collection(monkeypatch):
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
 
     # Header fallback via account_id when username is missing.
     online = SimpleNamespace(
@@ -1730,8 +1730,8 @@ def _make_import_record(username, account_id, stats, imported_at, completed_ids=
 
 async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_path, stub_httpx):
     from xiaozu_bot.plugins import gdaccount
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
-    from xiaozu_bot.plugins.gdaccount import state as acc_state
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.storage import state as acc_state
 
     store = acc_state.AccountStore(tmp_path)
     sel = remote.Selections(tmp_path / "selection.json")
@@ -1843,7 +1843,7 @@ def test_local_save_parse_feeds_stars_and_length_into_profile_model():
     import base64
     import gzip
 
-    from xiaozu_bot.plugins.gdaccount import save
+    from xiaozu_bot.plugins.gdaccount.services import save
 
     def row(level, attempts, progress, extra=""):
         return (
@@ -1899,9 +1899,9 @@ async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
 
     from PIL import Image
 
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
-    from xiaozu_bot.plugins.gdaccount import profile_render as render
-    from xiaozu_bot.plugins.gdaccount import state as acc_state
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.render import profile_render as render
+    from xiaozu_bot.plugins.gdaccount.storage import state as acc_state
     from xiaozu_bot.plugins.gdlevelsearch.api import demon_totals
 
     store = acc_state.AccountStore(tmp_path)
@@ -2153,7 +2153,7 @@ def test_query_view_cache_disk_persistence_and_503_retry(monkeypatch, tmp_path):
 
 
 async def test_forced_online_header_and_guarded_demon_split_override(monkeypatch):
-    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
     from xiaozu_bot.plugins.gdlevelsearch.render.icons import FORMS
 
     full_icons = {form.key: idx + 1 for idx, form in enumerate(FORMS)}
@@ -2238,7 +2238,7 @@ def test_save_k76_fallback_respects_online_catalog_priority():
     import base64
     import gzip
 
-    from xiaozu_bot.plugins.gdaccount import save
+    from xiaozu_bot.plugins.gdaccount.services import save
 
     def row(level, extra=""):
         return (

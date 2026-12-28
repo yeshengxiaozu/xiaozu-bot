@@ -1,0 +1,57 @@
+# GD 个人档案 · Bot 维护交接
+
+[命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
+
+## 当前状态
+
+2026-12-29，Server v0.11.0 和 Mac 正式 Bot 已部署，Mod v1.0.0 已发布。Bot 本地提交 `a39742d`，未推送。生产机另有独立修改，维护时逐文件比对和备份，保留主题、渲染、环境配置及玩家档案。
+
+静态主页已启用。七日活动、`*gdprogress` 和 k146 自动归日暂缓。关卡 71681909 的历史评级差异及活动展示案例见[主页维护记录](PROFILE.md)。
+
+## 2026-12-29 插件目录重构（本地已完成，待测试号验活与生产部署）
+
+已按下方分组迁移全部 15 个模块，根目录仅保留 `__init__.py`（以及原位的 `data/`、`resources/`、`docs/`），命令、协议与既有档案格式不变。
+
+| 目录 | 模块 |
+| --- | --- |
+| commands/ | `__init__`、`profile_command`、`config_command`、`b50`、`pairing` |
+| models/ | `__init__`、`profile_model`、`profile_activity`、`read_model` |
+| render/ | `__init__`、`profile_render`、`b50_render` |
+| services/ | `__init__`、`remote`、`network`、`profile_source`、`save` |
+| storage/ | `__init__`、`state`、`config_store` |
+
+- 已将 7 处基于 `__file__` 的路径改为 `Path(__file__).resolve().parents[1]`，核对指向 `gdaccount/data/` 和 `gdaccount/resources/`，并用临时合成旧档验证 `AccountStore`、`Selections`、`RemoteIndex`、`PreferenceStore` 读取正常。
+- 已修复 `.gitignore` 中 `models/` 误忽略 `gdaccount/models/__init__.py` 的问题（改为 `/models/`）。
+- 已更新 `tests/`、`scripts/audit_gd_history.py`、`gdlevelsearch/DOMAIN.md` 与本目录文档路径，并将 `GDPROFILE_HANDOFF.md` 旧注释引用改为 `docs/PROFILE.md`。
+- 已通过 174 项相关回归（含本地 Server 临时库）、241 项 `test_audit_scripts.py` + `test_gdlevelsearch_entry.py`、`ruff check .`、`audit_gd_history.py --help` 及离线 `~none` 插件加载校验（13 个 matcher）。
+- 待办：用本地 `.env` 测试号执行 `python bot.py` 验活；生产部署另行确认，先比对 Mac 独立修改，备份后按清单更新并清理旧顶层 `.py` 残留。
+
+## 2026-12-29 已部署增量
+
+逐文件比对后只替换 gdaccount 下的 __init__.py、config_command.py、profile_source.py、save.py。旧文件保存在 `~/bot-backups/gdaccount-p5-20261229-020319`。重启后插件加载、QQ 连接正常，4 份顶层 JSON 校验一致。保留生产主题、渲染和环境配置。
+
+- **先 Server 后 Bot。** 撤销排除时需还原原生通关前的普通 PB，含 0。自动生成的 restore:0 等命令依赖新 Server 同时处理 excluded=false 和 normal=0，必要时先撤销 Solo。普通 restore 仍清除修正。详见 [配置规则](PROFILE_SETTINGS.md)。
+- 修正遇 409 重新读取一次单关，不自动重试写入。B50 发送前复核选档及版本，失败提示“错误：用户在中途修改了档案”。存档解析优先兼容异常文本，账号 ID 损坏时拒绝误认游客。
+- 本轮 Windows 相关测试 142 项通过，包含本地 Server 临时库。在 Bot 根目录用 PowerShell 复跑。
+
+~~~powershell
+$env:GD_TEST_SERVER_ROOT='D:\Code\gdaccount-server'
+.venv/Scripts/python.exe -B -m pytest -p no:cacheprovider -q tests/test_gdconfig.py tests/test_gdb50.py tests/test_gdaccount.py tests/test_gdaccount_model.py tests/test_gdprofile_model.py --tb=short
+~~~
+
+## 扩展回归
+
+在 Bot 根目录运行。跨仓项需要本地 Server 及测试依赖。
+
+```powershell
+$env:GD_TEST_SERVER_ROOT='D:/Code/gdaccount-server'
+.\.venv\Scripts\python.exe -m pytest tests/test_gdconfig.py tests/test_gdprofile_model.py tests/test_gdaccount.py tests/test_gdaccount_model.py tests/test_gdb50.py tests/test_gddl_store_update.py tests/test_help.py -q
+.\.venv\Scripts\ruff.exe check .
+```
+
+## 生产与回滚索引
+
+Mac 目录 `~/xiaozu-bot`，用户服务 `com.xiaozu.bot`。最新备份见上方部署记录。旧备份仅用于追溯，恢复前核对后续修改，保留真实档案和选档。
+
+- 2026-12-28 配置上线备份在 `~/bot-backups/gdconfig-20261228-214219`。
+- 2026-12-27 主页和外观修复在 `~/gdprofile-rollout.h2x7kod7/` 及其 `avatar/` 下。按 `check/manifest.json`、`before.json` 和 `original/` 区分新增与替换文件。

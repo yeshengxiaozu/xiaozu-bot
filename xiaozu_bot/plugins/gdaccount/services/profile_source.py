@@ -26,8 +26,9 @@ from typing import Any
 import httpx
 from nonebot import logger
 
-from . import profile_model, read_model, remote
-from .state import store
+from ..models import profile_model, read_model
+from ..storage.state import store
+from . import remote
 
 QUERY_TIMEOUT = 10.0
 ACTIVITY_TIMEOUT = 10.0
@@ -606,7 +607,7 @@ def build_view(
         else profile_model.load_local_catalog(include_level_cache=include_level_cache)
     )
     if denominators is None:
-        from ..gdlevelsearch.api import demon_totals
+        from ...gdlevelsearch.api import demon_totals
 
         totals = demon_totals.snapshot()
         if totals is not None:

@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 
 from xiaozu_bot.plugins import gdaccount as ga
-from xiaozu_bot.plugins.gdaccount import network, remote, save, state
+from xiaozu_bot.plugins.gdaccount.services import network, remote, save
+from xiaozu_bot.plugins.gdaccount.storage import state
 from xiaozu_bot.plugins.gdlevelsearch.commands import random as rnd
 from xiaozu_bot.utils import qq_ingress as ingress
 
@@ -394,7 +395,7 @@ def test_random(monkeypatch):
 def replies(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
 
-    from xiaozu_bot.plugins.gdaccount import config_store
+    from xiaozu_bot.plugins.gdaccount.storage import config_store
 
     monkeypatch.setattr(
         config_store,

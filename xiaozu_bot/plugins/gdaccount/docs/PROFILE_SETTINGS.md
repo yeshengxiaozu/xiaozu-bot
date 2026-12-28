@@ -1,6 +1,6 @@
-# GDAccount 个性化配置一期
+# GDAccount 展示偏好与档案修正
 
-Bot 已在 Mac 部署，与 Server v0.10.0 完成本地联调。接口依据为 [Server 联调清单](file:///D:/Code/gdaccount-server/docs/BOT_CORRECTIONS.md)。
+[Mac Bot](HANDOFF.md) 已接入 Server v0.11.0。接口依据为 [Server 联调清单](file:///D:/Code/gdaccount-server/docs/BOT_CORRECTIONS.md)。
 
 ## 展示偏好
 
@@ -48,7 +48,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 - Bot 使用 Server 现有接口读取有效通关和排除记录来校验手选资格。全量快照和增量更新均不得覆盖 Bot 已保存的展示偏好。
 - 未来若有独立网页，可自行提供快捷设置面板。一期不要求跨客户端同步展示偏好。
 
-## 展示偏好实现建议
+## 展示偏好生效规则
 
 - 设置跟随被查询的档案。综合视图和单设备视图共享配置。本地导入档独立保存，替换为其他玩家的存档时不继承。公开资料回退维持现状。
 - 只接受档案内有效通关且模式可判定的关卡。保留 Unrated 手选，2P 改按下文的通关方式展示。手选占第一位，其余条目按原算法补齐并去重。无候选的一侧不画空榜，指定单侧无成绩时复用空状态。
@@ -57,11 +57,11 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 无参数发送 *gdconfig 可查看档案、展示模式及全部生效中的关卡调整。同关合并显示排除、普通 PB 和 Solo。手选 Hardest 只在 Hardest 栏展示，不计入调整数量。不列已撤销项，长列表分条发送，末尾提示使用 *gdconfig help。已声明 Solo 的双人关可用 *gdconfig 2p duo <关卡> 撤销声明，恢复 Duo，保留通关资格和 PB。
 
-## 同步档案修正（Server v0.10.0）
+## 同步档案修正（Server v0.11.0）
 
 三项修正写入 Server，同档所有设备共享。Bot 负责操作入口、2P 目录判定和展示。仅允许本人当前选中的同步档案，身份取自事件，禁止传入查询目标、他人身份或任意档案。旧本地导入档提示不可用，不调用修正相关接口。无需新增独立命令。
 
-### 命令草案
+### 修正命令
 
 | 私聊输入 | 预期行为 |
 | --- | --- |
@@ -70,7 +70,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 | `*gdconfig normal <0–99/clear> <关卡>` | 下调 Normal PB 或清除该项修正 |
 | `*gdconfig 2p <solo/duo> <关卡>` | 声明 Solo 或撤销声明、恢复默认 Duo |
 
-1. 关卡参数放在末尾，支持 ID、完整原关键或多词关卡名。复用重名选择，候选标出来源。搜索范围要包含已排除和只有进度的关卡，不能套用 Hardest 的有效通关过滤。区分 `official:1` 与 `online:1`，同号有歧义时要求选择。
+1. 关卡参数放在末尾，支持 ID、完整原键或多词关卡名。复用重名选择，候选标出来源。搜索范围要包含已排除和只有进度的关卡，不能套用 Hardest 的有效通关过滤。区分 `official:1` 与 `online:1`，同号有歧义时要求选择。
 2. 选定后用现有 Bot 授权 POST `/v1/bot/level`，请求体如 `{"user":"qq:botA:synthetic","profile":"synthetic-profile","level":{"namespace":"online","id":10565740}}`。读取生效的 `normal/practice/completed/excluded`、原始 `raw.normal/practice/completed` 和 `correction.normal/practice/solo`。未知值显示未知，禁用不可用操作并解释原因。
 3. ID、完整原键或唯一精确名直接执行，其他情况选编号后立即生效，回复 0 取消选关。写入前检查本人、档案、选档版本和单关状态。反馈以「执行以下以撤销更改：」引出可直接发送的撤销命令，使用完整原键。若同时清除 Solo 或手选 Hardest，依次恢复通关、Solo 和手选。已修正的 PB 恢复到修改前的值，包括 0。原生通关后仍保留旧修正时，撤销命令使用 `completed restore:0 <原键>`（数字为旧值），同时恢复通关并保留旧修正。若已声明 Solo，先撤销 Solo。普通 restore 仍清除修正。
 4. POST `/v1/bot/correct`，在同一请求体顶层仅追加本次变更，禁止空补丁。收到 `{"ok":true}` 后先失效缓存，再读 `level` 回显最终状态。切档后不向新档案发送旧结果。回读失败时说明已提交、状态待核实，不重复写入。
@@ -79,7 +79,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 | 项目 | 顶层补丁 | 条件和联动 |
 | --- | --- | --- |
-| 通关资格 | 取消 `{"excluded":true}`，恢复 `{"excluded":false}` | 两者均需原始通关证据。取消清除 Solo，恢复清除 Normal 修正且不恢复 Solo。均不传 practice，保留练习原值和修正。 |
+| 通关资格 | 取消 `{"excluded":true}`，恢复 `{"excluded":false}` | 两者均需原始通关证据。取消清除 Solo，普通 restore 清除 Normal 修正且不恢复 Solo，restore:N 同时写回原 PB 修正（含 0）。均不传 practice，保留练习原值和修正。 |
 | Normal PB | `{"normal":67}` 或 `{"normal":null}` | 有效通关时明确提示同时取消通关、清除 Solo 和对应手选 Hardest，一次提交 `{"excluded":true,"normal":67}`，禁止拆成两次写入。清除修正不会恢复通关。 |
 | 2P Solo/Duo | Solo 为 `{"solo":true}`，Duo 为 `{"solo":false}` | 仅限目录确认的 2P 有效通关。Server 校验通关，Bot 校验目录。默认 Duo，普通关不显示 Duo。 |
 
@@ -95,7 +95,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 ### 展示和推荐
 
 - 排除项退出 Top 5、手选 Hardest、B50、Collection、Demon Split、GDDL Tier Split 和近期通关，允许重新推荐。不得用线上汇总补回排除项。实际游玩活动和原生总数保留，Activity 继续关闭。
-- Profile 和 B50 按选定通关方式排序。用 `profile_model.py` 的分模式目录判断：
+- Profile 和 B50 按选定通关方式排序。用 `models/profile_model.py` 的分模式目录判断：
   - **Classic**：仅用 `AREDL` 2P 榜单（`aredl_two_player_dict`）与 `GDDL` 完整 2P 快照（`data/gddl_two_player_ids.json`，复用主快照管线保存完整 2P 行及兼容 `levelIds`），不混入 `AREPL` 或 `Plat` 的 2P 标记。
   - **Plat（焊死判据）**：**仅以 `PLAT_TWO_PLAYER_IDS` 手写白名单为准**（`114697399 Ambidexter`、`151848388 Tethered`、`99076862 Ice Climbers`、`115368094 ENTANGLEMENT`），**严禁**采信 `AREPL` 的 `two_player` 标志（如 `127617498 YOU` 并非 2P，系上游误标），也不按 GDDL 2P 快照或 `plat_combined.json` 派生名自动推断 Plat 2P。其中 `Ambidexter`（`114697399`）在默认 Duo 下特判使用 `Ambidexter (2P)` 的派生分档（`5 - TOUGH`），不借用 Solo 的 AREPL / Pemonlist / TPL 排名；其余白名单 Plat 2P 关在 Duo 下不借用 Solo 排名。
   - 按实际 Duo/Solo 取对应排名和难度，同一原关只计一次。缺对应数据可标通关方式，不借另一版本排序或补难度。

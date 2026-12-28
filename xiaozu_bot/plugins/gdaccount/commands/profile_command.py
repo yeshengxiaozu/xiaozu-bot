@@ -12,24 +12,20 @@ from nonebot import logger
 
 from xiaozu_bot.utils.plugin_state import remaining
 
-from ..gdlevelsearch.api import gdapi
-from ..gdlevelsearch.render.icons import FORMS
-from . import (
-    b50,
-    config_store,
-    profile_model,
-    profile_render,
-    profile_source,
-    read_model,
-    remote,
-)
-from .profile_model import (
+from ...gdlevelsearch.api import gdapi
+from ...gdlevelsearch.render.icons import FORMS
+from ..models import profile_model, read_model
+from ..models.profile_model import (
     DEMON_DIFFICULTIES,
     NON_DEMON_BUCKETS,
     EntryCountItem,
     NonDemonSplitRow,
 )
-from .state import store
+from ..render import profile_render
+from ..services import profile_source, remote
+from ..storage import config_store
+from ..storage.state import store
+from . import b50
 
 _slots = asyncio.Semaphore(2)
 _PROGRESS_STAT_KEYS: tuple[str, ...] = (
@@ -44,7 +40,7 @@ _REMOTE_SCAN_WORKERS = 4
 _INDEX_STALE_SECONDS = 6 * 3600
 _query_cache = profile_source.QueryViewCache(
     max_entries=profile_source.DEFAULT_CACHE_SIZE,
-    persist_dir=Path(__file__).parent / "data" / "query_cache",
+    persist_dir=Path(__file__).resolve().parents[1] / "data" / "query_cache",
     max_disk_entries=profile_source.DEFAULT_DISK_CACHE_SIZE,
 )
 
@@ -812,7 +808,7 @@ def _fetch_online_target(query: str):
 
 def _build_online_model(user):
     """Build a static profile model from public Boomlings/GDBrowser user data."""
-    from ..gdlevelsearch.api import demon_totals
+    from ...gdlevelsearch.api import demon_totals
 
     username = (getattr(user, "user_name", None) or "").strip() or "GD Player"
     account = profile_model.NormalizedAccountInput(
