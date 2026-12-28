@@ -37,7 +37,7 @@ class Entry:
         )
 
 
-def select(completed):
+def select(completed, solo_levels=frozenset()):
     old, new = [], []
     unrated = 0
     for raw in completed:
@@ -45,11 +45,13 @@ def select(completed):
         if level_id is None or level_id < 0:
             continue
         solo, two_player = Aredl.getrankpair(level_id)
-        # Saves cannot prove a solo vs 2P clear. Exclude levels with a 2P variant.
+        variant = None
         if two_player is not None or gddl_store.is_two_player(level_id):
-            continue
-        row = gddl_store.get_by_id(level_id) or {}
-        position = solo.position if solo and solo.status == "MainList" else None
+            variant = "Solo" if read_model.level_key(level_id) in solo_levels else "2P"
+        rank = two_player if variant == "2P" else solo
+        lookup = gddl_store.get_two_player_by_id if variant == "2P" else gddl_store.get_by_id
+        row = lookup(level_id) or {}
+        position = rank.position if getattr(rank, "status", None) == "MainList" else None
         if not isinstance(position, int) or position <= 0:
             position = None
         if not row and not position:
@@ -60,7 +62,9 @@ def select(completed):
         if not position and tier is None:
             unrated += 1
             continue
-        name = row.get("name") or (solo.name if solo else "") or str(level_id)
+        name = row.get("name") or (rank.name if rank else "") or str(level_id)
+        if variant:
+            name = f"[{variant}] {name}"
         difficulty = "Extreme" if position else row.get("difficulty")
         group = new if level_id >= FIRST_22 else old
         group.append(Entry(level_id, name, difficulty, position, tier))
@@ -100,11 +104,12 @@ def profile(owner, session):
             **local["account"],
             "stats": local["stats"],
         }
-    completed = read_model.service_exclusions(
+    completed, solo_levels = read_model.service_completed(
         remote.request(owner, "completed", profile=key), key
     )
     view = remote.request(owner, "summary", profile=key)
     header = read_model.service_summary(view, key)
+    header["solo_levels"] = solo_levels
     header["account_id"] = view.get("accountId")
     if remote.selected.lookup(owner) != key:
         raise remote.ServiceError(remote.UNAVAILABLE)
@@ -148,7 +153,7 @@ async def generate(completed, header):
         return "当前档案还没有通关记录。"
     if not gddl_store.fetched_at or not Aredl.getmaxposition():
         return "GDDL 或 AREDL 榜单尚未就绪，请稍后再试。"
-    old, new, unrated = await asyncio.to_thread(select, completed)
+    old, new, unrated = await asyncio.to_thread(select, completed, header.get("solo_levels", frozenset()))
     if not old and not new:
         return (
             f"没有可排名的传统模式 Demon（已收录但暂无排名或 Tier 的有 {unrated} 关）。"

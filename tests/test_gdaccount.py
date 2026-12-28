@@ -93,12 +93,12 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
 
     xml = (
         "<plist><dict><k>GJA_001</k><s>MetaUser</s><k>GJA_003</k><i>456</i>"
-        "<k>GS_value</k><d><k>5</k><s>2</s><k>6</k><s>50</s><k>28</k><s>20</s>"
+        "<k>GS_value</k><d><k>unique_14_3</k><s>1</s><k>unique_14_1</k><s>1</s><k>5</k><s>2</s><k>6</k><s>50</s><k>28</k><s>20</s>"
         "<k>8</k><s>0</s><k>12</k><s>0</s><k>13</k><s>0</s></d>"
         "<k>GS_completed</k><d></d>"
         "<k>GS_3</k><d><k>1001_1</k><s>1</s><k>1001_2</k><s>1</s><k>1005_1_100001</k><s>1</s></d>"
         "<k>GS_4</k><d><k>1001_2</k><s>1</s><k>1001_3</k><s>1</s><k>1006_1_g</k><s>1</s></d>"
-        "<k>GS_8</k><d><k>unique_14_1</k><s>1</s><k>unique_14_3</k><s>1</s></d>"
+        "<k>GS_8</k><d><k>unique_14_1</k><s>1</s></d>"
         "<k>GLM_01</k><d>"
         + row(14, 10, 100, "<k>k26</k><i>14</i>")
         + "</d>"
@@ -121,7 +121,7 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     parsed = save.parse(raw)
     levels = parsed["levels"]
 
-    # Official level keeps its stars (>10), secret coins (GS_8), and missing length as None.
+    # Official level keeps its stars (>10), secret coins (GS_value and GS_8), and missing length as None.
     assert levels["official:14"]["stars"] == 14
     assert levels["official:14"]["length"] is None
     assert levels["official:14"]["coins"] == 2
@@ -187,19 +187,25 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     assert db.replace("u", parsed)
 
 
-def test_invalid_utf8_bytes_are_tolerated():
+@pytest.mark.parametrize("bad", [b"\xab", b"\x00", b"\x1a", b"\xbf", "\u2e2e".encode(), "\u00bf".encode()])
+def test_invalid_utf8_bytes_are_tolerated(bad):
     data = (
         b'<?xml version="1.0"?><plist><dict><k>GJA_001</k><s>Demo</s>'
         b"<k>GJA_003</k><i>123</i><k>GS_value</k><d><k>6</k><s>1</s></d>"
         b"<k>GLM_03</k><d><k>11</k><d><k>k1</k><i>11</i><k>k18</k><i>2</i>"
         b"<k>k19</k><i>50</i></d></d><k>MDLM_001</k><d><k>1</k><d>"
-        b"<k>2</k><s>\xab (Rainbow Express)</s></d></d></dict></plist>"
+        b"<k>2</k><s>" + bad + b" (Rainbow Express)</s></d></d></dict></plist>"
     )
     raw = base64.urlsafe_b64encode(gzip.compress(data)).translate(save.XOR)
     profile = save.parse(raw)
     assert profile["account"]["username"] == "Demo"
     assert profile["stats"]["stars"] == 1
     assert profile["levels"]["online:11"]["normal_percent"] == 50
+    assert profile["account"]["account_id"] == 123
+    if bad == b"\x00":
+        damaged = data.replace(b"<i>123</i>", b"<i>12\x003</i>")
+        with pytest.raises(ValueError, match="account ID"):
+            save.parse(base64.urlsafe_b64encode(gzip.compress(damaged)).translate(save.XOR))
 
 
 def test_guardrails(monkeypatch):

@@ -60,7 +60,7 @@ register_sensitive_upload_rule(
     redact_element_terms=("ccgamemanager.dat",),
 )
 
-PRIVATE_ONLY = "这条指令只能私聊使用，记得别把存档发到群里哦。"
+PRIVATE_ONLY = "这条指令仅限私聊使用。"
 
 NOTICE = (
     "QQ 平台及客户端可能保留私聊和文件，原存档可能含登录凭据。Bot 仅保存账号标识、导入时间、六项统计、关卡来源、通关、普通及练习进度、尝试次数、进度增量、星月数和长度。"
@@ -74,7 +74,7 @@ def prepare_command(bot, event):
     if not isinstance(event, QQC2CMessageCreateEvent) or not isinstance(
         bot.adapter, SanitizingQQAdapter
     ):
-        return "此版本仅支持 QQ 官方机器人好友私聊。请勿发送存档。"
+        return "此版本仅支持 QQ 官方机器人好友私聊。"
     key = session_key(bot, event)
     previous = sessions.get(key)
     if previous and previous.stage == "writing":
@@ -142,7 +142,21 @@ async def handle_gdconfig(bot: Bot, event: Event, arg: Message = CommandArg()):
         session_key(bot, event), owner(bot, event), arg.extract_plain_text()
     )
     if reply:
-        await gdconfig.finish(reply)
+        chunks = _config_chunks(reply)
+        for part in chunks[:-1]:
+            await gdconfig.send(part)
+        await gdconfig.finish(chunks[-1])
+
+
+def _config_chunks(reply, limit=1400):
+    parts = []
+    while len(reply) > limit:
+        cut = reply.rfind("\n", 0, limit + 1)
+        if cut <= 0:
+            cut = limit
+        parts.append(reply[:cut])
+        reply = reply[cut:].removeprefix("\n")
+    return [*parts, reply]
 
 
 async def is_config_reply(bot: Bot, event: Event) -> bool:
@@ -278,16 +292,32 @@ async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
 
 @gdb50.handle()
 async def handle_gdb50(bot: Bot, event: Event):
-    from . import b50
+    from . import b50, profile_command
 
-    data = await asyncio.to_thread(remote.run, owner(bot, event), b50.profile)
+    user = owner(bot, event)
+
+    def load_with_selection(user, session):
+        selection = profile_command._selection(user)
+        version = remote.selection_version(user)
+        data = b50.profile(user, session)
+        return (selection, version, data) if data is not None else None
+
+    data = await asyncio.to_thread(remote.run, user, load_with_selection)
     if isinstance(data, str):
         await gdb50.finish(data)
         return
     if data is None:
         await gdb50.finish("当前档案不可用。请检查同步服务，或私聊 *gdlink 绑定、*gdimport 导入。")
         return
-    result = await b50.generate(*data)
+    selection, version, payload = data
+    result = await b50.generate(*payload)
+    try:
+        unchanged = await asyncio.to_thread(profile_command._unchanged, user, selection, version)
+    except remote.ServiceError:
+        unchanged = False
+    if not unchanged:
+        await gdb50.finish("错误：用户在中途修改了档案")
+        return
     if isinstance(result, str):
         await gdb50.finish(result)
         return

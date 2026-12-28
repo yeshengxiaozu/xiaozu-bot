@@ -16,7 +16,7 @@ from defusedxml.common import EntitiesForbidden, ExternalReferenceForbidden
 MAX_FILE = 128 << 20
 MAX_XML = 1 << 30
 # XML 1.0 forbids C0 controls (except tab/LF/CR) and noncharacters U+FFFE/U+FFFF.
-_ILLEGAL_XML_CHARS = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_ILLEGAL_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 _INVALID_NUM_REF = re.compile(r"&#(x[0-9a-fA-F]+|[0-9]+);")
 # Hold back an incomplete numeric reference across read() boundaries.
 _TRAILING_NUM_REF = re.compile(r"&(?:#(?:x[0-9a-fA-F]{0,8}|[0-9]{0,10})?)?$")
@@ -97,7 +97,7 @@ class _BoundedXML:
         while True:
             chunk = self.stream.read(min(size, self.remaining + 1))
             self.remaining -= len(chunk)
-            if self.remaining < 0 or b"\0" in chunk:
+            if self.remaining < 0:
                 raise ValueError("Invalid XML size or encoding")
             final = not chunk
             text = self.tail + self.decoder.decode(chunk, final=final)
@@ -527,9 +527,7 @@ def parse(raw):
     for section, key, value in decode(raw):
         if section is None:
             doc[key] = value
-        elif section == "GS_value":
-            if key in STATS.values():
-                stats[key] = value
+
         elif section == "GS_completed":
             if (
                 value == "1"
@@ -541,7 +539,9 @@ def parse(raw):
             _record_user_coin(unverified_coins, key, value)
         elif section == "GS_4":
             _record_user_coin(verified_coins, key, value)
-        elif section == "GS_8":
+        elif section in ("GS_value", "GS_8"):
+            if section == "GS_value" and key in STATS.values():
+                stats[key] = value
             if value == "1" and key:
                 match = _SECRET_COIN_KEY.fullmatch(key)
                 if match:
@@ -560,6 +560,8 @@ def parse(raw):
                 level, source, item = result
                 levels.setdefault(level, {"sources": {}})["sources"][source] = item
 
+    if "\ufffd" in (doc.get("GJA_003") or ""):
+        raise ValueError("Damaged account ID")
     aid = number(doc.get("GJA_003")) or None
     username = doc.get("GJA_001") or doc.get("playerName") or ""
     if not re.fullmatch(r"[A-Za-z0-9_ -]{0,32}", username):

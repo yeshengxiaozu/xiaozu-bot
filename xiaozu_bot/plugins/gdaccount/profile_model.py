@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from . import read_model
@@ -104,7 +104,7 @@ _ORIGINAL_KEY_RE = re.compile(r"^(official|online):([1-9][0-9]*)$")
 _PLAT_TIER_NUM_RE = re.compile(r"^\s*([1-9][0-9]*)\b")
 # Provisional ranking policy notes exposed for downstream callers and review.
 PROVISIONAL_RANKING_POLICIES: tuple[str, ...] = (
-    "auto_top_excludes_known_two_player_variants",
+    "two_player_defaults_to_duo_until_solo_declared",
     "classic_top_unlisted_extreme_uses_gddl_tier_then_level_id",
     "plat_top_priority_arepl_then_pemonlist_then_platinfo_tier",
     "plat_top_same_platinfo_tier_tiebreak_uses_level_id_pending_policy",
@@ -222,14 +222,31 @@ class CatalogSnapshot:
     other_two_player_ids: frozenset[int] = frozenset()
     plat_two_player_ids: frozenset[int] = PLAT_TWO_PLAYER_IDS
 
+    gddl_two_player: Mapping[int, GddlEntry] = field(default_factory=dict)
+    solo_levels: frozenset[str] = frozenset()
+
+    def variant(self, level_id, mode):
+        if mode not in ("classic", "plat") or not self.has_two_player(level_id, mode):
+            return None
+        return "Solo" if f"online:{level_id}" in self.solo_levels else "2P"
+
+    def classic_rank(self, level_id):
+        table = self.aredl_two_player if self.variant(level_id, "classic") == "2P" else self.aredl_solo
+        return table.get(level_id)
+
+    def plat_rank(self, level_id):
+        if self.variant(level_id, "plat") == "2P":
+            tier = PlatCatalogEntry(level_id, "Ambidexter (2P)", "5 - TOUGH") if level_id == 114697399 else None
+            return None, tier
+        return self.arepl.get(level_id), self.platinfo.get(level_id)
+
     def has_two_player(self, level_id: int, mode: str = "classic") -> bool:
         if mode == "plat":
             return level_id in self.plat_two_player_ids
         return (
             level_id in self.gddl_two_player_ids
             or level_id in self.aredl_two_player
-            or level_id in self.other_two_player_ids
-            or (level_id in self.arepl and self.arepl[level_id].two_player)
+            or level_id in self.gddl_two_player
         )
 
     @property
@@ -239,7 +256,7 @@ class CatalogSnapshot:
     def lookup_name(self, namespace: str, level_id: int) -> str | None:
         if namespace == "official":
             return OFFICIAL_MAIN_LEVEL_NAMES.get(level_id)
-        row = self.gddl.get(level_id)
+        row = self.gddl.get(level_id) or self.gddl_two_player.get(level_id)
         if row and row.name:
             return row.name
         for table in (self.aredl_solo, self.aredl_two_player, self.arepl):
@@ -284,6 +301,10 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
                 difficulty=diff if diff in _DEMON_DIFFICULTY_SET else None,
                 rating=_finite_positive_float(row.get("rating")),
             )
+        duo_rows = {
+            i: GddlEntry(i, row.get("name"), row.get("difficulty"), _finite_positive_float(row.get("rating")))
+            for i, row in gddl_store.two_player_by_id.items()
+        }
         two_player_ids = frozenset(gddl_store._two_player_ids)
         gddl_stamp = gddl_store.fetched_at
 
@@ -309,14 +330,10 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
                     two_player=True,
                 )
         arepl: dict[int, AredlEntry] = {}
-        other_two_player_ids: set[int] = set()
         for entry in aredlapi.arepllevels:
             level_id = _positive_int(entry.level_id)
             if level_id is None:
                 continue
-            # Keep variant evidence even if a solo row wins the lookup.
-            if entry.two_player:
-                other_two_player_ids.add(level_id)
             existing = arepl.get(level_id)
             candidate = AredlEntry(
                 level_id=level_id,
@@ -335,8 +352,6 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         level_id = _positive_int(raw_id)
         if level_id is None:
             continue
-        if any(name.strip().upper().endswith("(2P)") for name in entry.derived_levels):
-            other_two_player_ids.add(level_id)
         plat_rows[level_id] = PlatCatalogEntry(
             level_id=level_id,
             name=entry.name or None,
@@ -367,7 +382,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         platinfo=plat_rows,
         unrated_names=unrated_names,
         gddl_two_player_ids=two_player_ids,
-        other_two_player_ids=frozenset(other_two_player_ids),
+        gddl_two_player=duo_rows,
         gddl_fetched_at=gddl_stamp,
         extra_name_lookup=_disk_name if include_level_cache else None,
     )
@@ -446,6 +461,8 @@ class NormalizedAccountInput:
     account_id: int | None = None
     player_id: int | None = None
     imported_at: int | None = None
+    normal_corrections: dict[str, int] = field(default_factory=dict)
+    solo_levels: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -726,6 +743,7 @@ class ProfileViewModel:
     history_gate: HistoryGateStatus
     seven_day_legend_anchor: str | None  # "last_7_days" | "demon_split" | "non_demon_split" | None
     diagnostics: DiagnosticsSummary
+    has_exclusions: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -918,6 +936,12 @@ def normalize_service_query(
         excluded=excluded,
         manual_hardest=manual_hardest,
         unresolved_slots=unresolved,
+        solo_levels=read_view["solo_levels"],
+        normal_corrections={
+            key: row["normal"]
+            for key, row in query_view.get("corrections", {}).items()
+            if row.get("normal") is not None and parse_original_key(key) is not None
+        },
     )
 
 
@@ -1033,7 +1057,7 @@ def _infer_mode_without_length(
 
     # GDDL only assigns numeric Tier 1..39 to Classic Demons; allow this
     # fallback strictly when length is absent (e.g. local imports).
-    gddl_row = catalog.gddl.get(level_id)
+    gddl_row = catalog.gddl.get(level_id) or catalog.gddl_two_player.get(level_id)
     if gddl_row is not None and gddl_row.rating is not None:
         return "classic", "gddl_tier_fallback"
     return "unknown", "unknown"
@@ -1047,6 +1071,13 @@ def _resolve_demon_difficulty(
     save_fallback: str | None = None,
 ) -> str | None:
     """Resolve Demon sub-difficulty: trusted online charts first, save only fills gaps."""
+    if catalog.variant(level_id, mode):
+        if mode == "plat":
+            return save_fallback
+        row = (catalog.gddl_two_player if catalog.variant(level_id, mode) == "2P" else catalog.gddl).get(level_id)
+        if row and row.difficulty in _DEMON_DIFFICULTY_SET:
+            return row.difficulty
+        return "Extreme" if catalog.classic_rank(level_id) else None
     gddl_row = catalog.gddl.get(level_id)
     if gddl_row is not None and gddl_row.difficulty in _DEMON_DIFFICULTY_SET:
         return gddl_row.difficulty
@@ -1104,6 +1135,8 @@ def classify_level(
             conflicts.append("catalog_mode_conflict")
 
     gddl_row = catalog.gddl.get(level_id)
+    if catalog.variant(level_id, mode) == "2P":
+        gddl_row = catalog.gddl_two_player.get(level_id) if mode == "classic" else None
     gddl_rating = gddl_row.rating if (gddl_row and mode == "classic") else None
     gddl_tier = gddl_tier_bucket(gddl_rating) if gddl_rating is not None else None
 
@@ -1249,6 +1282,9 @@ def _build_top_entry(
     catalog: CatalogSnapshot,
 ) -> TopEntry:
     name = catalog.lookup_name(namespace, level_id)
+    variant = catalog.variant(level_id, mode) if namespace == "online" else None
+    if variant:
+        rank_display = f"{variant} · {rank_display}" if rank_display else variant
     return TopEntry(
         position=position,
         namespace=namespace,
@@ -1275,7 +1311,7 @@ def rank_classic_candidates(
     """Rank Classic Rated Demon candidates.
 
     Order:
-    1. AREDL MainList solo rank ascending.
+    1. AREDL MainList selected variant rank ascending.
     2. Extreme Demons without AREDL MainList rank, by GDDL decimal tier desc.
     3. Other Demons, by GDDL decimal tier desc.
     Tie-break: original level_id ascending.
@@ -1284,10 +1320,7 @@ def rank_classic_candidates(
     unranked = 0
     for item in classic_demons:
         level_id = item.level_id
-        if catalog.has_two_player(level_id, mode="classic"):
-            unranked += 1
-            continue
-        solo = catalog.aredl_solo.get(level_id)
+        solo = catalog.classic_rank(level_id)
         solo_pos = solo.position if solo and solo.status == "MainList" else None
         tier = item.gddl_rating
 
@@ -1347,12 +1380,8 @@ def rank_plat_candidates(
     unranked = 0
     for item in plat_demons:
         level_id = item.level_id
-        if catalog.has_two_player(level_id, mode="plat"):
-            unranked += 1
-            continue
-        arepl = catalog.arepl.get(level_id)
+        arepl, plat = catalog.plat_rank(level_id)
         arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
-        plat = catalog.platinfo.get(level_id)
 
         if arepl_pos is not None:
             ranked.append(
@@ -1441,16 +1470,6 @@ def _manual_hardest_entry(
             catalog=catalog,
         )
 
-    if catalog.has_two_player(level_id, mode=mode):
-        # A manual pin identifies the original, not the variant played.
-        return _build_top_entry(
-            position=1, namespace=level.namespace, level_id=level_id, mode=mode,
-            is_manual=True, is_unrated=is_unrated, rank_source="manual_unranked",
-            rank_value=None, rank_display="Unrated" if is_unrated else None,
-            gddl_tier=None, demon_difficulty=classified.demon_difficulty,
-            is_approximate_order=False, sort_basis="manual_variant_unknown", catalog=catalog,
-        )
-
     if mode == "classic":
         if is_unrated:
             return _build_top_entry(
@@ -1469,7 +1488,7 @@ def _manual_hardest_entry(
                 sort_basis="manual_hardest_unrated",
                 catalog=catalog,
             )
-        solo = catalog.aredl_solo.get(level_id)
+        solo = catalog.classic_rank(level_id)
         solo_pos = solo.position if solo and solo.status == "MainList" else None
         tier = classified.gddl_rating
         if solo_pos is not None:
@@ -1496,9 +1515,8 @@ def _manual_hardest_entry(
         )
 
     # Plat manual hardest: allow TPL rank display even for Unrated levels.
-    arepl = catalog.arepl.get(level_id)
+    arepl, plat = catalog.plat_rank(level_id)
     arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
-    plat = catalog.platinfo.get(level_id)
     if not is_unrated and arepl_pos is not None:
         source, val, label = "arepl", arepl_pos, f"AREPL #{arepl_pos}"
     elif not is_unrated and plat is not None and plat.pemonlist is not None:
@@ -1882,6 +1900,7 @@ def build_profile_model(
     preferences: DisplayPreferences | None = None,
 ) -> ProfileViewModel:
     """Compute the complete *gdprofile view model from offline inputs."""
+    catalog = replace(catalog, solo_levels=account.solo_levels)
     classified_levels: dict[str, ClassifiedLevel] = {}
     for original_key, level in account.levels.items():
         classified_levels[original_key] = classify_level(
@@ -2337,4 +2356,5 @@ def build_profile_model(
         history_gate=gate,
         seven_day_legend_anchor=legend_anchor,
         diagnostics=diagnostics,
+        has_exclusions=bool(account.excluded),
     )

@@ -1219,7 +1219,7 @@ def test_load_local_catalog_and_to_dict_serializable():
     assert catalog.plat_two_player_ids == pm.PLAT_TWO_PLAYER_IDS
 
 
-def test_variant_rank_never_implies_solo_or_two_player_clear():
+def test_variant_defaults_to_duo_without_borrowing_solo():
     levels = [_make_level(i, length=5 if i >= 30 else 3) for i in (10, 11, 12, 30, 31)]
     catalog = pm.CatalogSnapshot(
         gddl={i: pm.GddlEntry(i, str(i), "Insane", 20.0) for i in (10, 11, 12)},
@@ -1232,9 +1232,9 @@ def test_variant_rank_never_implies_solo_or_two_player_clear():
         plat_two_player_ids=frozenset(),
     )
     model = pm.build_profile_model(_make_account(levels), catalog)
-    assert [e.level_id for e in model.top.classic.entries] == [12]
+    assert [e.level_id for e in model.top.classic.entries] == [12, 10]
     assert model.top.classic.hardest.demon_difficulty == "Insane"
-    assert model.demon_split.classic.counts["Insane"] == 3
+    assert model.demon_split.classic.counts["Insane"] == 1
     assert model.demon_split.plat.all == 2
     assert [e.level_id for e in model.top.plat.entries] == [30, 31]
     pinned = pm.build_profile_model(
@@ -1243,7 +1243,7 @@ def test_variant_rank_never_implies_solo_or_two_player_clear():
         preferences=pm.DisplayPreferences(classic_hardest="online:10"),
     )
     entry = pinned.top.classic.hardest
-    assert entry.is_manual and entry.rank_value is None and entry.gddl_tier is None
+    assert entry.is_manual and entry.rank_value == 200 and entry.gddl_tier is None
 
 
 def test_plat_two_player_uses_manual_allowlist():
@@ -1279,7 +1279,7 @@ def test_plat_two_player_uses_manual_allowlist():
         preferences=pm.DisplayPreferences(plat_hardest="online:30"),
     )
     manual = pinned_30.top.plat.hardest
-    assert manual.is_manual and manual.sort_basis == "manual_variant_unknown"
+    assert manual.is_manual and manual.rank_display == "2P"
     assert manual.rank_value is None and manual.gddl_tier is None
 
 

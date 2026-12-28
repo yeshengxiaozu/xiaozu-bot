@@ -94,16 +94,20 @@ COMMANDS: dict[str, Cmd] = {
     "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看当前档案统计。本地档另有导入时间及公开对账结果。", "gd"),
     "gdb50": Cmd("*gdb50", "Demon 娱乐成绩单", "按 AREDL 名次和 GDDL Tier 取本人通关的旧版 35 关和 2.2 起 15 关。版本按 ID 估算，群内可见昵称和成绩。", "gd"),
     "gdconfig": Cmd(
-        usage="*gdconfig [mode|hardest|help]",
+        usage="*gdconfig [mode|hardest|level|normal|completed|2p|help]",
         summary="设置个人主页展示偏好",
         category="gd",
         detail=(
             "私聊配置本人当前档案在 *gdprofile 中的 Hardest / Top 展示偏好：\n"
-            "*gdconfig — 查看当前展示模式和两侧 Hardest\n"
+            "*gdconfig — 查看展示模式、Hardest 和生效中的关卡调整\n"
             "*gdconfig mode <auto|classic|plat|both> — 设置展示模式\n"
             "*gdconfig hardest <关卡ID或关卡名> — 手动指定对应模式的 Hardest\n"
             "*gdconfig hardest classic auto / plat auto — 恢复单侧自动选择\n"
-            "仅保存在 Bot 本地，不改变统计口径或 B50。"
+            "展示偏好仅保存在 Bot 本地。同步档案另支持以下操作：\n"
+            "*gdconfig level <关卡> / normal <0-99|clear> <关卡>\n"
+            "*gdconfig completed <exclude|restore> <关卡>\n"
+            "*gdconfig 2p solo <关卡> 声明 Solo，*gdconfig 2p duo <关卡> 恢复 Duo\n"
+            "选定后立即生效，反馈附撤销命令。下调已通关关卡的 PB 会同时取消通关。"
         ),
         examples=("*gdconfig", "*gdconfig mode both", "*gdconfig hardest Bloodbath"),
         constraints="仅限 QQ 好友私聊",

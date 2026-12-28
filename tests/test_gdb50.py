@@ -91,6 +91,34 @@ def test_b50_solo_then_unlisted_extremes_then_tiers(charts):
     assert not new and skipped == 1
 
 
+@pytest.mark.parametrize("switch", [False, True])
+async def test_b50_discards_stale_render(monkeypatch, switch):
+    user = "synthetic-b50"
+    active = ["p"]
+    replies = []
+
+    async def generate(*args):
+        if switch:
+            active[0] = "q"
+        else:
+            b50.remote.bump_selection_version(user)
+        return b"stale"
+
+    async def finish(message):
+        replies.append(message)
+
+    monkeypatch.setattr(gdaccount, "owner", lambda *_: user)
+    monkeypatch.setattr(gdaccount, "gdb50", SimpleNamespace(finish=finish))
+    monkeypatch.setattr(b50.remote, "selected", SimpleNamespace(
+        read_only=False, lookup=lambda _: active[0]
+    ))
+    monkeypatch.setattr(b50, "profile", lambda *_: ({101}, {}))
+    monkeypatch.setattr(b50, "generate", generate)
+    monkeypatch.setattr(gdaccount, "send_image", lambda *_: pytest.fail("stale image"))
+    await gdaccount.handle_gdb50("bot", "group")
+    assert replies == ["错误：用户在中途修改了档案"]
+
+
 async def test_b50_group_image(monkeypatch, charts):
     rows, _ = charts
     rows[1] = {"name": "Clubstep", "difficulty": "Easy", "rating": 2.8}

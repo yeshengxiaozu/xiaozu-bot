@@ -1,19 +1,23 @@
 # GD 个人档案
 
+[Mod v1.0.0 三仓交接与 Bot 待部署增量](GDCONFIG_HANDOFF.md) · 先升级 Server，再部署 Bot。
+
 [gdprofile 维护交接](GDPROFILE_HANDOFF.md) · 生产版本、活动统计待办与 71681909 评级变化线索。
 
 ## 个人主页（试用）
 
 私聊或群聊发送 *gdprofile 查看本人当前选用的档案，或发送 `*gdprofile <GD用户名/QQ号/@用户>` 查询指定用户；未导入/未同步的 GD 玩家会参考 `*gduser` 回退到 GD 公开资料（不展示 Hardest 与 GDDL Tier，分档与 Collection 按公开数据展示）。群里所有人都能看到昵称、外观、Hardest 和通关统计。暂不展示七日活动。已匹配的非游客档案会并行拉取一次 GD 公开资料以补齐排名、粉丝、CP 与 Mod 徽章（失败时优雅降级），完整存档外观与已有统计不会被覆盖；游客或查询失败时隐藏载具行。同步档通过进程级 `QueryViewCache`（内存热缓存 + `data/query_cache/` 本地 gzip 持久化）走 `/v1/bot/changes` 增量同步，遇 503 自动短退避重试一次，401/404/切设备/解绑即时失效。缺少封面时保留关名，导入档采集 `k76` 仅作线上分类缺失时的恶魔子难度兜底。生成期间切换档案或设备会取消发送。发送 *gdprofile help 查看用法，私聊 *gdprofiles 管理档案。
 
-2P 判定按模式分开：Classic 沿用 AREDL 2P、GDDL 2P 等来源；Plat 默认不算 2P（GDDL 2P 快照、Platinfo `(2P)` 派生词条、AREPL `two_player` 均不再自动排除），只认 `profile_model.py` 里手写的 `PLAT_TWO_PLAYER_IDS` 白名单（由维护者手动填入）。白名单内的 Plat 关不进自动 Hardest/Top，手动指定 Hardest 时也不赋予榜单名次或 Tier。
+私聊 `*gdconfig` 可查看 Hardest 和生效中的关卡调整，`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](PROFILE_SETTINGS.md) 和 [部署记录](GDCONFIG_HANDOFF.md)。
+
+Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_IDS 白名单。默认 Duo，可声明 Solo。按对应版本计算 Top 与难度，缺数据时不借另一侧排名。
 
 ## Demon B50
 
 私聊或群聊发 `*gdb50`，展示本人当前导入档或同步档已通关的传统模式 Demon。群里所有人都能看见昵称、星月、Demon 总数、载具和成绩单。统计和外观缺项沿用 `*gduser` 公开查询补齐，仍缺失时显示短横线。通关记录只读当前档案，沿用搜关的官方关映射和去重规则。
 
 - 上方 B35 取 ID 小于 97454627 的关卡，下方 B15 取该 ID 起的关卡。按[社区记录的首个 2.2 上传 ID](https://www.reddit.com/r/geometrydash/comments/1pc7f3d/)粗分，不判断实际编辑器版本。两区独立，画布高度按实际行数动态计算，某区为 0 关时显示「暂无记录」。
-- 每区先取 AREDL 单人主榜，名次越小越靠前。存档无法证明单人还是 2P 通关，AREDL 含 2P 词条或 GDDL 2P 快照收录的关卡直接排除。其后依次为未获单人排名的 Extreme 和其余 Demon，组内按 GDDL 原始 Tier 降序，同值按 ID 升序。图上 Tier 保留两位小数。不计算 Rating。
+- 每区先取对应通关方式的 AREDL 主榜，名次越小越靠前。其后依次为未获排名的 Extreme 和其余 Demon，组内按 GDDL 原始 Tier 降序，同值按 ID 升序。图上 Tier 保留两位小数。不计算 Rating。
 - 仅使用本地榜单快照。GDDL 已收录但两种指标都缺失的关卡计入底部跳过数，未收录且无排名的关卡不统计。封面不可用时显示难度图标。
 
 ## 第六阶段 · 测试号联调

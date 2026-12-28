@@ -583,6 +583,8 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
     help_text = await config_command.handle_command(skey, owner, "HELP")
     assert "*gdconfig mode" in help_text
     status_text = await config_command.handle_command(skey, owner, "")
+    assert "*gdconfig help" in status_text.splitlines()[-1]
+    assert "*gdconfig 2p duo" in help_text
     assert "PickerUser" in status_text and "展示模式：auto" in status_text
 
     # Invalid mode preserves original setting.
@@ -592,9 +594,13 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
 
     # Case-insensitive mode switch to plat, then direct exact hardest for Classic shows hidden hint.
     ok_mode = await config_command.handle_command(skey, owner, "MODE PLAT")
+    assert "*gdconfig mode auto" in ok_mode
     assert "plat" in ok_mode
     direct = await config_command.handle_command(skey, owner, "hardest Bloodbath")
     assert "已设置 Classic Hardest：Bloodbath (101)" in direct
+    assert "执行以下以撤销更改：\n*gdconfig hardest classic auto" in direct
+    pinned = await config_command.handle_command(skey, owner, "")
+    assert "Bloodbath (101) · 手动" in pinned and "当前无关卡调整" in pinned
     assert "当前仅展示 Plat" in direct
 
     # Direct by ID.
@@ -603,6 +609,7 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
 
     # Multi-word exact unique name.
     multi = await config_command.handle_command(skey, owner, "hardest Black Blizzard")
+    assert "*gdconfig hardest online:101" in multi
     assert "Black Blizzard (105)" in multi
     assert skey not in config_command.sessions
 
@@ -634,6 +641,7 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
 
     # Reset Classic to auto preserves Plat pin and display mode.
     reset_reply = await config_command.handle_command(skey, owner, "HARDEST CLASSIC AUTO")
+    assert "*gdconfig hardest online:106" in reset_reply
     assert "Classic" in reset_reply
     prefs_after_reset = config_store.prefs_store.get(
         config_store.profile_key(owner, PROFILE_A)
@@ -735,3 +743,355 @@ async def test_gdconfig_handler_and_session_mutual_exclusion(monkeypatch):
     assert skey not in ga.sessions
     finish.assert_awaited_once()
     assert "*gdconfig mode" in finish.await_args.args[0]
+
+
+def test_correction_read_and_generation(tmp_path):
+    from xiaozu_bot.plugins.gdaccount import read_model
+
+    raw = _make_query_view(PROFILE_A)
+    raw["corrections"] = {"online:101": {"solo": True}}
+    assert pm.normalize_service_query(raw, PROFILE_A).solo_levels == {"online:101"}
+    patch = {
+        "profile": PROFILE_A,
+        "since": "cur-1",
+        "cursor": "2",
+        "active": None,
+        "username": "test",
+        "devices": [],
+        "excluded": ["online:101"],
+        "current": None,
+        "disk": None,
+        "history": {},
+        "completed": {"online:101": False},
+        "corrections": {"online:101": {"normal": 0, "practice": 0}},
+    }
+    new = read_model.apply_changes(raw, patch)
+    level = pm.normalize_service_query(new, PROFILE_A).levels["online:101"]
+    assert level.normal_percent == level.practice_percent == 0
+    assert level.sources["normal"].attempts == 10
+    assert level.sources["normal"].normal_percent == 100
+    assert not level.completed
+    assert (
+        read_model.apply_changes(
+            new, {"profile": PROFILE_A, "since": "2", "cursor": "2"}
+        )
+        is new
+    )
+    cleared = read_model.apply_changes(
+        new, dict(patch, since="2", cursor="3", corrections={})
+    )
+    assert (
+        pm.normalize_service_query(cleared, PROFILE_A)
+        .levels["online:101"]
+        .normal_percent
+        is None
+    )
+    cache = ps.QueryViewCache(persist_dir=tmp_path)
+    key = (remote.LOCAL_URL, "test", PROFILE_A)
+    generation = cache.generation(*key)
+    cache.put(*key, raw)
+    cache.evict(*key)
+    cache.put(*key, raw, generation=generation)
+    assert cache.get(*key) is None
+    assert not list(tmp_path.rglob("*.gz"))
+
+
+def test_solo_duo_catalog_and_b50(monkeypatch):
+    from dataclasses import replace
+
+    from xiaozu_bot.plugins.gdaccount import b50
+
+    account = _make_account([_make_level(101), _make_level(114697399, length=5)])
+    catalog = pm.CatalogSnapshot(
+        gddl={101: pm.GddlEntry(101, "Test", "Insane", 19)},
+        gddl_two_player={101: pm.GddlEntry(101, "Test", "Hard", 12)},
+        arepl={114697399: pm.AredlEntry(114697399, "Ambidexter", 7, "MainList")},
+    )
+    duo = pm.build_profile_model(account, catalog)
+    assert duo.top.classic.hardest.rank_display == "2P · GDDL T12.00"
+    assert duo.top.plat.hardest.rank_display == "2P · 5 - TOUGH"
+    assert duo.gddl_tier_split.max_tier == 12
+    solo = pm.build_profile_model(
+        replace(account, solo_levels=frozenset(account.levels)), catalog
+    )
+    assert solo.top.classic.hardest.rank_display == "Solo · GDDL T19.00"
+    assert solo.top.plat.hardest.rank_display == "Solo · AREPL #7"
+    monkeypatch.setattr(b50.Aredl, "getrankpair", lambda _: (None, None))
+    monkeypatch.setattr(b50.gddl_store, "is_two_player", lambda _: True)
+    monkeypatch.setattr(
+        b50.gddl_store, "get_two_player_by_id", lambda _: {"rating": 12}
+    )
+    monkeypatch.setattr(b50.gddl_store, "get_by_id", lambda _: {"rating": 19})
+    assert b50.select([101])[0][0].tier == 12
+    assert b50.select([101], {"online:101"})[0][0].tier == 19
+
+
+@pytest.mark.asyncio
+async def test_correct_selection_cancel_local_and_namespace(monkeypatch):
+    owner, key = "owner", ("a", "b")
+    calls = []
+    view = _make_query_view(
+        PROFILE_A, level_specs=[("online:1", 10, 3, True), ("official:1", 1, 1, True)]
+    )
+
+    def request(owner, action, **fields):
+        calls.append(action)
+        if action == "query":
+            return view
+        if action == "changes":
+            return {"profile": PROFILE_A, "since": "cur-1", "cursor": "cur-1"}
+        assert action == "level"
+        return {
+            "profile": PROFILE_A,
+            "level": fields["level"],
+            "raw": {"normal": 100, "completed": True},
+            "correction": {"normal": None},
+            "completed": True,
+            "excluded": False,
+            "normal": 100,
+        }
+
+    monkeypatch.setattr(ps, "service_request", request)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: _make_catalog())
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    assert "同步档案" in await config_command.handle_command(key, owner, "level 1")
+    assert not calls
+    remote.selected.put(owner, PROFILE_A)
+    assert "编号" in await config_command.handle_command(key, owner, "normal 0 1")
+    assert not config_command.matches_reply(key, "确认修正")
+    assert "取消" in await config_command.handle_reply(key, "0")
+    assert "official:1" in await config_command.handle_command(key, owner, "level official:1")
+    assert "编号" in await config_command.handle_command(key, owner, "normal 0 1")
+    remote.bump_selection_version(owner)
+    assert "失效" in await config_command.handle_reply(key, "1")
+    assert "correct" not in calls
+
+
+@pytest.mark.asyncio
+async def test_server_corrections_contract(monkeypatch):
+    """Run against an optional local checkout using an isolated SQLite database."""
+    import hashlib
+    import importlib.util
+    import os
+    from pathlib import Path
+
+    root = os.getenv("GD_TEST_SERVER_ROOT")
+    if not root:
+        pytest.skip("Set GD_TEST_SERVER_ROOT to a local server checkout")
+    monkeypatch.syspath_prepend(root)
+    spec = importlib.util.spec_from_file_location(
+        "gd_server_fixture", Path(root) / "tests/test_server.py"
+    )
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    c = fixture.Tests()
+    c.setUp()
+    try:
+        owner, key = "synthetic", ("a", "b")
+        user = hashlib.sha256(owner.encode()).hexdigest()
+        link = c.pair(user=user, account=102)
+        pid = link["profile"]
+        remote.selected.put(owner, pid)
+        c.s["data"]["levels"][0].update(
+            normal=100, completed=True, practice=100, length=3
+        )
+        c.s["accountId"] = 102
+        c.post("device/sync", c.s, t=link["token"])
+        monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
+        monkeypatch.setenv("GD_BOT_TOKEN", c.secret)
+        writes = []
+
+        class Transport:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def post(self, url, **kwargs):
+                if url.endswith("/correct"):
+                    writes.append(kwargs["json"])
+                return c.c.post(url.removeprefix(remote.LOCAL_URL), **kwargs)
+
+        monkeypatch.setattr(ps.httpx, "Client", lambda **_: Transport())
+        monkeypatch.setattr(
+            pm,
+            "load_local_catalog",
+            lambda **_: pm.CatalogSnapshot(gddl_two_player_ids=frozenset({10565740, 101})),
+        )
+        monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+        c.post(
+            "bot/correct",
+            {"user": user, "profile": pid, "level": c.level, "practice": 0},
+        )
+        pref = config_store.profile_key(owner, pid)
+        config_store.prefs_store.set_hardest(pref, "classic", "online:10565740")
+        for command, expected, undo in [
+            ("2p solo", "Solo", "2p duo"),
+            ("2p duo", "Duo", "2p solo"),
+            ("2p solo", "Solo", "2p duo"),
+            ("normal 67", "67%", "completed restore"),
+            ("normal clear", "未知", "normal 67"),
+            ("completed restore", "Duo", "completed exclude"),
+            ("completed exclude", "已排除", "completed restore"),
+            ("completed restore", "Duo", "completed exclude"),
+        ]:
+            result = await config_command.handle_command(key, owner, command + " online:10565740")
+            assert expected in result and "确认修正" not in result
+            assert f"*gdconfig {undo} online:10565740" in result
+            assert key not in config_command.sessions
+            if command == "normal 67":
+                assert result.splitlines()[-4] == "执行以下以撤销更改："
+                assert result.splitlines()[-3:] == [
+                    "*gdconfig completed restore online:10565740",
+                    "*gdconfig 2p solo online:10565740",
+                    "*gdconfig hardest online:10565740",
+                ]
+                status = await config_command.handle_command(key, owner, "")
+                assert "已排除通关 / 普通 PB 67%" in status and "Solo" not in status
+            if command == "2p duo":
+                assert "撤销 Solo" in result
+            level = ps.fetch_level_detail(owner, pid, c.level)
+            assert level["practice"] == 0
+            if command == "2p duo":
+                assert writes[-1]["solo"] is False
+                assert level["completed"] and level["normal"] == 100
+                assert not level["correction"]["solo"]
+            if command == "2p solo":
+                info = await config_command.handle_command(key, owner, "level online:10565740")
+                assert "*gdconfig 2p duo online:10565740" in info
+            account = ps.fetch_service_profile(owner, pid).account
+            assert account.levels["online:10565740"].normal_percent == level["normal"]
+            assert bool(account.solo_levels) == level["correction"]["solo"]
+        assert len(writes) == 8 and writes[3]["excluded"] and writes[3]["normal"] == 67
+        assert all("practice" not in w for w in writes)
+        assert "当前无关卡调整" in await config_command.handle_command(key, owner, "")
+        # A native win leaves a previously set 0% override dormant.
+        other = {"namespace": "online", "id": 101}
+        row = dict(other, source="normal", normal=80, length=3)
+        c.s["data"]["levels"].append(row)
+        for seq in (2, 3):
+            rev = c.post("bot/query", {"user": user, "profile": pid})["devices"][0]["revision"]
+            c.s.update(snapshotId=f"s{seq}", baseRevision=rev, deviceSeq=seq)
+            c.post("device/sync", c.s, t=link["token"])
+            if seq == 2:
+                ps.submit_level_correction(owner, pid, other, {"normal": 0})
+                row.update(normal=100, completed=True)
+        before = ps.fetch_level_detail(owner, pid, other)
+        assert before["completed"] and before["correction"]["normal"] == 0
+        for command in ("completed exclude", "normal 67", "normal clear", "normal 0"):
+            result = await config_command.handle_command(key, owner, command + " online:101")
+            undo = result.splitlines()[-1]
+            assert undo == "*gdconfig completed restore:0 online:101"
+            await config_command.handle_command(key, owner, undo.removeprefix("*gdconfig "))
+            assert ps.fetch_level_detail(owner, pid, other) == before
+        result = await config_command.handle_command(key, owner, "2p solo online:101")
+        assert result.splitlines()[-2:] == [
+            "*gdconfig 2p duo online:101",
+            "*gdconfig completed restore:0 online:101",
+        ]
+        for line in result.splitlines()[-2:]:
+            await config_command.handle_command(key, owner, line.removeprefix("*gdconfig "))
+        assert ps.fetch_level_detail(owner, pid, other) == before
+        with pytest.raises(ps.CorrectionConflictError) as conflict:
+            ps.submit_level_correction(owner, pid, c.level, {"normal": 1})
+        assert conflict.value.code == "exclude_first"
+        with pytest.raises(ps.CorrectionValidationError):
+            ps.submit_level_correction(owner, pid, c.level, {"normal": 100})
+        with pytest.raises(remote.Missing):
+            ps.fetch_level_detail("another-owner", pid, c.level)
+    finally:
+        c.doCleanups()
+
+
+@pytest.mark.asyncio
+async def test_direct_readback_failure_does_not_repost(monkeypatch):
+    key, owner = ("a", "b"), "test"
+    remote.selected.put(owner, PROFILE_A)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: _make_catalog())
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    writes = []
+
+    def request(owner, action, **fields):
+        if action == "query":
+            return _make_query_view(
+                PROFILE_A, level_specs=[("online:101", 10, 3, False)]
+            )
+        if action == "level":
+            if writes:
+                raise remote.ServiceError("unavailable")
+            return {
+                "profile": PROFILE_A,
+                "level": fields["level"],
+                "raw": {"normal": 50, "completed": False},
+                "correction": {"normal": None},
+                "normal": 50,
+                "excluded": False,
+                "completed": False,
+            }
+        assert action == "correct"
+        writes.append(fields)
+        return {"ok": True}
+
+    monkeypatch.setattr(ps, "service_request", request)
+    result = await config_command.handle_command(key, owner, "normal 0 101")
+    assert "待核实" in result and "*gdconfig normal clear online:101" in result
+    assert key not in config_command.sessions
+    assert len(writes) == 1 and writes[0]["normal"] == 0 and "excluded" not in writes[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_read", [False, True])
+async def test_conflict_refreshes_once_without_resubmit(monkeypatch, fail_read):
+    key, owner = ("a", "b"), "test"
+    remote.selected.put(owner, PROFILE_A)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: _make_catalog())
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    calls = []
+
+    def request(owner, action, **fields):
+        if action == "query":
+            return _make_query_view(PROFILE_A, level_specs=[("online:101", 10, 3, False)])
+        calls.append(action)
+        if action == "correct":
+            raise ps.CorrectionConflictError("exclude_first", "冲突")
+        won = len(calls) > 1
+        if won and fail_read:
+            raise remote.ServiceError("unavailable")
+        return {
+            "profile": PROFILE_A, "level": fields["level"], "excluded": False, "completed": won,
+            "normal": 100 if won else 50, "raw": {"normal": 100 if won else 50, "completed": won},
+            "correction": {"normal": None, "solo": False},
+        }
+
+    monkeypatch.setattr(ps, "service_request", request)
+    reply = await config_command.handle_command(key, owner, "normal 0 101")
+    assert calls == ["level", "correct", "level"]
+    assert "冲突" in reply and ("待核实" not in reply)
+    assert ("*gdconfig level online:101" if fail_read else "100%") in reply
+    assert "50%" not in reply
+
+
+def test_all_active_adjustments_and_revert_commands():
+    view = _make_query_view(PROFILE_A, excluded=["online:103", "official:1"])
+    view["corrections"] = {
+        "online:103": {"normal": 0},
+        "online:104": {"solo": True},
+        "online:105": {"solo": False, "practice": 5},
+    }
+    account = pm.normalize_service_query(view, PROFILE_A)
+    lines = config_command._active_adjustments(account, _make_catalog())
+    assert len(lines) == 4
+    assert "official:1" in lines[1]
+    assert "online:103" in lines[2] and "普通 PB 0%" in lines[2]
+    assert "online:104" in lines[3] and lines[3].endswith(" · Solo")
+    before = {"correction": {"normal": 0}}
+    assert config_command._revert_commands("online:103", before, {"excluded": False}) == [
+        "completed exclude online:103", "normal 0 online:103"
+    ]
+    assert config_command._revert_commands("online:103", before, {"normal": 67}) == ["normal 0 online:103"]
+    text = "\n".join(lines * 50)
+    chunks = ga._config_chunks(text)
+    assert all(len(part) <= 1400 for part in chunks)
+    assert "\n".join(chunks) == text
+    assert "存档" not in ga.PRIVATE_ONLY

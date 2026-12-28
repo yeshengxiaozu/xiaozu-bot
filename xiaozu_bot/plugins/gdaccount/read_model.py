@@ -38,6 +38,12 @@ def service_exclusions(view, expected_profile):
     return frozenset(result)
 
 
+def service_completed(view, expected_profile):
+    ids = service_exclusions(view, expected_profile)
+    keys = {level_key(i) for i in ids}
+    return ids, frozenset(view.get("solo", ())) & keys
+
+
 def normalize_icons(icons):
     """Copy an icons dict, filling legacy color1/glowColor aliases from wire color/color3."""
     if not isinstance(icons, Mapping):
@@ -135,10 +141,19 @@ def from_query(view, expected_profile):
             "history": best,
             "disk": disk.get(key),
         }
-    for rec in levels.values():
+    corrections = view.get("corrections", {})
+    excluded = set(view["excluded"])
+    for key, rec in levels.items():
         sources = rec["sources"]
         rec["normal_percent"] = sources.get("normal", {}).get("normal_percent")
         rec["practice_percent"] = _peak(sources, "practice_percent")
+        correction = corrections.get(key, {})
+        if not rec["completed"] and correction.get("normal") is not None:
+            rec["normal_percent"] = correction["normal"]
+        elif key in excluded and rec["normal_percent"] == 100:
+            rec["normal_percent"] = None
+        if correction.get("practice") is not None:
+            rec["practice_percent"] = correction["practice"]
         rec["completed_sources"] = sorted(
             {k.split(":")[0] for k, row in sources.items() if row["completed"]}
         )
@@ -150,6 +165,7 @@ def from_query(view, expected_profile):
         "icons": normalize_icons(display.get("icons", {})),
         "unresolved_slots": current.get("unresolvedSlots", []),
         "excluded": view["excluded"],
+        "solo_levels": frozenset(k for k in completed if corrections.get(k, {}).get("solo")),
         "manual_hardest": view.get("manualHardest"),
     }
 
@@ -176,6 +192,7 @@ def apply_changes(view, patch):
     if patch["active"] != view["active"]:
         raise ValueError("Device changed")
     result = view.copy()
+    result["corrections"] = patch.get("corrections", {})
     if "display" in patch:
         result["display"] = patch["display"]
     for key in ("cursor", "username", "devices", "excluded"):

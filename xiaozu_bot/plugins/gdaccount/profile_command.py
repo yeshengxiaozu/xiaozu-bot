@@ -611,6 +611,8 @@ def _should_fetch_online(header) -> bool:
 
 
 def _needs_online_demon_modes(model) -> tuple[bool, bool]:
+    if model.has_exclusions:
+        return False, False
     split = model.demon_split
     shared_need = (
         split.unknown_mode_demons > 0
@@ -949,7 +951,7 @@ async def generate(
                     guard_regression=True,
                 )
             non_demon_split = model.non_demon_split
-            if _needs_online_non_demon(non_demon_split):
+            if not model.has_exclusions and _needs_online_non_demon(non_demon_split):
                 non_demon_split = _apply_online_non_demon(non_demon_split, user)
             model = replace(
                 model,

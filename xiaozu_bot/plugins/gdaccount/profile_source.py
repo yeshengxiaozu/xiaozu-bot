@@ -53,6 +53,33 @@ class ServiceBusyError(remote.ServiceError):
         self.retry_after = retry_after
 
 
+class CorrectionConflictError(remote.ServiceError):
+    def __init__(self, code, detail) -> None:
+        self.code = code
+        self.detail = detail
+        super().__init__(detail)
+
+
+class CorrectionValidationError(remote.ServiceError):
+    pass
+
+
+def fetch_level_detail(owner, profile, level):
+    view = service_request(owner, "level", profile=profile, level=level)
+    if view.get("schemaVersion", 1) != 1 or view.get("profile") != profile or view.get("level") != level or "raw" not in view:
+        raise remote.ServiceError("单关数据不匹配，请稍后重试。")
+    return view
+
+
+def submit_level_correction(owner, profile, level, patch):
+    if not patch or set(patch) - {"normal", "excluded", "solo"}:
+        raise CorrectionValidationError("修正内容无效。")
+    result = service_request(owner, "correct", profile=profile, level=level, **patch)
+    if result.get("ok") is not True:
+        raise remote.ServiceError("写入结果未知，请先查询关卡。")
+    remote._evict_profile_cache(owner, profile)
+
+
 class FullRefreshRequiredError(remote.ServiceError):
     """Raised when /v1/bot/changes requires a full /v1/bot/query (HTTP 409)."""
 
@@ -107,7 +134,20 @@ def service_request(
         raise ServiceAuthError("同步服务鉴权失败。")
     if response.status_code == 404:
         raise remote.Missing("记录不存在或已过期。请重新配对或查看 *gdprofiles。")
-    if response.status_code == 409:
+    if action == "correct" and response.status_code == 422:
+        raise CorrectionValidationError("修正参数不合法，请检查关卡和百分比。")
+    if action == "correct" and response.status_code == 409:
+        code = response.json().get("detail")
+        messages = {
+            "not_completed": "没有有效通关证据。",
+            "exclude_first": "该关卡已通关，下调普通 PB 需要同时取消通关。",
+            "normal_unknown": "原始普通 PB 未知。",
+            "normal_not_lower": "修正值必须低于原始普通 PB。",
+            "practice_unknown": "原始练习记录未知。",
+            "practice_not_lower": "修正值必须低于原始记录。",
+        }
+        raise CorrectionConflictError(code, messages.get(code, "档案状态已变化，请重新查询。"))
+    if response.status_code == 409 and action == "changes":
         raise FullRefreshRequiredError("需要重新同步完整档案。")
     if response.status_code == 503:
         raise ServiceBusyError(
@@ -133,6 +173,7 @@ class QueryViewCache:
         self._entries: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
         # Striped per-key locks serialize concurrent fetch->merge->put for the same profile.
+        self._generations = {}
         self._key_locks = [threading.RLock() for _ in range(64)]
 
     def lock_for(self, env_url: str, owner: str, profile_id: str) -> threading.RLock:
@@ -229,6 +270,11 @@ class QueryViewCache:
 
     def get(self, env_url: str, owner: str, profile_id: str) -> dict[str, Any] | None:
         key = (env_url, owner, profile_id)
+        with self.lock_for(*key):
+            return self._get_locked(key)
+
+    def _get_locked(self, key):
+        env_url, owner, profile_id = key
         with self._lock:
             value = self._entries.get(key)
             if value is not None:
@@ -244,24 +290,32 @@ class QueryViewCache:
         self._put_memory(key, loaded)
         return copy.deepcopy(loaded)
 
-    def put(
-        self, env_url: str, owner: str, profile_id: str, view: Mapping[str, Any]
-    ) -> None:
+    def generation(self, env_url, owner, profile_id):
+        with self.lock_for(env_url, owner, profile_id):
+            return self._generations.get((env_url, owner, profile_id), 0)
+
+    def put(self, env_url, owner, profile_id, view, *, generation=None):
         key = (env_url, owner, profile_id)
-        snapshot = copy.deepcopy(dict(view))
-        self._put_memory(key, snapshot)
-        if isinstance(snapshot.get("cursor"), str) and snapshot["cursor"]:
-            self._write_disk(env_url, owner, profile_id, snapshot)
+        with self.lock_for(*key):
+            if generation is not None and generation != self.generation(*key):
+                return
+            snapshot = copy.deepcopy(dict(view))
+            self._put_memory(key, snapshot)
+            if isinstance(snapshot.get("cursor"), str) and snapshot["cursor"]:
+                self._write_disk(*key, snapshot)
 
     def evict(self, env_url: str, owner: str, profile_id: str) -> None:
-        with self._lock:
-            self._entries.pop((env_url, owner, profile_id), None)
-        path = self._disk_path(env_url, owner, profile_id)
-        if path is not None:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+        key = (env_url, owner, profile_id)
+        with self.lock_for(*key):
+            self._generations[key] = self.generation(*key) + 1
+            with self._lock:
+                self._entries.pop(key, None)
+            path = self._disk_path(*key)
+            if path is not None:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
     def clear(self, *, include_disk: bool = False) -> None:
         with self._lock:
@@ -334,6 +388,7 @@ def fetch_service_profile(
     env = _current_env_url() if env_url is None else env_url
     key_lock = cache.lock_for(env, owner, profile_id) if cache is not None else nullcontext()
     with key_lock:
+        generation = cache.generation(env, owner, profile_id) if cache else None
         cached = cache.get(env, owner, profile_id) if cache is not None else None
         used_changes = False
         refreshed_after_409 = False
@@ -366,6 +421,7 @@ def fetch_service_profile(
                 raise
 
         if raw_view is None:
+            generation = cache.generation(env, owner, profile_id) if cache else None
             try:
                 raw_view = _call_with_503_retry(
                     req, owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id
@@ -383,7 +439,7 @@ def fetch_service_profile(
             raise
 
         if cache is not None:
-            cache.put(env, owner, profile_id, raw_view)
+            cache.put(env, owner, profile_id, raw_view, generation=generation)
 
         activity_view: dict[str, Any] | None = None
         activity_degraded_reason: str | None = None
@@ -410,7 +466,7 @@ def fetch_service_profile(
                     account = profile_model.normalize_service_query(fresh, profile_id)
                     raw_view = fresh
                     if cache is not None:
-                        cache.put(env, owner, profile_id, fresh)
+                        cache.put(env, owner, profile_id, fresh, generation=generation)
                     used_changes = False
                     if fresh.get("cursor") == cursor:
                         activity_view = raw_activity
