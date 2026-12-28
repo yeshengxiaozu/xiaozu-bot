@@ -713,7 +713,7 @@ def test_snapshot_streak_and_shrink_guard(tmp_path, monkeypatch):
     assert path.read_bytes() == before
 
 
-def test_fetch_two_player_ids_validates_mode_and_requires_all_pages(monkeypatch):
+def test_fetch_two_player_levels_and_ids_validate_mode(monkeypatch):
     monkeypatch.setattr(gddl_store, "FETCH_INTERVAL", 0)
     monkeypatch.setattr(gddl_store.time, "sleep", lambda _seconds: None)
     calls = []
@@ -724,19 +724,62 @@ def test_fetch_two_player_ids_validates_mode_and_requires_all_pages(monkeypatch)
             return {
                 "total": 26,
                 "data": [
-                    {"levelId": 62556400, "mode": "two_player"},
-                    {"levelId": 23298409, "mode": "two_player"},
+                    {
+                        "id": "uuid-1",
+                        "levelId": 62556400,
+                        "mode": "two_player",
+                        "name": "Codependence",
+                        "difficulty": "extreme",
+                        "rarity": "feature",
+                        "rating": 27.5,
+                        "enjoyment": 7.2,
+                    },
+                    {
+                        "id": "uuid-2",
+                        "levelId": 23298409,
+                        "mode": "two_player",
+                        "name": "Duelo Maestro",
+                        "difficulty": "insane",
+                        "rarity": "epic",
+                        "rating": 14.2,
+                        "enjoyment": 8.0,
+                    },
                 ],
             }
-        return {"total": 26, "data": [{"levelId": 23298409, "mode": "two_player"}]}
+        return {
+            "total": 26,
+            "data": [
+                {
+                    "id": "uuid-2",
+                    "levelId": 23298409,
+                    "mode": "two_player",
+                    "name": "Duelo Maestro",
+                    "difficulty": "insane",
+                    "rarity": "epic",
+                    "rating": 14.2,
+                    "enjoyment": 8.0,
+                }
+            ],
+        }
 
     monkeypatch.setattr(
         gddlapi.Gddl, "_search_two_player_online", staticmethod(fake_two_player)
     )
+    fetched = gddl_store.fetch_two_player_levels()
+    assert fetched is not None
+    assert fetched.failed_pages == []
+    by_id = {row["id"]: row for row in fetched.levels}
+    assert sorted(by_id) == [23298409, 62556400]
+    assert by_id[62556400]["difficulty"] == "Extreme"
+    assert by_id[62556400]["rarity"] == 1
+    assert by_id[62556400]["rating"] == 27.5
+    assert "mode" not in by_id[62556400]
+    assert "levelId" not in by_id[62556400]
+    assert [page for page, _ in calls] == [0, 1]
+
     ids, stamp = gddl_store.fetch_two_player_ids()
     assert ids == [23298409, 62556400]
     assert isinstance(stamp, str)
-    assert [page for page, _ in calls] == [0, 1]
 
     # If upstream ignores the filter and returns solo rows, reject the scan.
     monkeypatch.setattr(
@@ -746,50 +789,121 @@ def test_fetch_two_player_ids_validates_mode_and_requires_all_pages(monkeypatch)
             lambda page=0, **_: {"total": 1, "data": [{"levelId": 1, "mode": "solo"}]}
         ),
     )
+    assert gddl_store.fetch_two_player_levels() is None
     assert gddl_store.fetch_two_player_ids() is None
 
-    # A missing later page must abort instead of publishing a partial list.
+    # A failed later page is recorded in FetchResult (for old-row merge), while
+    # the legacy fetch_two_player_ids helper still requires all pages.
     monkeypatch.setattr(
         gddlapi.Gddl,
         "_search_two_player_online",
         staticmethod(
             lambda page=0, **_: (
-                {"total": 26, "data": [{"levelId": 10, "mode": "two_player"}]}
+                {"total": 26, "data": [{"levelId": 10, "mode": "two_player", "rating": 9.5}]}
                 if page == 0
                 else None
             )
         ),
     )
+    partial = gddl_store.fetch_two_player_levels()
+    assert partial is not None
+    assert partial.failed_pages == [1]
+    assert [row["id"] for row in partial.levels] == [10]
     assert gddl_store.fetch_two_player_ids() is None
 
 
-def test_refresh_and_reload_two_player_ids(tmp_path, monkeypatch):
+def test_refresh_and_reload_two_player_snapshot(tmp_path, monkeypatch):
     path = tmp_path / "gddl_two_player_ids.json"
+    saved_levels = list(gddl_store.two_player_levels)
+    saved_by_id = dict(gddl_store.two_player_by_id)
     saved_ids = set(gddl_store._two_player_ids)
     saved_stamp = gddl_store.two_player_fetched_at
     try:
+        # Legacy levelIds-only file remains readable on cold start.
         path.write_text(
             json.dumps({"fetchedAt": "old", "total": 4, "levelIds": [1, 2, 3, 4]}),
             encoding="utf-8",
         )
-        # Shrink guard refuses a list smaller than half the previous count.
+        gddl_store.reload_two_player_ids(path)
+        assert gddl_store.is_two_player(1)
+        assert gddl_store.get_two_player_by_id(1) is None
+        assert gddl_store.two_player_fetched_at == "old"
+
+        # Shrink guard refuses a list smaller than half the legacy count.
         monkeypatch.setattr(
-            gddl_store, "fetch_two_player_ids", lambda: ([1], "too-small")
+            gddl_store,
+            "fetch_two_player_levels",
+            lambda: gddl_store.FetchResult([{"id": 1, "rating": 5.0}], [], "too-small"),
         )
         assert not gddl_store.refresh_two_player_ids(path, reload_after=False)
         assert json.loads(path.read_text(encoding="utf-8"))["levelIds"] == [1, 2, 3, 4]
 
+        # Partial scan cannot publish over a legacy levelIds-only file (no rows to merge).
         monkeypatch.setattr(
-            gddl_store, "fetch_two_player_ids", lambda: ([10, 20, 30], "fresh")
+            gddl_store,
+            "fetch_two_player_levels",
+            lambda: gddl_store.FetchResult(
+                [{"id": 10, "rating": 8.0}, {"id": 20, "rating": 12.0}], [1], "partial"
+            ),
+        )
+        assert not gddl_store.refresh_two_player_ids(path, reload_after=False)
+
+        # Full refresh upgrades to full levels + levelIds.
+        monkeypatch.setattr(
+            gddl_store,
+            "fetch_two_player_levels",
+            lambda: gddl_store.FetchResult(
+                [
+                    {"id": 10, "name": "Alpha", "difficulty": "Insane", "rating": 15.5},
+                    {"id": 20, "name": "Beta", "difficulty": "Extreme", "rating": 24.0},
+                    {"id": 30, "name": "Gamma", "difficulty": "Hard", "rating": 11.2},
+                ],
+                [],
+                "fresh",
+            ),
         )
         assert gddl_store.refresh_two_player_ids(path, reload_after=False)
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["levelIds"] == [10, 20, 30]
+        assert len(saved["levels"]) == 3
+        assert saved["partial"] is False
+
+        # Subsequent partial scan merges missing old full 2P rows by ID.
+        monkeypatch.setattr(
+            gddl_store,
+            "fetch_two_player_levels",
+            lambda: gddl_store.FetchResult(
+                [
+                    {"id": 10, "name": "Alpha", "difficulty": "Insane", "rating": 16.0},
+                    {"id": 20, "name": "Beta", "difficulty": "Extreme", "rating": 24.5},
+                ],
+                [1],
+                "partial-ok",
+            ),
+        )
+        assert gddl_store.refresh_two_player_ids(path, reload_after=False)
+        merged_payload = json.loads(path.read_text(encoding="utf-8"))
+        assert merged_payload["partial"] is True
+        assert merged_payload["partialRuns"] == 1
+        assert merged_payload["levelIds"] == [10, 20, 30]
+
         gddl_store.reload_two_player_ids(path)
         assert gddl_store.is_two_player(10)
         assert gddl_store.is_two_player("20")
+        assert gddl_store.is_two_player(30)
         assert not gddl_store.is_two_player(1)
         assert not gddl_store.is_two_player(True)
-        assert gddl_store.two_player_fetched_at == "fresh"
+        row10 = gddl_store.get_two_player_by_id(10)
+        row30 = gddl_store.get_two_player_by_id("30")
+        assert row10 is not None and row10["rating"] == 16.0
+        assert row30 is not None and row30["rating"] == 11.2
+        assert gddl_store.get_two_player_by_id(True) is None
+        assert gddl_store.get_two_player_by_id(0) is None
+        assert gddl_store.two_player_fetched_at == merged_payload["fetchedAt"]
     finally:
+        gddl_store.two_player_levels[:] = saved_levels
+        gddl_store.two_player_by_id.clear()
+        gddl_store.two_player_by_id.update(saved_by_id)
         gddl_store._two_player_ids.clear()
         gddl_store._two_player_ids.update(saved_ids)
         gddl_store.two_player_fetched_at = saved_stamp

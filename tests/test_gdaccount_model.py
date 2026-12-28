@@ -154,3 +154,48 @@ def test_normalize_icons_wire_and_legacy_keys():
     )
     assert summary["icons"]["color1"] == 19
     assert summary["icons"]["glowColor"] == 51
+
+
+def test_missing_manual_hardest_field_is_tolerated():
+    summary = model.service_summary(
+        {
+            "profile": "p",
+            "schemaVersion": 1,
+            "username": "Demo",
+            "stats": {"stars": 1},
+            "icons": {},
+        },
+        "p",
+    )
+    assert summary["manualHardest"] is None
+
+    view = {
+        "profile": "p",
+        "cursor": "c1",
+        "active": "d1",
+        "username": "Demo",
+        "current": {"levels": {}, "stats": {"stars": 1}, "icons": {}},
+        "disk": {"levels": {}},
+        "history": {},
+        "completed": [],
+        "excluded": [],
+    }
+    parsed = model.from_query(view, "p")
+    assert parsed["manual_hardest"] is None
+
+    patch = {
+        "profile": "p",
+        "cursor": "c2",
+        "since": "c1",
+        "active": "d1",
+        "devices": [],
+        "completed": {},
+        "history": {},
+        "current": None,
+        "disk": None,
+        "username": "Demo",
+        "excluded": [],
+    }
+    merged = model.apply_changes(view, patch)
+    assert merged["cursor"] == "c2"
+    assert merged["manualHardest"] is None

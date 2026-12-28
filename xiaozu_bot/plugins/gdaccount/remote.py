@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from nonebot import logger
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
@@ -213,6 +214,43 @@ class Session:
 _sessions = OrderedDict()
 _guard = threading.Lock()
 _locks = [threading.RLock() for _ in range(64)]
+# Monotonic per-owner version bumped on any local selection/device/profile edit
+# so in-flight *gdprofile renders can detect stale switches without an extra RPC.
+_selection_versions: dict[str, int] = {}
+_version_lock = threading.Lock()
+_cache_evictors: list = []
+
+
+def register_cache_evictor(callback) -> None:
+    """Register a callback(owner, profile_id) invoked when a synced profile changes."""
+    with _version_lock:
+        if callback not in _cache_evictors:
+            _cache_evictors.append(callback)
+
+
+def _evict_profile_cache(owner: str, profile_id: str | None) -> None:
+    if not profile_id:
+        return
+    with _version_lock:
+        callbacks = tuple(_cache_evictors)
+    for callback in callbacks:
+        try:
+            callback(owner, profile_id)
+        except Exception as exc:
+            logger.debug(f"[gdaccount] cache evictor failed: {type(exc).__name__}")
+
+
+def selection_version(owner: str) -> int:
+    with _version_lock:
+        return _selection_versions.get(str(owner), 0)
+
+
+def bump_selection_version(owner: str) -> int:
+    key = str(owner)
+    with _version_lock:
+        nxt = _selection_versions.get(key, 0) + 1
+        _selection_versions[key] = nxt
+        return nxt
 
 
 def run(owner, operation, *args):
@@ -316,6 +354,7 @@ def select_claimed(owner, session, pairing):
         if selected.lookup(owner) != profile:
             selected.put(owner, profile)
         drop_index(owner)
+        bump_selection_version(owner)
         session.switching = ""
         session.previous_devices = frozenset()
     else:
@@ -447,6 +486,7 @@ def choose(owner, session, arg):
         with selected.change() as draft:
             draft["selected"].pop(owner, None)
         drop_index(owner)
+        bump_selection_version(owner)
         return "已切回本地导入档，可用 *gdaccinfo 查看。"
     profile, device, _, synced = choice(session, arg)
     if not synced:
@@ -477,6 +517,8 @@ def activate(owner, session, profile, device):
                     from xiaozu_bot.utils.plugin_state import timed_record
                     draft["selected"][owner] = timed_record(previous)
             raise
+    bump_selection_version(owner)
+    _evict_profile_cache(owner, profile)
     session.switching = ""
     session.previous_devices = frozenset()
 
@@ -505,5 +547,7 @@ def unlink(owner, session, arg):
         return REFRESH
     profile, device, _, _ = previous
     request(owner, "revoke", profile=profile, device=device)
+    bump_selection_version(owner)
+    _evict_profile_cache(owner, profile)
     session.choices = ()
     return "已解绑该设备，保留已同步记录。用 *gdprofiles 查看或 *gduse 0 切回导入档。"

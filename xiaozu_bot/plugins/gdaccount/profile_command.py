@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 
 from nonebot import logger
 
@@ -13,7 +14,15 @@ from xiaozu_bot.utils.plugin_state import remaining
 
 from ..gdlevelsearch.api import gdapi
 from ..gdlevelsearch.render.icons import FORMS
-from . import b50, profile_model, profile_render, profile_source, read_model, remote
+from . import (
+    b50,
+    config_store,
+    profile_model,
+    profile_render,
+    profile_source,
+    read_model,
+    remote,
+)
 from .profile_model import (
     DEMON_DIFFICULTIES,
     NON_DEMON_BUCKETS,
@@ -33,6 +42,18 @@ _PROGRESS_STAT_KEYS: tuple[str, ...] = (
 )
 _REMOTE_SCAN_WORKERS = 4
 _INDEX_STALE_SECONDS = 6 * 3600
+_query_cache = profile_source.QueryViewCache(
+    max_entries=profile_source.DEFAULT_CACHE_SIZE,
+    persist_dir=Path(__file__).parent / "data" / "query_cache",
+    max_disk_entries=profile_source.DEFAULT_DISK_CACHE_SIZE,
+)
+
+
+def _evict_query_cache(owner: str, profile_id: str) -> None:
+    _query_cache.evict(profile_source._current_env_url(), owner, profile_id)
+
+
+remote.register_cache_evictor(_evict_query_cache)
 
 
 @dataclass(frozen=True)
@@ -196,26 +217,42 @@ def _record_index_from_bundle(owner: str, selection, bundle):
     )
 
 
+def _build_view_with_prefs(
+    owner: str,
+    profile_id: str | None,
+    bundle: profile_source.FetchedProfileBundle,
+) -> profile_model.ProfileViewModel:
+    pref_key = config_store.profile_key(owner, profile_id)
+    prefs = config_store.prefs_store.get(pref_key)
+    model = profile_source.build_view(
+        bundle, include_level_cache=True, preferences=prefs
+    )
+    if model.top.excluded_manual_hardest:
+        config_store.prefs_store.clear_hardest_if_matches(
+            pref_key, model.top.excluded_manual_hardest
+        )
+    return model
+
+
 def _load(owner):
     with remote._locks[hash(owner) % len(remote._locks)]:
         selection = _selection(owner)
-        bundle = profile_source.load_profile_bundle(owner, include_activity=False)
+        version = remote.selection_version(owner)
+        bundle = profile_source.load_profile_bundle(
+            owner, include_activity=False, cache=_query_cache
+        )
     if bundle is None:
         return None
     _record_index_from_bundle(owner, selection, bundle)
     return (
         owner,
         selection,
-        bundle.display_device,
-        profile_source.build_view(bundle, include_level_cache=True),
+        version,
+        _build_view_with_prefs(owner, selection[0], bundle),
     )
 
 
-def _matches_gd_target(
-    username: str | None, account_id: int | None, target: str, target_account_id: int | None
-) -> bool:
-    if target_account_id is not None and account_id == target_account_id:
-        return True
+def _matches_gd_target(username: str | None, target: str) -> bool:
     name = (username or "").strip()
     return bool(name) and name.casefold() == target.casefold()
 
@@ -249,20 +286,23 @@ def _load_candidate(candidate: _Candidate):
             activity_degraded_reason=None,
         )
         selection = (None, candidate.local_profile)
+        version = remote.selection_version(candidate.owner)
         return (
             candidate.owner,
             selection,
-            None,
-            profile_source.build_view(bundle, include_level_cache=True),
+            version,
+            _build_view_with_prefs(candidate.owner, None, bundle),
         )
     owner = candidate.owner
     profile_id = candidate.profile_id
     with remote._locks[hash(owner) % len(remote._locks)]:
         if remote.selected.read_only or remote.selected.lookup(owner) != profile_id:
             raise remote.ServiceError("当前档案已切换，请重新发送 *gdprofile。")
+        version = remote.selection_version(owner)
         bundle = profile_source.fetch_service_profile(
             owner,
             profile_id,
+            cache=_query_cache,
             include_activity=False,
             verify_selection=lambda: remote.selected.lookup(owner),
         )
@@ -271,8 +311,8 @@ def _load_candidate(candidate: _Candidate):
     return (
         owner,
         selection,
-        bundle.display_device,
-        profile_source.build_view(bundle, include_level_cache=True),
+        version,
+        _build_view_with_prefs(owner, profile_id, bundle),
     )
 
 
@@ -343,7 +383,7 @@ def _load_by_owner_id(caller_owner: str, target_user_id: str):
 
 
 def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
-    """Resolve a target by @mention, QQ user_id, GD account_id, or GD username."""
+    """Resolve a target by @mention, QQ user_id, or GD username."""
     target = target.strip()
     if not target:
         return _load(caller_owner), False
@@ -355,20 +395,13 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
         loaded_val, remote_failed_owner = _load_by_owner_id(caller_owner, target)
         if loaded_val is not None:
             return loaded_val, remote_failed_owner
-        target_account_id = _positive_int(int(target))
     else:
         remote_failed_owner = False
-        target_account_id = None
 
     candidates: list[_Candidate] = []
     for owner, profile in _snapshot_local_profiles():
         account = profile.get("account") or {}
-        if _matches_gd_target(
-            account.get("username"),
-            _positive_int(account.get("account_id")),
-            target,
-            target_account_id,
-        ):
+        if _matches_gd_target(account.get("username"), target):
             candidates.append(
                 _Candidate(
                     kind="local",
@@ -394,12 +427,7 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
         if not profile_id or active_by_owner.get(owner) != profile_id:
             remote.drop_index(owner)
             continue
-        if _matches_gd_target(
-            entry.get("username"),
-            _positive_int(entry.get("account_id")),
-            target,
-            target_account_id,
-        ):
+        if _matches_gd_target(entry.get("username"), target):
             if profile_id in seen_remote_profiles:
                 continue
             seen_remote_profiles.add(profile_id)
@@ -424,7 +452,7 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
             fresh = (
                 entry is not None
                 and entry.get("profile") == profile_id
-                and bool(entry.get("username") or entry.get("account_id"))
+                and bool(entry.get("username"))
                 and (now_ts - _parse_timestamp(entry.get("updated_at"))) < _INDEX_STALE_SECONDS
             )
             if fresh and candidates:
@@ -443,12 +471,7 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
                 remote_failed = remote_failed or failed
                 if view is None:
                     continue
-                if _matches_gd_target(
-                    view.get("username"),
-                    _positive_int(view.get("accountId")),
-                    target,
-                    target_account_id,
-                ):
+                if _matches_gd_target(view.get("username"), target):
                     candidates.append(
                         _Candidate(
                             kind="remote",
@@ -466,16 +489,13 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
     return _load_candidate(_pick_latest(candidates)), remote_failed
 
 
-def _unchanged(owner, selection, device):
-    # Recheck after thumbnail I/O, including same-profile device switches.
+def _unchanged(owner, selection, version):
+    # Recheck local selection and activation version without an extra summary RPC.
     with remote._locks[hash(owner) % len(remote._locks)]:
-        if _selection(owner) != selection:
-            return False
-        key, _ = selection
-        if key is None:
-            return True
-        view = remote.request(owner, "summary", profile=key)
-        return view.get("profile") == key and view.get("device") == device
+        return (
+            _selection(owner) == selection
+            and remote.selection_version(owner) == version
+        )
 
 
 def _online_user(header):
@@ -585,12 +605,15 @@ def _entry_count(key: str, count: int) -> EntryCountItem:
     )
 
 
-def _needs_online_demon(model) -> bool:
+def _should_fetch_online(header) -> bool:
+    name = (header.username or "").strip()
+    return bool((name and name != "游客") or _positive_int(header.account_id))
+
+
+def _needs_online_demon_modes(model) -> tuple[bool, bool]:
     split = model.demon_split
-    return (
-        split.classic.unclassified > 0
-        or split.plat.unclassified > 0
-        or split.unknown_mode_demons > 0
+    shared_need = (
+        split.unknown_mode_demons > 0
         or model.diagnostics.unknown_level_count > 0
         or model.diagnostics.conflict_level_count > 0
         or (
@@ -599,11 +622,33 @@ def _needs_online_demon(model) -> bool:
             and (model.header.demons or 0) > 0
         )
     )
+    return (
+        split.classic.unclassified > 0 or shared_need,
+        split.plat.unclassified > 0 or shared_need,
+    )
 
 
-def _apply_online_demon(section, user):
-    """Fill Demon Split from Boomlings field 55 without altering Collection."""
-    if user is None:
+def _needs_online_demon(model) -> bool:
+    need_classic, need_plat = _needs_online_demon_modes(model)
+    return need_classic or need_plat
+
+
+def _apply_online_demon(
+    section,
+    user,
+    *,
+    apply_classic: bool = True,
+    apply_plat: bool = True,
+    classic_floor: int = 0,
+    plat_floor: int = 0,
+    guard_regression: bool = False,
+):
+    """Fill Demon Split from Boomlings field 55 without altering Collection.
+
+    When guard_regression is True, reject stale cloud-save totals that would
+    regress confirmed local counts or drop below GDDL Tier Split totals.
+    """
+    if user is None or (not apply_classic and not apply_plat):
         return section
     raw = getattr(user, "demons_breakdown", None)
     n = len(DEMON_DIFFICULTIES)
@@ -613,10 +658,23 @@ def _apply_online_demon(section, user):
     plat_counts = dict(zip(DEMON_DIFFICULTIES, raw[n : n * 2], strict=True))
     classic_total = sum(classic_counts.values())
     plat_total = sum(plat_counts.values())
-    return replace(
-        section,
-        visible=True,
-        classic=replace(
+
+    if guard_regression:
+        local_combined = section.classic.all + section.plat.all + section.unknown_mode_demons
+        if classic_total + plat_total < local_combined:
+            return section
+        c_floor = max(section.classic.all, classic_floor)
+        p_floor = max(section.plat.all, plat_floor)
+        use_classic = apply_classic and classic_total >= c_floor
+        use_plat = apply_plat and plat_total >= p_floor
+        if not use_classic and not use_plat:
+            return section
+    else:
+        use_classic = apply_classic
+        use_plat = apply_plat
+
+    new_classic = (
+        replace(
             section.classic,
             counts=classic_counts,
             unclassified=0,
@@ -625,8 +683,12 @@ def _apply_online_demon(section, user):
             deltas=None,
             unclassified_delta=None,
             all_delta=None,
-        ),
-        plat=replace(
+        )
+        if use_classic
+        else section.classic
+    )
+    new_plat = (
+        replace(
             section.plat,
             counts=plat_counts,
             unclassified=0,
@@ -635,10 +697,31 @@ def _apply_online_demon(section, user):
             deltas=None,
             unclassified_delta=None,
             all_delta=None,
-        ),
-        unknown_mode_demons=0,
-        weekly=_entry_count("weekly", raw[n * 2]),
-        gauntlet=_entry_count("gauntlet", raw[n * 2 + 1]),
+        )
+        if use_plat
+        else section.plat
+    )
+    unknown_mode = 0 if (use_classic and use_plat) else section.unknown_mode_demons
+    online_weekly = raw[n * 2]
+    online_gauntlet = raw[n * 2 + 1]
+    weekly = (
+        _entry_count("weekly", online_weekly)
+        if (not guard_regression or not section.weekly.verifiable or online_weekly >= (section.weekly.count or 0))
+        else section.weekly
+    )
+    gauntlet = (
+        _entry_count("gauntlet", online_gauntlet)
+        if (not guard_regression or not section.gauntlet.verifiable or online_gauntlet >= (section.gauntlet.count or 0))
+        else section.gauntlet
+    )
+    return replace(
+        section,
+        visible=True,
+        classic=new_classic,
+        plat=new_plat,
+        unknown_mode_demons=unknown_mode,
+        weekly=weekly,
+        gauntlet=gauntlet,
         delta_status="unavailable",
         delta_visible=False,
         delta_reason=None,
@@ -721,23 +804,8 @@ async def _avatar(header):
 
 
 def _fetch_online_target(query: str):
-    """Fetch a public GD user profile when no local or synced archive matches."""
-    blocked_error: gdapi.GDAPIBlocked | None = None
-    if query.isascii() and query.isdigit():
-        account_id = _positive_int(int(query))
-        if account_id:
-            try:
-                user = gdapi.get_user_info(account_id)
-                if user and (not user.account_id or user.account_id == account_id):
-                    return user
-            except gdapi.GDAPIBlocked as exc:
-                blocked_error = exc
-    user = gdapi.get_user_by_name(query)
-    if user is not None:
-        return user
-    if blocked_error is not None:
-        raise blocked_error
-    return None
+    """Fetch a public GD user profile by username when no archive matches."""
+    return gdapi.get_user_by_name(query)
 
 
 def _build_online_model(user):
@@ -851,7 +919,7 @@ async def generate(
                 if loaded is None:
                     return "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入。"
 
-            target_owner, selection, device, model = loaded
+            target_owner, selection, version, model = loaded
             entries = [
                 entry
                 for section in (model.top.classic, model.top.plat)
@@ -859,13 +927,9 @@ async def generate(
                 for entry in section.entries
                 if entry.namespace == "online"
             ]
-            need_online = (
-                not _has_complete_icons(model.header.icons)
-                or _needs_online_stats(model.header)
-                or _needs_online_demon(model)
-                or _needs_online_non_demon(model.non_demon_split)
-            )
-            if need_online:
+            # Always fetch online user for non-guest profiles to populate header
+            # extended fields (rank, followers, CP, mod level) alongside covers.
+            if _should_fetch_online(model.header):
                 images, user = await asyncio.gather(
                     b50.covers(entries), _fetch_online_user(model.header)
                 )
@@ -874,8 +938,16 @@ async def generate(
                 user = None
             header = _apply_online_header(model.header, user)
             demon_split = model.demon_split
-            if _needs_online_demon(model):
-                demon_split = _apply_online_demon(demon_split, user)
+            need_classic, need_plat = _needs_online_demon_modes(model)
+            if need_classic or need_plat:
+                demon_split = _apply_online_demon(
+                    demon_split,
+                    user,
+                    apply_classic=need_classic,
+                    apply_plat=need_plat,
+                    classic_floor=model.gddl_tier_split.tiered_total,
+                    guard_regression=True,
+                )
             non_demon_split = model.non_demon_split
             if _needs_online_non_demon(non_demon_split):
                 non_demon_split = _apply_online_non_demon(non_demon_split, user)
@@ -886,7 +958,7 @@ async def generate(
                 non_demon_split=non_demon_split,
             )
             image = await asyncio.to_thread(profile_render.render, model, images)
-            if not await asyncio.to_thread(_unchanged, target_owner, selection, device):
+            if not await asyncio.to_thread(_unchanged, target_owner, selection, version):
                 return "当前档案已切换，请重新发送 *gdprofile。"
             return image
         except remote.ServiceError as exc:

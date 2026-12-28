@@ -52,9 +52,12 @@ def normalize_icons(icons):
 
 def service_summary(view, expected_profile):
     _check_view(view, expected_profile)
-    result = {k: view[k] for k in ("username", "stats", "icons", "manualHardest")}
-    result["icons"] = normalize_icons(result["icons"])
-    return result
+    return {
+        "username": view["username"],
+        "stats": view["stats"],
+        "icons": normalize_icons(view["icons"]),
+        "manualHardest": view.get("manualHardest"),
+    }
 
 
 def _status(completed, percent):
@@ -147,7 +150,7 @@ def from_query(view, expected_profile):
         "icons": normalize_icons(display.get("icons", {})),
         "unresolved_slots": current.get("unresolvedSlots", []),
         "excluded": view["excluded"],
-        "manual_hardest": view["manualHardest"],
+        "manual_hardest": view.get("manualHardest"),
     }
 
 
@@ -175,8 +178,12 @@ def apply_changes(view, patch):
     result = view.copy()
     if "display" in patch:
         result["display"] = patch["display"]
-    for key in ("cursor", "username", "devices", "manualHardest", "excluded"):
+    for key in ("cursor", "username", "devices", "excluded"):
         result[key] = patch[key]
+    if "manualHardest" in patch:
+        result["manualHardest"] = patch["manualHardest"]
+    else:
+        result.setdefault("manualHardest", None)
     for key in ("current", "disk"):
         result[key] = _patch_snapshot(view[key], patch[key])
     result["history"] = view["history"] | patch["history"]

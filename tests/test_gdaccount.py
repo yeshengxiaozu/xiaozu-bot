@@ -96,6 +96,9 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
         "<k>GS_value</k><d><k>5</k><s>2</s><k>6</k><s>50</s><k>28</k><s>20</s>"
         "<k>8</k><s>0</s><k>12</k><s>0</s><k>13</k><s>0</s></d>"
         "<k>GS_completed</k><d></d>"
+        "<k>GS_3</k><d><k>1001_1</k><s>1</s><k>1001_2</k><s>1</s><k>1005_1_100001</k><s>1</s></d>"
+        "<k>GS_4</k><d><k>1001_2</k><s>1</s><k>1001_3</k><s>1</s><k>1006_1_g</k><s>1</s></d>"
+        "<k>GS_8</k><d><k>unique_14_1</k><s>1</s><k>unique_14_3</k><s>1</s></d>"
         "<k>GLM_01</k><d>"
         + row(14, 10, 100, "<k>k26</k><i>14</i>")
         + "</d>"
@@ -118,21 +121,30 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     parsed = save.parse(raw)
     levels = parsed["levels"]
 
-    # Official level keeps its stars (>10) and leaves missing length as None.
+    # Official level keeps its stars (>10), secret coins (GS_8), and missing length as None.
     assert levels["official:14"]["stars"] == 14
     assert levels["official:14"]["length"] is None
+    assert levels["official:14"]["coins"] == 2
+    assert levels["official:14"]["verified_coins"] == 2
     assert levels["official:14"]["sources"]["normal"]["stars"] == 14
     assert levels["official:14"]["sources"]["normal"]["length"] is None
+    assert levels["official:14"]["sources"]["normal"]["coins"] == 2
 
-    # Explicit zeroes (unrated / Tiny) are preserved as 0, never None.
+    # Explicit zeroes (unrated / Tiny) are preserved as 0; overlapping GS_3/GS_4 coin slots deduplicate.
     assert levels["online:1001"]["stars"] == 0
     assert levels["online:1001"]["length"] == 0
+    assert levels["online:1001"]["coins"] == 3
+    assert levels["online:1001"]["verified_coins"] == 2
     assert levels["online:1001"]["sources"]["normal"]["stars"] == 0
     assert levels["online:1001"]["sources"]["normal"]["length"] == 0
+    assert levels["online:1001"]["sources"]["normal"]["coins"] == 3
+    assert levels["online:1001"]["sources"]["normal"]["verified_coins"] == 2
 
-    # Platformer Demon stores stars=10 and length=5.
+    # Platformer Demon stores stars=10 and length=5, with 0 coins when absent.
     assert levels["online:1002"]["stars"] == 10
     assert levels["online:1002"]["length"] == 5
+    assert levels["online:1002"]["coins"] == 0
+    assert levels["online:1002"]["verified_coins"] == 0
 
     # Out-of-range or malformed values normalize to None.
     assert levels["online:1003"]["stars"] is None
@@ -141,13 +153,19 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     assert levels["online:1004"]["length"] is None
 
     # Missing normal metadata falls back to other sources at level summary,
-    # while keeping normal source values as None.
+    # while keeping normal source values as None; timely/gauntlet coins map to their sources.
     assert levels["online:1005"]["sources"]["normal"]["stars"] is None
     assert levels["online:1005"]["sources"]["normal"]["length"] is None
+    assert levels["online:1005"]["sources"]["normal"]["coins"] == 0
     assert levels["online:1005"]["sources"]["weekly:100001"]["stars"] == 10
     assert levels["online:1005"]["sources"]["weekly:100001"]["length"] == 4
+    assert levels["online:1005"]["sources"]["weekly:100001"]["coins"] == 1
+    assert levels["online:1005"]["coins"] == 1
+    assert levels["online:1005"]["verified_coins"] == 0
     assert levels["online:1005"]["stars"] == 10
     assert levels["online:1005"]["length"] == 4
+    assert levels["online:1006"]["sources"]["gauntlet"]["verified_coins"] == 1
+    assert levels["online:1006"]["verified_coins"] == 1
 
     # Conflicting sources keep per-source metadata intact; summary prefers normal.
     assert levels["online:1006"]["stars"] == 10
@@ -367,9 +385,16 @@ def test_random(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def replies(monkeypatch):
+def replies(monkeypatch, tmp_path):
     from unittest.mock import AsyncMock
 
+    from xiaozu_bot.plugins.gdaccount import config_store
+
+    monkeypatch.setattr(
+        config_store,
+        "prefs_store",
+        config_store.PreferenceStore(tmp_path / "profile_prefs.json"),
+    )
     for matcher in (
         ga.gdimport,
         ga.gdaccinfo,
@@ -378,7 +403,9 @@ def replies(monkeypatch):
         ga.gdprofiles,
         ga.gduse,
         ga.gdunlink,
+        ga.gdconfig,
         ga.account_reply,
+        ga.config_reply,
     ):
         monkeypatch.setattr(matcher, "finish", AsyncMock())
 
@@ -638,6 +665,7 @@ def test_unavailable_plugin(monkeypatch):
         (ga.gdprofiles, ga.handle_gdprofiles),
         (ga.gduse, ga.handle_gduse),
         (ga.gdunlink, ga.handle_gdunlink),
+        (ga.gdconfig, ga.handle_gdconfig),
     ],
 )
 async def test_group_account_command_only_sends_hint(monkeypatch, matcher, handler):
@@ -666,7 +694,9 @@ async def test_command_routing_and_session_replies(monkeypatch, tmp_path):
                 ga.gdprofiles,
                 ga.gduse,
                 ga.gdunlink,
+                ga.gdconfig,
                 ga.account_reply,
+                ga.config_reply,
             )
             if await m.check_rule(bot, ev, data)
         ]
@@ -676,6 +706,9 @@ async def test_command_routing_and_session_replies(monkeypatch, tmp_path):
             assert await matches(f"*{name}{suffix}") == [ga.gdpair]
         assert await matches(f"*{name}extra") == []
     assert await matches("*gdprofiles") == [ga.gdprofiles]
+    assert await matches("*gdconfig") == [ga.gdconfig]
+    assert await matches("*gdconfig mode both") == [ga.gdconfig]
+    assert await matches("*gdconfigextra") == []
     assert await matches("*gduse") == [ga.gduse]
     assert await matches("*gdunlink") == [ga.gdunlink]
     assert await matches("*gdimport") == [ga.gdimport]

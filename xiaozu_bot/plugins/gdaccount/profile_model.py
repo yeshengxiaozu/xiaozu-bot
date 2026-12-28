@@ -79,11 +79,14 @@ EXPECTED_ACTIVITY_WINDOW = "rolling168h"
 MODE_SHARE_THRESHOLD_PCT = 20
 MODE_COMPLETION_THRESHOLD_PCT = 50
 COLLECTION_THRESHOLD_PCT = 30
+COLLECTION_MAX_UNCLASSIFIED_PCT = 20
 COMPACT_DEMON_TOTAL_LIMIT = 5
 NON_DEMON_DELTA_MIN_TOTAL = 25
 TOP_LIMIT = 5
 TIER_ROWS_PER_COL = 5
 DEFAULT_MAX_GDDL_TIER = 39
+DEFAULT_DISPLAY_MODE = "auto"
+VALID_DISPLAY_MODES: frozenset[str] = frozenset({"auto", "classic", "plat", "both"})
 
 # Manually curated Platformer 2P IDs. Plat defaults to not 2P: GDDL 2P sidecar
 # membership and derived "(2P)" variants share IDs with solo plat entries.
@@ -408,6 +411,7 @@ class NormalizedSource:
     attempts: int | None
     stars: int | None
     length: int | None
+    demon_difficulty: str | None = None
 
 
 @dataclass(frozen=True)
@@ -425,6 +429,7 @@ class NormalizedLevel:
     stars_conflict: bool
     length_conflict: bool
     mode_conflict: bool
+    demon_difficulty: str | None = None
 
 
 @dataclass(frozen=True)
@@ -517,6 +522,15 @@ class ModeTopSection:
 
 
 @dataclass(frozen=True)
+class DisplayPreferences:
+    """Bot-local *gdprofile Top/Hardest display settings for one archive."""
+
+    mode: str = DEFAULT_DISPLAY_MODE
+    classic_hardest: str | None = None
+    plat_hardest: str | None = None
+
+
+@dataclass(frozen=True)
 class TopOverviewSection:
     layout: str  # "dual" | "classic_only" | "plat_only" | "undetermined"
     compact: bool
@@ -524,7 +538,9 @@ class TopOverviewSection:
     plat: ModeTopSection
     classic_demons: int
     plat_demons: int
+    display_mode: str = DEFAULT_DISPLAY_MODE
     manual_hardest_ignored_reason: str | None = None
+    excluded_manual_hardest: tuple[tuple[str, str], ...] = ()
     provisional_policies: tuple[str, ...] = PROVISIONAL_RANKING_POLICIES
 
 
@@ -735,22 +751,47 @@ def _parse_source_key(source_key: str) -> tuple[str, int | None]:
     return source_key, None
 
 
+_DEMON_DIFF_CODE_MAP: dict[int, str] = {
+    0: "Hard",
+    3: "Easy",
+    4: "Medium",
+    5: "Insane",
+    6: "Extreme",
+}
+
+
+def _normalize_demon_difficulty(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return _DEMON_DIFF_CODE_MAP.get(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text in _DEMON_DIFFICULTY_SET:
+            return text
+        if text.isascii() and text.isdigit():
+            return _DEMON_DIFF_CODE_MAP.get(int(text))
+    return None
+
+
 def _merge_source_metadata(
     sources: Mapping[str, NormalizedSource],
-) -> tuple[int | None, int | None, bool, bool, bool]:
-    """Merge stars and length across sources: normal first, detect conflicts."""
+) -> tuple[int | None, int | None, bool, bool, bool, str | None]:
+    """Merge stars, length, and optional save demon difficulty: normal first."""
     ordered = sorted(sources.values(), key=lambda s: (s.source_key != "normal", s.source_key))
     stars_values = [s.stars for s in ordered if s.stars is not None]
     length_values = [s.length for s in ordered if s.length is not None]
+    demon_diffs = [s.demon_difficulty for s in ordered if s.demon_difficulty is not None]
 
     stars = stars_values[0] if stars_values else None
     length = length_values[0] if length_values else None
+    demon_difficulty = demon_diffs[0] if demon_diffs else None
 
     stars_conflict = len(set(stars_values)) > 1
     length_conflict = len(set(length_values)) > 1
     distinct_modes = {"plat" if v == 5 else "classic" for v in length_values}
     mode_conflict = len(distinct_modes) > 1
-    return stars, length, stars_conflict, length_conflict, mode_conflict
+    return stars, length, stars_conflict, length_conflict, mode_conflict, demon_difficulty
 
 
 def normalize_service_query(
@@ -800,6 +841,15 @@ def normalize_service_query(
                 ),
                 None,
             )
+            demon_diff = next(
+                (
+                    val
+                    for container in (history, live, disk)
+                    for key in ("demonDifficulty", "demon_difficulty")
+                    if (val := _normalize_demon_difficulty(container.get(key))) is not None
+                ),
+                None,
+            )
             normalized_sources[source_key] = NormalizedSource(
                 source_key=source_key,
                 origin=origin,
@@ -814,9 +864,10 @@ def normalize_service_query(
                 attempts=_non_negative_int(row.get("attempts")),
                 stars=stars,
                 length=length,
+                demon_difficulty=demon_diff,
             )
 
-        stars, length, stars_conflict, length_conflict, mode_conflict = (
+        stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
             _merge_source_metadata(normalized_sources)
         )
         levels[original_key] = NormalizedLevel(
@@ -837,6 +888,7 @@ def normalize_service_query(
             stars_conflict=stars_conflict,
             length_conflict=length_conflict,
             mode_conflict=mode_conflict,
+            demon_difficulty=demon_diff,
         )
 
     raw_stats = read_view.get("stats") or {}
@@ -889,6 +941,7 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
             origin, slot = _parse_source_key(source_key)
             stars = _extract_int_field(row.get("stars"), minimum=0, maximum=255)
             length = _extract_int_field(row.get("length"), minimum=0, maximum=5)
+            demon_diff = _normalize_demon_difficulty(row.get("demon_difficulty"))
             normalized_sources[source_key] = NormalizedSource(
                 source_key=source_key,
                 origin=origin,
@@ -903,11 +956,14 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
                 attempts=_non_negative_int(row.get("attempts")),
                 stars=stars,
                 length=length,
+                demon_difficulty=demon_diff,
             )
 
-        stars, length, stars_conflict, length_conflict, mode_conflict = (
+        stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
             _merge_source_metadata(normalized_sources)
         )
+        if demon_diff is None:
+            demon_diff = _normalize_demon_difficulty(rec.get("demon_difficulty"))
         levels[original_key] = NormalizedLevel(
             original_key=original_key,
             namespace=namespace,
@@ -926,6 +982,7 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
             stars_conflict=stars_conflict,
             length_conflict=length_conflict,
             mode_conflict=mode_conflict,
+            demon_difficulty=demon_diff,
         )
 
     stats = {
@@ -983,9 +1040,13 @@ def _infer_mode_without_length(
 
 
 def _resolve_demon_difficulty(
-    level_id: int, mode: str, catalog: CatalogSnapshot
+    level_id: int,
+    mode: str,
+    catalog: CatalogSnapshot,
+    *,
+    save_fallback: str | None = None,
 ) -> str | None:
-    """Resolve Demon sub-difficulty from local snapshots (GDDL first)."""
+    """Resolve Demon sub-difficulty: trusted online charts first, save only fills gaps."""
     gddl_row = catalog.gddl.get(level_id)
     if gddl_row is not None and gddl_row.difficulty in _DEMON_DIFFICULTY_SET:
         return gddl_row.difficulty
@@ -995,6 +1056,8 @@ def _resolve_demon_difficulty(
         return "Extreme"
     if mode == "plat" and level_id in catalog.arepl:
         return "Extreme"
+    if save_fallback in _DEMON_DIFFICULTY_SET:
+        return save_fallback
     return None
 
 
@@ -1007,6 +1070,7 @@ def classify_level(
     stars_conflict: bool,
     mode_conflict: bool,
     catalog: CatalogSnapshot,
+    save_demon_difficulty: str | None = None,
 ) -> ClassifiedLevel:
     """Classify one deduplicated level using current metadata and local snapshots."""
     if namespace == "official":
@@ -1089,7 +1153,9 @@ def classify_level(
                 conflict_reasons=tuple(conflicts),
             )
         if stars == 10:
-            demon_diff = _resolve_demon_difficulty(level_id, mode, catalog)
+            demon_diff = _resolve_demon_difficulty(
+                level_id, mode, catalog, save_fallback=save_demon_difficulty
+            )
             return ClassifiedLevel(
                 namespace=namespace,
                 level_id=level_id,
@@ -1128,7 +1194,9 @@ def classify_level(
         or (plat_row is not None and plat_row.pemonlist is not None)
     )
     if confirmed_rated_demon:
-        demon_diff = _resolve_demon_difficulty(level_id, mode, catalog)
+        demon_diff = _resolve_demon_difficulty(
+            level_id, mode, catalog, save_fallback=save_demon_difficulty
+        )
         return ClassifiedLevel(
             namespace=namespace,
             level_id=level_id,
@@ -1514,11 +1582,29 @@ def _evaluate_mode_expansion(
     mode_denominator: int | None,
     has_candidates: bool,
     has_manual: bool,
+    display_mode: str = DEFAULT_DISPLAY_MODE,
 ) -> tuple[bool, str | None, str | None, float | None]:
     completion_ratio: float | None = None
     reliable_denom = mode_denominator is not None and mode_denominator > 0 and count <= mode_denominator
     if reliable_denom and mode_denominator is not None:
         completion_ratio = count / mode_denominator
+
+    if display_mode == "classic":
+        if mode != "classic":
+            return False, None, "display_mode_classic", completion_ratio
+        if not has_candidates:
+            return False, None, "no_candidates", completion_ratio
+        return True, "display_mode_classic", None, completion_ratio
+    if display_mode == "plat":
+        if mode != "plat":
+            return False, None, "display_mode_plat", completion_ratio
+        if not has_candidates:
+            return False, None, "no_candidates", completion_ratio
+        return True, "display_mode_plat", None, completion_ratio
+    if display_mode == "both":
+        if not has_candidates:
+            return False, None, "no_candidates", completion_ratio
+        return True, "display_mode_both", None, completion_ratio
 
     if not has_candidates:
         return False, None, "no_candidates", completion_ratio
@@ -1793,6 +1879,7 @@ def build_profile_model(
     denominators: DemonDenominators | None = None,
     activity_view: Mapping[str, Any] | None = None,
     activity_degraded_reason: str | None = None,
+    preferences: DisplayPreferences | None = None,
 ) -> ProfileViewModel:
     """Compute the complete *gdprofile view model from offline inputs."""
     classified_levels: dict[str, ClassifiedLevel] = {}
@@ -1805,6 +1892,7 @@ def build_profile_model(
             stars_conflict=level.stars_conflict,
             mode_conflict=level.mode_conflict,
             catalog=catalog,
+            save_demon_difficulty=level.demon_difficulty,
         )
 
     demon_counts = {
@@ -1868,22 +1956,46 @@ def build_profile_model(
             else:
                 unknown_mode_non_demons += 1
 
-    # Manual Hardest validation (must be an effective clear; affects its own mode only).
+    # Bot-local display preferences only; never import or fall back to remote manualHardest.
+    prefs = preferences if preferences is not None else DisplayPreferences()
+    display_mode = (
+        prefs.mode if prefs.mode in VALID_DISPLAY_MODES else DEFAULT_DISPLAY_MODE
+    )
     manual_classic: TopEntry | None = None
     manual_plat: TopEntry | None = None
     manual_ignored_reason: str | None = None
-    if account.manual_hardest:
-        m_level = account.levels.get(account.manual_hardest)
-        if m_level is None or not m_level.completed or m_level.excluded:
-            manual_ignored_reason = "not_effectively_completed"
+    excluded_manual: list[tuple[str, str]] = []
+    for side, pinned_key in (
+        ("classic", prefs.classic_hardest),
+        ("plat", prefs.plat_hardest),
+    ):
+        if not pinned_key:
+            continue
+        if parse_original_key(pinned_key) is None:
+            manual_ignored_reason = manual_ignored_reason or "invalid_key"
+            continue
+        m_level = account.levels.get(pinned_key)
+        if pinned_key in account.excluded or (m_level is not None and m_level.excluded):
+            excluded_manual.append((side, pinned_key))
+            manual_ignored_reason = manual_ignored_reason or "excluded"
+            continue
+        if m_level is None or not m_level.completed:
+            manual_ignored_reason = manual_ignored_reason or "not_effectively_completed"
+            continue
+        m_class = classified_levels[pinned_key]
+        if m_class.mode != side:
+            reason = (
+                "unknown_mode"
+                if m_class.mode not in ("classic", "plat")
+                else "mode_mismatch"
+            )
+            manual_ignored_reason = manual_ignored_reason or reason
+            continue
+        entry = _manual_hardest_entry(m_level, m_class, side, catalog)
+        if side == "classic":
+            manual_classic = entry
         else:
-            m_class = classified_levels[account.manual_hardest]
-            if m_class.mode == "classic":
-                manual_classic = _manual_hardest_entry(m_level, m_class, "classic", catalog)
-            elif m_class.mode == "plat":
-                manual_plat = _manual_hardest_entry(m_level, m_class, "plat", catalog)
-            else:
-                manual_ignored_reason = "unknown_mode"
+            manual_plat = entry
 
     # Top 5 ranking & mode expansion.
     classic_ranked, classic_unranked = rank_classic_candidates(classic_demons, catalog)
@@ -1909,6 +2021,7 @@ def build_profile_model(
         classic_denom_total,
         bool(classic_entries),
         classic_manual_applied,
+        display_mode=display_mode,
     )
     plat_vis, plat_exp, plat_hid, plat_ratio = _evaluate_mode_expansion(
         "plat",
@@ -1917,6 +2030,7 @@ def build_profile_model(
         plat_denom_total,
         bool(plat_entries),
         plat_manual_applied,
+        display_mode=display_mode,
     )
 
     visible_entry_count = len(classic_entries if classic_vis else ()) + len(
@@ -1967,7 +2081,9 @@ def build_profile_model(
         ),
         classic_demons=c_count,
         plat_demons=p_count,
+        display_mode=display_mode,
         manual_hardest_ignored_reason=manual_ignored_reason,
+        excluded_manual_hardest=tuple(excluded_manual),
     )
 
     # Activity depends on the static classification types above.
@@ -2138,19 +2254,26 @@ def build_profile_model(
     )
 
     # GDDL Tier Split & Collection.
+    # Relax single-clear veto: display confirmed floor counts when unclassified
+    # share stays within the upper bound; block only when a mode's missing share
+    # is too large to trust.
     gddl_tier_split = _build_gddl_tier_split(classic_demons)
-    incomplete_modes = {mode for mode, count in demon_unclassified.items() if count}
-    for key, level in account.levels.items():
-        if not level.completed or level.excluded:
-            continue
-        item = classified_levels[key]
-        if item.category in ("unknown", "conflict") or (
-            item.category == "demon" and item.mode == "unknown"
+    incomplete_modes: set[str] = set()
+    for mode, mode_all in (("classic", c_demon_all), ("plat", p_demon_all)):
+        unclassified = demon_unclassified[mode]
+        if (
+            unclassified > 0
+            and mode_all > 0
+            and 100 * unclassified > COLLECTION_MAX_UNCLASSIFIED_PCT * mode_all
         ):
-            if item.mode == "unknown":
-                incomplete_modes.update(("classic", "plat"))
-                break
-            incomplete_modes.add(item.mode)
+            incomplete_modes.add(mode)
+    total_with_unknown_mode = c_demon_all + p_demon_all + unknown_mode_demons
+    if (
+        unknown_mode_demons > 0
+        and total_with_unknown_mode > 0
+        and 100 * unknown_mode_demons > COLLECTION_MAX_UNCLASSIFIED_PCT * total_with_unknown_mode
+    ):
+        incomplete_modes.update(("classic", "plat"))
     collection = _build_collection(
         demon_counts, denominators, gddl_available=catalog.gddl_available,
         incomplete_modes=incomplete_modes,

@@ -1,7 +1,9 @@
-"""Five-column GD best sheet."""
+"""Five-column GD best sheet inspired by maimai DX B50."""
 
 from functools import lru_cache
 from io import BytesIO
+from math import ceil
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -10,27 +12,48 @@ from ..gdlevelsearch.render.icons import FORMS
 from ..gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
 from . import read_model
 
-W, H = 1600, 1710
-INK = "#322963"
-PINK = "#df416e"
-BLUE = "#4056ce"
+W = 1600
+INK = "#2a2356"
+PINK = "#de3d6b"
+BLUE = "#3f57d1"
+# Deepened arcade tones so white card text stays legible across every tier.
 COLORS = {
-    "Easy": "#1edc4e",
-    "Medium": "#facb22",
-    "Hard": "#3235fc",
-    "Insane": "#7d1ce4",
-    "Extreme": "#E01A42",
+    "Easy": "#1a9c49",
+    "Medium": "#d47a00",
+    "Hard": "#2e4fd8",
+    "Insane": "#8229d4",
+    "Extreme": "#cf1f48",
 }
 
+HEADER_TOP = 16
+HEADER_H = 168
+SECTION_GAP = 22
+PILL_H = 46
+PILL_GAP = 12
+CARD_W, CARD_H = 300, 128
+ROW_STEP = 138
+EMPTY_H = 76
+FOOTER_GAP = 18
+FOOTER_H = 36
+BOTTOM_PAD = 16
 
-@lru_cache(maxsize=24)
-def font(size, display=False):
+
+@lru_cache(maxsize=32)
+def font(size, display=False, cjk=False):
+    if cjk:
+        for path in (
+            "C:/Windows/Fonts/msyh.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ):
+            if Path(path).is_file():
+                return ImageFont.truetype(path, size)
     return ImageFont.truetype(
         str(RES_DIR / ("PUSAB.TTF" if display else "ARIAL.TTF")), size
     )
 
 
-@lru_cache(maxsize=12)
+@lru_cache(maxsize=16)
 def face(difficulty, size):
     index = DEMON_DIFFICULTY.get(difficulty, 0)
     with Image.open(RES_DIR / "diffIcon" / f"diffIcon_1{index}.png") as src:
@@ -39,14 +62,60 @@ def face(difficulty, size):
         )
 
 
-def backdrop():
+@lru_cache(maxsize=8)
+def _local_icon(name: str, size: int):
+    path = Path(__file__).parent / "resources" / name
+    with Image.open(path) as src:
+        img = src.convert("RGBA")
+    bbox = img.getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    return ImageOps.contain(img, (size, size), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=4)
+def _moon_icon(size: int):
+    with Image.open(RES_DIR / "moon.png") as src:
+        img = src.convert("RGBA")
+    bbox = img.getbbox()
+    if bbox:
+        img = img.crop(bbox)
+    return ImageOps.contain(img, (size, size), Image.Resampling.LANCZOS)
+
+
+def _section_content_height(count: int) -> int:
+    if count <= 0:
+        return EMPTY_H
+    rows = ceil(count / 5)
+    return rows * CARD_H + (rows - 1) * (ROW_STEP - CARD_H)
+
+
+def compute_height(old_count: int, new_count: int) -> int:
+    b35_h = PILL_H + PILL_GAP + _section_content_height(old_count)
+    b15_h = PILL_H + PILL_GAP + _section_content_height(new_count)
+    return (
+        HEADER_TOP
+        + HEADER_H
+        + 18
+        + b35_h
+        + SECTION_GAP
+        + b15_h
+        + FOOTER_GAP
+        + FOOTER_H
+        + BOTTOM_PAD
+    )
+
+
+def backdrop(height: int):
     ramp = Image.new("RGB", (1, 4))
-    ramp.putdata([(146, 149, 255), (147, 220, 255), (167, 252, 223), (255, 219, 238)])
-    canvas = ramp.resize((W, H), Image.Resampling.BILINEAR)
+    ramp.putdata(
+        [(142, 154, 255), (147, 218, 255), (170, 248, 224), (255, 218, 238)]
+    )
+    canvas = ramp.resize((W, height), Image.Resampling.BILINEAR)
     draw = ImageDraw.Draw(canvas, "RGBA")
-    for y in range(0, H, 24):
+    for y in range(0, height, 24):
         for x in range(y % 48, W, 48):
-            draw.polygon([(x - 3, y), (x, y - 3), (x + 3, y), (x, y + 3)], "#ffffff65")
+            draw.polygon([(x - 3, y), (x, y - 3), (x + 3, y), (x, y + 3)], "#ffffff58")
     for x in (0, W):
         for r, color in zip(
             (296, 264, 232, 200),
@@ -61,11 +130,16 @@ def cover(canvas, x, y, difficulty, data):
     if data:
         try:
             with Image.open(BytesIO(data)) as src:
-                canvas.paste(ImageOps.fit(src.convert("RGB"), (92, 92)), (x, y))
+                thumb = ImageOps.fit(
+                    src.convert("RGB"), (92, 92), Image.Resampling.LANCZOS
+                )
+            mask = Image.new("L", (92, 92))
+            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 91, 91), 8, 255)
+            canvas.paste(thumb, (x, y), mask)
             return
         except (OSError, ValueError):
             pass
-    icon = face(difficulty, 84)
+    icon = face(difficulty, 82)
     canvas.paste(icon, (x + 46 - icon.width // 2, y + 46 - icon.height // 2), icon)
 
 
@@ -78,34 +152,37 @@ def title(name):
     return name + "..."
 
 
+def _shadow_text(draw, xy, text, fill, fnt, anchor="lm", stroke_width=0):
+    draw.text(
+        (xy[0], xy[1] + 1),
+        text,
+        "#120e2866",
+        fnt,
+        anchor=anchor,
+        stroke_width=stroke_width,
+    )
+    draw.text(xy, text, fill, fnt, anchor=anchor, stroke_width=stroke_width)
+
+
 def card(canvas, draw, x, y, rank, entry, images):
-    box = (x, y, x + 300, y + 128)
-    if entry is None:
-        draw.rounded_rectangle(box, 14, "#ffffff70", "#ffffffab", 2)
-        draw.text(
-            (x + 150, y + 64), f"#{rank:02}", "#8889b4", font(24, True), anchor="mm"
-        )
-        return
+    box = (x, y, x + CARD_W, y + CARD_H)
     color = COLORS.get(entry.difficulty, BLUE)
-    draw.rounded_rectangle(box, 14, "white")
+    # Soft card drop shadow so white frames separate cleanly from the pastel sky.
+    draw.rounded_rectangle((x, y + 4, x + CARD_W, y + CARD_H + 4), 14, "#241d4e30")
+    draw.rounded_rectangle(box, 14, "#ffffff")
     draw.rounded_rectangle((x + 3, y + 3, x + 297, y + 99), 11, color)
     draw.rectangle((x + 3, y + 84, x + 297, y + 99), color)
     cover(canvas, x + 6, y + 6, entry.difficulty, images.get(entry.level_id))
-    draw.text(
-        (x + 107, y + 18),
-        title(entry.name),
-        "white",
-        font(20),
-        anchor="lm",
-        stroke_width=0.4,
+    _shadow_text(
+        draw, (x + 107, y + 18), title(entry.name), "white", font(20), stroke_width=0.4
     )
-    draw.line((x + 107, y + 32, x + 290, y + 32), "#ffffff98", 2)
+    draw.line((x + 107, y + 32, x + 290, y + 32), "#ffffffa8", 2)
     value = f"#{entry.position}" if entry.position else f"T{entry.tier:.2f}"
-    draw.text((x + 107, y + 55), value, "white", font(31, True), anchor="lm")
+    _shadow_text(draw, (x + 107, y + 55), value, "white", font(31, True))
     source = "AREDL" if entry.position else "GDDL"
     if entry.difficulty == "Extreme" and not entry.position:
         source += "  /  AREDL --"
-    draw.text((x + 108, y + 85), source, "white", font(16), anchor="lm")
+    _shadow_text(draw, (x + 108, y + 85), source, "white", font(16))
     draw.text((x + 10, y + 114), f"#{rank:02}", color, font(17, True), anchor="lm")
     draw.text((x + 63, y + 114), f"ID {entry.level_id}", INK, font(16), anchor="lm")
     draw.text(
@@ -116,57 +193,77 @@ def card(canvas, draw, x, y, rank, entry, images):
 
 
 def player_bar(canvas, draw, player):
-    draw.rounded_rectangle((194, 12, W - 194, 164), 28, "#fffcfd", "#f8d1e1", 4)
+    """Maimai-style nameplate matched to the arcade backdrop and section pills."""
+    left, top, right, bottom = 160, HEADER_TOP, W - 160, HEADER_TOP + HEADER_H
+    draw.rounded_rectangle((left, top + 6, right, bottom + 6), 26, "#2c347a38")
+    draw.rounded_rectangle((left, top, right, bottom), 26, "#f7faffeb", "#566fe3", 4)
+    draw.rounded_rectangle(
+        (left + 5, top + 5, right - 5, bottom - 5), 22, None, "#ffffffcc", 2
+    )
+
     stats = player.get("stats") or {}
     icons = read_model.normalize_icons(player.get("icons") or {})
-    ink = "#201b23"
-    x = W - 222
-    for key in ("demons", "moons", "stars"):
-        if key == "stars":
-            points = [
-                (0, -21),
-                (6, -8),
-                (21, -6),
-                (10, 4),
-                (13, 19),
-                (0, 12),
-                (-13, 19),
-                (-10, 4),
-                (-21, -6),
-                (-6, -8),
-            ]
-            draw.polygon(
-                [(x - 19 + dx, 53 + dy) for dx, dy in points], "#ffdf55", "#b36a30", 2
-            )
-        else:
-            if key == "moons":
-                with Image.open(RES_DIR / "moon.png") as moon:
-                    badge = moon.convert("RGBA").resize(
-                        (38, 38), Image.Resampling.LANCZOS
-                    )
-            else:
-                badge = face("Official", 66).crop((6, 10, 55, 45))
-            canvas.paste(
-                badge, (x - 19 - badge.width // 2, 53 - badge.height // 2), badge
-            )
-        number = str(stats[key]) if stats.get(key) is not None else "--"
-        draw.text((x - 48, 52), number, ink, font(32, True), anchor="rm")
-        x -= 78 + round(font(32, True).getlength(number))
-    name = player.get("username") or "GD PLAYER"
-    size = 44
-    while size > 16 and font(size, True).getlength(name) > x - 224:
-        size -= 2
-    draw.text(
-        (224, 52),
-        name,
-        "white",
-        font(size, True),
-        anchor="lm",
-        stroke_width=5,
-        stroke_fill=ink,
+    stat_specs = (
+        ("demons", "#ffe7ef", "#de4975", "#7a1738"),
+        ("moons", "#e6f5ff", "#449be3", "#184f86"),
+        ("stars", "#fff6d8", "#dfa124", "#754700"),
     )
+    pill_cy = top + 44
+    rx = right - 22
+    for key, fill, border, text_color in stat_specs:
+        number = str(stats[key]) if stats.get(key) is not None else "--"
+        num_font = font(28, True)
+        num_w = ceil(num_font.getlength(number))
+        pill_w = max(112, num_w + 68)
+        px0 = rx - pill_w
+        draw.rounded_rectangle(
+            (px0, pill_cy - 24, rx, pill_cy + 24), 16, fill, border, 2
+        )
+        if key == "stars":
+            badge = _local_icon("GJ_bigStar_noShadow_001.png", 34)
+        elif key == "moons":
+            badge = _moon_icon(34)
+        else:
+            badge = face("Official", 56).crop((5, 7, 48, 39))
+        canvas.paste(
+            badge,
+            (rx - 26 - badge.width // 2, pill_cy - badge.height // 2),
+            badge,
+        )
+        draw.text((rx - 52, pill_cy), number, text_color, num_font, anchor="rm")
+        rx = px0 - 12
+
+    # Username nameplate box on the left, matching maimai's white name strip.
+    name_left = left + 22
+    name_right = max(name_left + 160, rx - 4)
+    draw.rounded_rectangle(
+        (name_left, pill_cy - 26, name_right, pill_cy + 26), 16, "#ffffff", "#c5d2ff", 2
+    )
+    name = " ".join(str(player.get("username") or "GD PLAYER").split())
+    avail_w = name_right - name_left - 32
+    size = 38
+    is_cjk = any(ord(ch) > 255 for ch in name)
+    is_display = not is_cjk and name.isascii()
+    while size > 16 and font(size, is_display, is_cjk).getlength(name) > avail_w:
+        size -= 2
+    name_font = font(size, is_display, is_cjk)
+    if name_font.getlength(name) > avail_w:
+        while name and name_font.getlength(name + "...") > avail_w:
+            name = name[:-1]
+        name += "..."
+    draw.text((name_left + 18, pill_cy), name, INK, name_font, anchor="lm")
+
+    # Frosted vehicle tray across the lower half of the nameplate.
+    tray_top = top + 82
+    tray_bottom = bottom - 14
+    draw.rounded_rectangle(
+        (left + 22, tray_top, right - 22, tray_bottom), 16, "#edf3ff", "#d2dfff", 2
+    )
+    tray_cy = (tray_top + tray_bottom) // 2
+    tray_w = (right - 22) - (left + 22)
+    step = tray_w / len(FORMS)
     for i, form in enumerate(FORMS):
-        cx = 280 + 130 * i
+        cx = round(left + 22 + (i + 0.5) * step)
         if icons.get(form.key):
             try:
                 src = iconrender.get_icon_from_cols(
@@ -177,49 +274,74 @@ def player_bar(canvas, draw, player):
                     icons.get("glow"),
                     icons.get("glowColor"),
                 )
-                if src is None:
+                if src is None or not src.getbbox():
                     raise ValueError("Missing icon layers")
                 src = src.crop(src.getbbox())
-                img = ImageOps.contain(src, (104, 69), Image.Resampling.LANCZOS)
-                canvas.paste(img, (cx - img.width // 2, 119 - img.height // 2), img)
+                img = ImageOps.contain(src, (96, 58), Image.Resampling.LANCZOS)
+                canvas.paste(img, (cx - img.width // 2, tray_cy - img.height // 2), img)
                 continue
             except (KeyError, ValueError, TypeError, OSError, RuntimeError):
                 pass
-        draw.text((cx, 119), "--", "#aa99b3", font(22, True), anchor="mm")
+        draw.text((cx, tray_cy), "--", "#959ec2", font(20, True), anchor="mm")
 
 
 def render(old, new, unrated, images, player):
-    canvas = backdrop()
+    height = compute_height(len(old), len(new))
+    canvas = backdrop(height)
     draw = ImageDraw.Draw(canvas, "RGBA")
     player_bar(canvas, draw, player)
 
-    for y, group, limit, label, color in (
-        (178, old, 35, "PRE-2.2", BLUE),
-        (1196, new, 15, "2.2+", PINK),
+    y = HEADER_TOP + HEADER_H + 18
+    for group, limit, label, color in (
+        (old, 35, "PRE-2.2", BLUE),
+        (new, 15, "2.2+", PINK),
     ):
-        draw.rounded_rectangle((524, y, 1076, y + 44), 22, color, "white", 3)
+        draw.rounded_rectangle((524, y + 3, 1076, y + PILL_H + 3), 23, "#241d4e2a")
+        draw.rounded_rectangle((524, y, 1076, y + PILL_H), 23, color, "white", 3)
         draw.text(
-            (800, y + 22),
+            (800, y + PILL_H // 2),
             f"B{limit}   /   {label}     {len(group)} of {limit}",
             "white",
             font(22, True),
             anchor="mm",
         )
-        for i in range(limit):
-            card(
-                canvas,
-                draw,
-                22 + 314 * (i % 5),
-                y + 56 + 137 * (i // 5),
-                i + 1,
-                group[i] if i < len(group) else None,
-                images,
+        grid_y = y + PILL_H + PILL_GAP
+        if not group:
+            draw.rounded_rectangle(
+                (22, grid_y + 3, W - 22, grid_y + EMPTY_H + 3), 16, "#241d4e1f"
             )
+            draw.rounded_rectangle(
+                (22, grid_y, W - 22, grid_y + EMPTY_H), 16, "#ffffffc8", "#ffffff", 2
+            )
+            draw.text(
+                (800, grid_y + EMPTY_H // 2),
+                "暂无记录",
+                "#605c88",
+                font(26, cjk=True),
+                anchor="mm",
+            )
+        else:
+            for i, entry in enumerate(group):
+                card(
+                    canvas,
+                    draw,
+                    22 + 314 * (i % 5),
+                    grid_y + ROW_STEP * (i // 5),
+                    i + 1,
+                    entry,
+                    images,
+                )
+        y = grid_y + _section_content_height(len(group)) + SECTION_GAP
+
+    footer_y = y - SECTION_GAP + FOOTER_GAP
+    draw.rounded_rectangle(
+        (360, footer_y, W - 360, footer_y + FOOTER_H), 18, "#ffffffa8"
+    )
     draw.text(
-        (800, 1681),
+        (800, footer_y + FOOTER_H // 2),
         f"AREDL  /  GDDL     +     VERSION BY UPLOAD ID     +     UNRANKED SKIPPED   {unrated}",
         INK,
-        font(18),
+        font(17),
         anchor="mm",
     )
     buffer = BytesIO()

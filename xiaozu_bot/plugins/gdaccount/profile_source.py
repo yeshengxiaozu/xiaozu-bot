@@ -9,15 +9,22 @@ threads (for example via asyncio.to_thread).
 from __future__ import annotations
 
 import copy
+import gzip
 import hashlib
+import json
 import os
+import tempfile
 import threading
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
+from nonebot import logger
 
 from . import profile_model, read_model, remote
 from .state import store
@@ -25,7 +32,13 @@ from .state import store
 QUERY_TIMEOUT = 10.0
 ACTIVITY_TIMEOUT = 10.0
 SUMMARY_TIMEOUT = 3.0
-DEFAULT_CACHE_SIZE = 4
+DEFAULT_CACHE_SIZE = 8
+DEFAULT_DISK_CACHE_SIZE = 64
+DEFAULT_503_RETRY_WAIT = 1.0
+MIN_503_RETRY_WAIT = 0.5
+MAX_503_RETRY_WAIT = 4.0
+
+_sleep = time.sleep
 
 
 class ServiceAuthError(remote.ServiceError):
@@ -105,41 +118,160 @@ def service_request(
 
 
 class QueryViewCache:
-    """Bounded in-memory cache of raw /v1/bot/query views isolated by (env, owner, profile)."""
+    """Bounded RAM LRU + optional gzip disk cache isolated by (env, owner, profile)."""
 
-    def __init__(self, max_entries: int = DEFAULT_CACHE_SIZE) -> None:
+    def __init__(
+        self,
+        max_entries: int = DEFAULT_CACHE_SIZE,
+        *,
+        persist_dir: Path | None = None,
+        max_disk_entries: int = DEFAULT_DISK_CACHE_SIZE,
+    ) -> None:
         self._max_entries = max(1, max_entries)
+        self._persist_dir = Path(persist_dir) if persist_dir is not None else None
+        self._max_disk_entries = max(1, max_disk_entries)
         self._entries: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
         self._lock = threading.Lock()
+        # Striped per-key locks serialize concurrent fetch->merge->put for the same profile.
+        self._key_locks = [threading.RLock() for _ in range(64)]
 
-    def get(self, env_url: str, owner: str, profile_id: str) -> dict[str, Any] | None:
-        key = (env_url, owner, profile_id)
-        with self._lock:
-            value = self._entries.get(key)
-            if value is None:
+    def lock_for(self, env_url: str, owner: str, profile_id: str) -> threading.RLock:
+        digest = hashlib.sha256(f"{env_url}\0{owner}\0{profile_id}".encode()).digest()
+        return self._key_locks[digest[0] % len(self._key_locks)]
+
+    def _env_dir(self, env_url: str) -> Path | None:
+        if self._persist_dir is None:
+            return None
+        env_tag = hashlib.sha256((env_url or "default").encode()).hexdigest()[:12]
+        return self._persist_dir / env_tag
+
+    def _disk_path(self, env_url: str, owner: str, profile_id: str) -> Path | None:
+        env_dir = self._env_dir(env_url)
+        if env_dir is None:
+            return None
+        key_hash = hashlib.sha256(f"{owner}\0{profile_id}".encode()).hexdigest()[:24]
+        return env_dir / f"{key_hash}.json.gz"
+
+    def _read_disk(self, path: Path, profile_id: str) -> dict[str, Any] | None:
+        if not path.is_file():
+            return None
+        try:
+            with gzip.open(path, "rb") as fh:
+                payload = json.loads(fh.read().decode("utf-8"))
+            if (
+                not isinstance(payload, dict)
+                or payload.get("profile") != profile_id
+                or not isinstance(payload.get("cursor"), str)
+                or not payload["cursor"]
+            ):
                 return None
-            self._entries.move_to_end(key)
-        # Stored snapshots are replaced, never mutated.
-        return copy.deepcopy(value)
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+            return payload
+        except (OSError, ValueError, EOFError) as exc:
+            logger.debug(f"[gdprofile] query cache disk read skipped: {type(exc).__name__}")
+            return None
 
-    def put(
-        self, env_url: str, owner: str, profile_id: str, view: Mapping[str, Any]
-    ) -> None:
-        key = (env_url, owner, profile_id)
-        snapshot = copy.deepcopy(dict(view))
+    def _write_disk(self, env_url: str, owner: str, profile_id: str, snapshot: dict[str, Any]) -> None:
+        path = self._disk_path(env_url, owner, profile_id)
+        if path is None:
+            return
+        tmp_path: Path | None = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            encoded = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=".qcache-", suffix=".tmp")
+            tmp_path = Path(raw_tmp)
+            try:
+                with (
+                    os.fdopen(fd, "wb") as raw_fh,
+                    gzip.GzipFile(fileobj=raw_fh, mode="wb", compresslevel=6) as gz,
+                ):
+                    gz.write(encoded)
+                try:
+                    tmp_path.chmod(0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, path)
+                tmp_path = None
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+            self._prune_disk(path.parent)
+        except OSError as exc:
+            logger.debug(f"[gdprofile] query cache disk write skipped: {type(exc).__name__}")
+
+    def _prune_disk(self, env_dir: Path) -> None:
+        try:
+            files = [p for p in env_dir.iterdir() if p.is_file() and p.name.endswith(".json.gz")]
+            if len(files) <= self._max_disk_entries:
+                return
+            files.sort(key=lambda p: p.stat().st_mtime)
+            for stale in files[: len(files) - self._max_disk_entries]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            return
+
+    def _put_memory(self, key: tuple[str, str, str], snapshot: dict[str, Any]) -> None:
         with self._lock:
             self._entries[key] = snapshot
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
 
+    def get(self, env_url: str, owner: str, profile_id: str) -> dict[str, Any] | None:
+        key = (env_url, owner, profile_id)
+        with self._lock:
+            value = self._entries.get(key)
+            if value is not None:
+                self._entries.move_to_end(key)
+                # Stored snapshots are replaced, never mutated.
+                return copy.deepcopy(value)
+        path = self._disk_path(env_url, owner, profile_id)
+        if path is None:
+            return None
+        loaded = self._read_disk(path, profile_id)
+        if loaded is None:
+            return None
+        self._put_memory(key, loaded)
+        return copy.deepcopy(loaded)
+
+    def put(
+        self, env_url: str, owner: str, profile_id: str, view: Mapping[str, Any]
+    ) -> None:
+        key = (env_url, owner, profile_id)
+        snapshot = copy.deepcopy(dict(view))
+        self._put_memory(key, snapshot)
+        if isinstance(snapshot.get("cursor"), str) and snapshot["cursor"]:
+            self._write_disk(env_url, owner, profile_id, snapshot)
+
     def evict(self, env_url: str, owner: str, profile_id: str) -> None:
         with self._lock:
             self._entries.pop((env_url, owner, profile_id), None)
+        path = self._disk_path(env_url, owner, profile_id)
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                pass
 
-    def clear(self) -> None:
+    def clear(self, *, include_disk: bool = False) -> None:
         with self._lock:
             self._entries.clear()
+        if include_disk and self._persist_dir is not None and self._persist_dir.exists():
+            for path in self._persist_dir.rglob("*.json.gz"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
 
 
 @dataclass(frozen=True)
@@ -164,11 +296,29 @@ def _validate_activity_view(
     return dict(payload)
 
 
+def _call_with_503_retry(
+    requester: Callable[..., dict[str, Any]],
+    owner: str,
+    action: str,
+    *,
+    timeout: float,
+    **fields: Any,
+) -> dict[str, Any]:
+    """Retry once after a bounded Retry-After sleep when the service returns 503."""
+    try:
+        return requester(owner, action, timeout=timeout, **fields)
+    except ServiceBusyError as exc:
+        raw_wait = DEFAULT_503_RETRY_WAIT if exc.retry_after is None else float(exc.retry_after)
+        wait = min(MAX_503_RETRY_WAIT, max(MIN_503_RETRY_WAIT, raw_wait))
+        _sleep(wait)
+        return requester(owner, action, timeout=timeout, **fields)
+
+
 def fetch_service_profile(
     owner: str,
     profile_id: str,
     *,
-    requester: Callable[..., dict[str, Any]] = service_request,
+    requester: Callable[..., dict[str, Any]] | None = None,
     cache: QueryViewCache | None = None,
     include_activity: bool = False,
     activity_window: str = profile_model.EXPECTED_ACTIVITY_WINDOW,
@@ -180,103 +330,109 @@ def fetch_service_profile(
     Query and activity requests are always issued sequentially because the
     server guards both endpoints with a single heavy-query semaphore.
     """
+    req = service_request if requester is None else requester
     env = _current_env_url() if env_url is None else env_url
-    cached = cache.get(env, owner, profile_id) if cache is not None else None
-    used_changes = False
-    refreshed_after_409 = False
-    raw_view: dict[str, Any] | None = None
+    key_lock = cache.lock_for(env, owner, profile_id) if cache is not None else nullcontext()
+    with key_lock:
+        cached = cache.get(env, owner, profile_id) if cache is not None else None
+        used_changes = False
+        refreshed_after_409 = False
+        raw_view: dict[str, Any] | None = None
 
-    if cached is not None and isinstance(cached.get("cursor"), str) and cached["cursor"]:
-        try:
-            patch = requester(
-                owner,
-                "changes",
-                timeout=QUERY_TIMEOUT,
-                profile=profile_id,
-                since=cached["cursor"],
-            )
-            raw_view = read_model.apply_changes(cached, patch)
-            used_changes = True
-        except FullRefreshRequiredError:
-            if cache is not None:
-                cache.evict(env, owner, profile_id)
-            refreshed_after_409 = True
-        except ValueError:
-            # Cursor mismatch or active device change: drop cache and reload full view.
-            if cache is not None:
-                cache.evict(env, owner, profile_id)
-            refreshed_after_409 = True
-        except (ServiceAuthError, remote.Missing):
-            if cache is not None:
-                cache.evict(env, owner, profile_id)
-            raise
-
-    if raw_view is None:
-        try:
-            raw_view = requester(
-                owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id
-            )
-        except (ServiceAuthError, remote.Missing):
-            if cache is not None:
-                cache.evict(env, owner, profile_id)
-            raise
-
-    try:
-        account = profile_model.normalize_service_query(raw_view, profile_id)
-    except (KeyError, ValueError, TypeError):
-        if cache is not None:
-            cache.evict(env, owner, profile_id)
-        raise
-
-    if cache is not None:
-        cache.put(env, owner, profile_id, raw_view)
-
-    activity_view: dict[str, Any] | None = None
-    activity_degraded_reason: str | None = None
-    if include_activity:
-        try:
-            raw_activity = requester(
-                owner,
-                "activity",
-                timeout=ACTIVITY_TIMEOUT,
-                profile=profile_id,
-                window=activity_window,
-            )
-            activity_view = _validate_activity_view(raw_activity, profile_id)
-            cursor = activity_view.get("cursor")
-            if not isinstance(cursor, str) or not cursor:
-                activity_view = None
-                activity_degraded_reason = "missing_cursor"
-            elif cursor != raw_view.get("cursor"):
-                # One catch-up read only. Never mix totals and deltas across revisions.
-                activity_view = None
-                fresh = requester(owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id)
-                account = profile_model.normalize_service_query(fresh, profile_id)
-                raw_view = fresh
+        if cached is not None and isinstance(cached.get("cursor"), str) and cached["cursor"]:
+            try:
+                patch = _call_with_503_retry(
+                    req,
+                    owner,
+                    "changes",
+                    timeout=QUERY_TIMEOUT,
+                    profile=profile_id,
+                    since=cached["cursor"],
+                )
+                raw_view = read_model.apply_changes(cached, patch)
+                used_changes = True
+            except FullRefreshRequiredError:
                 if cache is not None:
-                    cache.put(env, owner, profile_id, fresh)
-                used_changes = False
-                if fresh.get("cursor") == cursor:
-                    activity_view = raw_activity
-                else:
-                    activity_degraded_reason = "cursor_mismatch"
-        except (ServiceAuthError, remote.Missing):
-            # Per ACTIVITY_API.md: never serve stale cached profile on 401/404.
+                    cache.evict(env, owner, profile_id)
+                refreshed_after_409 = True
+            except ValueError:
+                # Cursor mismatch or active device change: drop cache and reload full view.
+                if cache is not None:
+                    cache.evict(env, owner, profile_id)
+                refreshed_after_409 = True
+            except (ServiceAuthError, remote.Missing):
+                if cache is not None:
+                    cache.evict(env, owner, profile_id)
+                raise
+
+        if raw_view is None:
+            try:
+                raw_view = _call_with_503_retry(
+                    req, owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id
+                )
+            except (ServiceAuthError, remote.Missing):
+                if cache is not None:
+                    cache.evict(env, owner, profile_id)
+                raise
+
+        try:
+            account = profile_model.normalize_service_query(raw_view, profile_id)
+        except (KeyError, ValueError, TypeError):
             if cache is not None:
                 cache.evict(env, owner, profile_id)
             raise
-        except ServiceBusyError:
-            activity_view = None
-            activity_degraded_reason = "activity_busy"
-        except (
-            remote.ServiceError,
-            httpx.HTTPError,
-            KeyError,
-            ValueError,
-            TypeError,
-        ):
-            activity_view = None
-            activity_degraded_reason = "activity_unavailable"
+
+        if cache is not None:
+            cache.put(env, owner, profile_id, raw_view)
+
+        activity_view: dict[str, Any] | None = None
+        activity_degraded_reason: str | None = None
+        if include_activity:
+            try:
+                raw_activity = req(
+                    owner,
+                    "activity",
+                    timeout=ACTIVITY_TIMEOUT,
+                    profile=profile_id,
+                    window=activity_window,
+                )
+                activity_view = _validate_activity_view(raw_activity, profile_id)
+                cursor = activity_view.get("cursor")
+                if not isinstance(cursor, str) or not cursor:
+                    activity_view = None
+                    activity_degraded_reason = "missing_cursor"
+                elif cursor != raw_view.get("cursor"):
+                    # One catch-up read only. Never mix totals and deltas across revisions.
+                    activity_view = None
+                    fresh = _call_with_503_retry(
+                        req, owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id
+                    )
+                    account = profile_model.normalize_service_query(fresh, profile_id)
+                    raw_view = fresh
+                    if cache is not None:
+                        cache.put(env, owner, profile_id, fresh)
+                    used_changes = False
+                    if fresh.get("cursor") == cursor:
+                        activity_view = raw_activity
+                    else:
+                        activity_degraded_reason = "cursor_mismatch"
+            except (ServiceAuthError, remote.Missing):
+                # Per ACTIVITY_API.md: never serve stale cached profile on 401/404.
+                if cache is not None:
+                    cache.evict(env, owner, profile_id)
+                raise
+            except ServiceBusyError:
+                activity_view = None
+                activity_degraded_reason = "activity_busy"
+            except (
+                remote.ServiceError,
+                httpx.HTTPError,
+                KeyError,
+                ValueError,
+                TypeError,
+            ):
+                activity_view = None
+                activity_degraded_reason = "activity_unavailable"
 
     if verify_selection is not None and verify_selection() != profile_id:
         raise SelectionChangedError("当前选用的档案已切换，请重试。")
@@ -295,10 +451,11 @@ def fetch_summary_timestamps(
     owner: str,
     profile_id: str,
     *,
-    requester: Callable[..., dict[str, Any]] = service_request,
+    requester: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, str | None]:
     """Read v7 history timestamps via lightweight /v1/bot/summary without heavy-slot usage."""
-    view = requester(
+    req = service_request if requester is None else requester
+    view = req(
         owner, "summary", timeout=SUMMARY_TIMEOUT, profile=profile_id
     )
     read_model._check_view(view, profile_id)
@@ -320,7 +477,7 @@ def load_profile_bundle(
     *,
     include_activity: bool = False,
     activity_window: str = profile_model.EXPECTED_ACTIVITY_WINDOW,
-    requester: Callable[..., dict[str, Any]] = service_request,
+    requester: Callable[..., dict[str, Any]] | None = None,
     cache: QueryViewCache | None = None,
 ) -> FetchedProfileBundle | None:
     """Load the active profile (synced or local import) under the owner lock."""
@@ -355,9 +512,10 @@ def load_profile_view_model(
     denominators: profile_model.DemonDenominators | None = None,
     include_activity: bool = False,
     activity_window: str = profile_model.EXPECTED_ACTIVITY_WINDOW,
-    requester: Callable[..., dict[str, Any]] = service_request,
+    requester: Callable[..., dict[str, Any]] | None = None,
     cache: QueryViewCache | None = None,
     include_level_cache: bool = False,
+    preferences: profile_model.DisplayPreferences | None = None,
 ) -> profile_model.ProfileViewModel | None:
     """Fetch the active profile and build the render-ready ProfileViewModel."""
     bundle = load_profile_bundle(
@@ -369,7 +527,13 @@ def load_profile_view_model(
     )
     if bundle is None:
         return None
-    return build_view(bundle, catalog, denominators, include_level_cache)
+    return build_view(
+        bundle,
+        catalog,
+        denominators,
+        include_level_cache,
+        preferences=preferences,
+    )
 
 
 def build_view(
@@ -377,6 +541,8 @@ def build_view(
     catalog: profile_model.CatalogSnapshot | None = None,
     denominators: profile_model.DemonDenominators | None = None,
     include_level_cache: bool = False,
+    *,
+    preferences: profile_model.DisplayPreferences | None = None,
 ) -> profile_model.ProfileViewModel:
     snapshot = (
         catalog
@@ -397,4 +563,5 @@ def build_view(
         denominators=denominators,
         activity_view=bundle.activity_view,
         activity_degraded_reason=bundle.activity_degraded_reason,
+        preferences=preferences,
     )

@@ -59,7 +59,7 @@ def _make_level(
     }
     if extra_sources:
         sources.update(extra_sources)
-    m_stars, m_length, s_conf, l_conf, m_conf = pm._merge_source_metadata(sources)
+    m_stars, m_length, s_conf, l_conf, m_conf, m_ddiff = pm._merge_source_metadata(sources)
     return pm.NormalizedLevel(
         original_key=f"{namespace}:{level_id}",
         namespace=namespace,
@@ -74,6 +74,7 @@ def _make_level(
         stars_conflict=s_conf,
         length_conflict=l_conf,
         mode_conflict=m_conf,
+        demon_difficulty=m_ddiff,
     )
 
 
@@ -469,9 +470,11 @@ def test_top_ranking_manual_hardest_and_unrated_tpl():
         unrated_names={14: "My Unrated Challenge"},
     )
 
-    # Pin rated Classic #3 (id=12) as manualHardest -> deduplicated from slots #2..#4.
+    # Pin rated Classic #3 (id=12) via Bot preferences -> deduplicated from slots #2..#4.
     m1 = pm.build_profile_model(
-        _make_account(levels, manual_hardest="online:12"), catalog
+        _make_account(levels),
+        catalog,
+        preferences=pm.DisplayPreferences(classic_hardest="online:12"),
     )
     assert [e.level_id for e in m1.top.classic.entries] == [12, 11, 10, 13]
     assert m1.top.classic.entries[0].is_manual is True
@@ -482,7 +485,9 @@ def test_top_ranking_manual_hardest_and_unrated_tpl():
 
     # Pin Unrated Plat TPL #15 (id=24) -> shown as #1 Unrated with TPL badge, not counted in Rated P.
     m2 = pm.build_profile_model(
-        _make_account(levels, manual_hardest="online:24"), catalog
+        _make_account(levels),
+        catalog,
+        preferences=pm.DisplayPreferences(plat_hardest="online:24"),
     )
     assert m2.top.plat.hardest is not None
     assert m2.top.plat.hardest.level_id == 24
@@ -1233,7 +1238,9 @@ def test_variant_rank_never_implies_solo_or_two_player_clear():
     assert model.demon_split.plat.all == 2
     assert [e.level_id for e in model.top.plat.entries] == [30, 31]
     pinned = pm.build_profile_model(
-        _make_account(levels, manual_hardest="online:10"), catalog
+        _make_account(levels),
+        catalog,
+        preferences=pm.DisplayPreferences(classic_hardest="online:10"),
     )
     entry = pinned.top.classic.hardest
     assert entry.is_manual and entry.rank_value is None and entry.gddl_tier is None
@@ -1260,25 +1267,65 @@ def test_plat_two_player_uses_manual_allowlist():
     assert model.top.plat.unranked_demon_count == 1
 
     pinned_31 = pm.build_profile_model(
-        _make_account(levels, manual_hardest="online:31"), catalog
+        _make_account(levels),
+        catalog,
+        preferences=pm.DisplayPreferences(plat_hardest="online:31"),
     )
     assert pinned_31.top.plat.hardest.rank_display == "AREPL #50"
 
     pinned_30 = pm.build_profile_model(
-        _make_account(levels, manual_hardest="online:30"), catalog
+        _make_account(levels),
+        catalog,
+        preferences=pm.DisplayPreferences(plat_hardest="online:30"),
     )
     manual = pinned_30.top.plat.hardest
     assert manual.is_manual and manual.sort_basis == "manual_variant_unknown"
     assert manual.rank_value is None and manual.gddl_tier is None
 
 
+@pytest.fixture(autouse=True)
+def _isolate_query_cache(monkeypatch, tmp_path):
+    from xiaozu_bot.plugins.gdaccount import config_store
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+
+    monkeypatch.setattr(
+        command,
+        "_query_cache",
+        ps.QueryViewCache(max_entries=4, persist_dir=None),
+    )
+    monkeypatch.setattr(
+        config_store,
+        "prefs_store",
+        config_store.PreferenceStore(tmp_path / "profile_prefs.json"),
+    )
+
+
 def test_incomplete_numerators_and_conflicts():
+    # A small number of unclassified demons no longer vetoes the whole mode.
     account, catalog = _make_bulk_demons(0, 84, plat_easy_count=84)
     account.levels["online:99999"] = _make_level(99999, length=5)
     view = pm.build_profile_model(account, catalog, denominators=SAMPLE_DENOMINATORS)
     assert view.demon_split.plat.unclassified == 1
-    assert not view.collection.visible
-    assert view.collection.skipped_reasons["plat:Easy"] == "incomplete_numerator"
+    assert view.collection.visible is True
+    assert any(i.mode == "plat" and i.difficulty == "Easy" and i.completed == 84 for i in view.collection.items)
+
+    # Exceeding the upper bound (>20% unclassified) still blocks the mode.
+    for idx in range(25):
+        lid = 99000 + idx
+        account.levels[f"online:{lid}"] = _make_level(lid, length=5)
+    view_high = pm.build_profile_model(account, catalog, denominators=SAMPLE_DENOMINATORS)
+    assert view_high.demon_split.plat.unclassified == 26
+    assert not view_high.collection.visible
+    assert view_high.collection.skipped_reasons["plat:Easy"] == "incomplete_numerator"
+
+    # Legacy local non-demon unknowns (stars=None) do not block Demon Collection.
+    legacy_acc, legacy_cat = _make_bulk_demons(0, 84, plat_easy_count=84)
+    for idx in range(50):
+        lid = 88000 + idx
+        legacy_acc.levels[f"online:{lid}"] = _make_level(lid, stars=None, length=None)
+    legacy_view = pm.build_profile_model(legacy_acc, legacy_cat, denominators=SAMPLE_DENOMINATORS)
+    assert legacy_view.collection.visible is True
+
     daily = _make_level(22, source_key="daily:1")
     conflict = _make_level(22, stars=6, extra_sources=daily.sources)
     view = pm.build_profile_model(_make_account([conflict]), catalog)
@@ -1394,8 +1441,24 @@ async def test_homepage_command_static_and_selection_guard(monkeypatch, stub_htt
     monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: "p1"))
     monkeypatch.setattr(command.gdapi, "get_user_by_name", lambda name: None)
     monkeypatch.setattr(gdaccount, "owner", lambda bot, event: "synthetic")
-    stub_httpx.post("/v1/bot/query", json=_sample_query_view())
-    stub_httpx.post("/v1/bot/summary", json={"profile": "p1", "device": None})
+    stub_httpx.post("/v1/bot/query", json=_sample_query_view(cursor="c1"))
+    stub_httpx.post(
+        "/v1/bot/changes",
+        json={
+            "schemaVersion": 1,
+            "profile": "p1",
+            "cursor": "c1",
+            "since": "c1",
+            "active": "d1",
+            "devices": [],
+            "current": None,
+            "disk": None,
+            "history": {},
+            "completed": {},
+            "username": "SyncedUser",
+            "excluded": [],
+        },
+    )
     sent = []
 
     async def send(bot, event, image):
@@ -1407,11 +1470,23 @@ async def test_homepage_command_static_and_selection_guard(monkeypatch, stub_htt
     monkeypatch.setattr(gdaccount, "send_image", send)
     monkeypatch.setattr(command.b50, "covers", covers)
     await gdaccount.handle_gdprofile("bot", "group", "")
-    assert len(sent) == 1 and sent[0].startswith(b"\x89PNG")
-    assert [r.url.path for r in stub_httpx.requests] == ["/v1/bot/query", "/v1/bot/summary"]
-    monkeypatch.setattr(remote, "request", lambda *a, **kw: {"profile": "p1", "device": "changed"})
+    assert len(sent) == 1 and sent[0].startswith(b"\xff\xd8\xff")
+    # First request pulls full query only; no post-render /v1/bot/summary RPC.
+    assert [r.url.path for r in stub_httpx.requests] == ["/v1/bot/query"]
+
+    # Second request reuses process-level QueryViewCache via /v1/bot/changes.
+    assert (await command.generate("synthetic")).startswith(b"\xff\xd8\xff")
+    assert [r.url.path for r in stub_httpx.requests] == ["/v1/bot/query", "/v1/bot/changes"]
+
+    # Same-profile device switch (version bump) during cover fetch cancels send.
+    async def bump_device(entries):
+        remote.bump_selection_version("synthetic")
+        return {}
+
+    monkeypatch.setattr(command.b50, "covers", bump_device)
     assert isinstance(await command.generate("synthetic"), str)
 
+    # Switching active profile mid-flight also cancels send.
     async def switch(entries):
         remote.selected.lookup = lambda owner: "other"
         return {}
@@ -1429,7 +1504,7 @@ async def test_homepage_local_or_missing(monkeypatch):
     monkeypatch.setattr(ps.store, "profiles", SimpleNamespace(read_only=False, lookup=profiles.get))
     assert isinstance(await command.generate("synthetic"), str)
     profiles["synthetic"] = {"account": {"username": "demo"}, "levels": {}, "stats": {}}
-    assert (await command.generate("synthetic")).startswith(b"\x89PNG")
+    assert (await command.generate("synthetic")).startswith(b"\xff\xd8\xff")
 
 
 async def test_complete_save_icons_preserved_and_incomplete_falls_back(monkeypatch):
@@ -1686,9 +1761,9 @@ async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_
     # By GD username -> u2 wins (dominates u1, newer than mixed u3).
     loaded, failed = command._load_target("qq:bot:999", "alice")
     assert not failed and loaded[0] == "qq:bot:102"
-    # By GD account_id -> same winner.
+    # GD account_id lookup is removed -> "42" no longer resolves Alice.
     loaded, failed = command._load_target("qq:bot:999", "42")
-    assert not failed and loaded[0] == "qq:bot:102"
+    assert not failed and loaded is None
     # By QQ user_id (explicitly selects that owner's archive).
     loaded, failed = command._load_target("qq:bot:999", "101")
     assert not failed and loaded[0] == "qq:bot:101"
@@ -1699,12 +1774,12 @@ async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_
     loaded, _ = command._load_target("qq:bot:999", "Bob")
     assert loaded[0] == "qq:bot:202"
 
-    # Remote index: first lookup scans summary and indexes it; second lookup skips summary scan.
+    # Remote index: first lookup scans summary and indexes it; second lookup skips summary scan and uses /changes.
     pid = "a" * 32
     sel.put("qq:bot:301", pid)
     monkeypatch.setenv("GD_PROFILE_URL", remote.LOCAL_URL)
     monkeypatch.setenv("GD_BOT_TOKEN", "t" * 32)
-    remote_view = _sample_query_view(profile=pid)
+    remote_view = _sample_query_view(profile=pid, cursor="rc1")
     remote_view["username"] = "RemoteGuy"
     stub_httpx.post(
         "/v1/bot/summary",
@@ -1719,17 +1794,35 @@ async def test_target_lookup_latest_selection_and_remote_index(monkeypatch, tmp_
         },
     )
     stub_httpx.post("/v1/bot/query", json=remote_view)
+    stub_httpx.post(
+        "/v1/bot/changes",
+        json={
+            "schemaVersion": 1,
+            "profile": pid,
+            "cursor": "rc1",
+            "since": "rc1",
+            "active": "d1",
+            "devices": [],
+            "current": None,
+            "disk": None,
+            "history": {},
+            "completed": {},
+            "username": "RemoteGuy",
+            "excluded": [],
+        },
+    )
     result = await command.generate("qq:bot:999", target="RemoteGuy")
     assert result == b"\x89PNGRemoteGuy"
     assert idx.lookup("qq:bot:301")["username"] == "RemoteGuy"
     summary_hits = sum(1 for r in stub_httpx.requests if r.url.path == "/v1/bot/summary")
-    assert summary_hits == 2  # 1 scan + 1 _unchanged check
+    assert summary_hits == 1  # Scan only; no post-render _unchanged summary RPC.
 
-    # Second lookup hits local index directly (only 1 _unchanged summary check, no scan!).
+    # Second lookup hits local index + QueryViewCache directly (zero summary RPCs!).
     result = await command.generate("qq:bot:999", target="RemoteGuy")
     assert result == b"\x89PNGRemoteGuy"
     summary_hits_after = sum(1 for r in stub_httpx.requests if r.url.path == "/v1/bot/summary")
-    assert summary_hits_after - summary_hits == 1
+    assert summary_hits_after == summary_hits
+    assert any(r.url.path == "/v1/bot/changes" for r in stub_httpx.requests)
 
     # Missing user returns clear message.
     missing = await command.generate("qq:bot:999", target="NobodyHere")
@@ -1877,8 +1970,8 @@ async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
     monkeypatch.setattr(command.profile_render, "render", spy_render)
 
     # Username lookup falls back to online profile without local/synced data.
-    png = await command.generate("qq:bot:999", target="mrspaghetti")
-    assert png.startswith(b"\x89PNG")
+    jpg = await command.generate("qq:bot:999", target="mrspaghetti")
+    assert jpg.startswith(b"\xff\xd8\xff")
     model = captured_models[-1]
     assert model.header.source_kind == "online"
     assert model.header.username == "MrSpaghetti"
@@ -1900,7 +1993,7 @@ async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
     assert model.collection.visible and len(model.collection.items) == 7
 
     # Rendered online card omits empty Hardest panel (shorter than local empty top).
-    with Image.open(BytesIO(png)) as online_img:
+    with Image.open(BytesIO(jpg)) as online_img:
         online_img.load()
         assert online_img.width == 1440
         local_equiv = replace_header_source(model, "local")
@@ -1908,10 +2001,9 @@ async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
             local_img.load()
             assert local_img.height - online_img.height == 80 + render.GAP
 
-    # Pure digits fall back to get_user_info(account_id).
-    png_by_id = await command.generate("qq:bot:999", target="1711800")
-    assert png_by_id.startswith(b"\x89PNG")
-    assert captured_models[-1].header.account_id == 1711800
+    # Pure digits no longer fall back to get_user_info(account_id).
+    id_miss = await command.generate("qq:bot:999", target="1711800")
+    assert isinstance(id_miss, str) and "未找到" in id_miss
 
     # @mention never falls back to public GD username search.
     mention_miss = await command.generate("qq:bot:999", target="MrSpaghetti", is_mention=True)
@@ -1937,7 +2029,7 @@ async def test_online_only_gdprofile_and_header_bounds(monkeypatch, tmp_path):
     assert not sparse_model.demon_split.visible
     assert not sparse_model.non_demon_split.visible
     assert not sparse_model.collection.visible
-    assert real_render(sparse_model).startswith(b"\x89PNG")
+    assert real_render(sparse_model).startswith(b"\xff\xd8\xff")
 
     # GDAPIBlocked surfaces the friendly 1005 message.
     def blocked(_):
@@ -2004,6 +2096,190 @@ def replace_header_source(model, source_kind):
     from dataclasses import replace
 
     return replace(model, header=replace(model.header, source_kind=source_kind))
+
+
+def test_query_view_cache_disk_persistence_and_503_retry(monkeypatch, tmp_path):
+    sleeps = []
+    monkeypatch.setattr(ps, "_sleep", sleeps.append)
+
+    cache1 = ps.QueryViewCache(max_entries=2, persist_dir=tmp_path, max_disk_entries=2)
+    view = _sample_query_view(cursor="disk-c1", stars=555)
+    cache1.put("http://local", "u1", "p1", view)
+
+    # Fresh cache instance reloads persisted snapshot from gzip disk store.
+    cache2 = ps.QueryViewCache(max_entries=2, persist_dir=tmp_path, max_disk_entries=2)
+    reloaded = cache2.get("http://local", "u1", "p1")
+    assert reloaded is not None and reloaded["cursor"] == "disk-c1"
+    # Isolated by env_url.
+    assert cache2.get("http://remote", "u1", "p1") is None
+
+    # Evict removes both RAM and disk copy.
+    cache2.evict("http://local", "u1", "p1")
+    assert cache2.get("http://local", "u1", "p1") is None
+    cache3 = ps.QueryViewCache(max_entries=2, persist_dir=tmp_path, max_disk_entries=2)
+    assert cache3.get("http://local", "u1", "p1") is None
+
+    # Disk pruning bounds file count per env.
+    for idx in range(3):
+        cache3.put("http://local", f"u{idx}", f"p{idx}", _sample_query_view(profile=f"p{idx}", cursor=f"c{idx}"))
+    disk_files = list(tmp_path.rglob("*.json.gz"))
+    assert len(disk_files) == 2
+
+    # 503 retry backs off once with clamped Retry-After on query/changes.
+    attempts = {"count": 0}
+
+    def flaky_requester(owner, action, *, timeout=10.0, **fields):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise ps.ServiceBusyError("busy", retry_after=99)
+        return _sample_query_view(profile="p9", cursor="c-ok", stars=777)
+
+    bundle = ps.fetch_service_profile(
+        "u9", "p9", requester=flaky_requester, cache=cache3, env_url="http://local"
+    )
+    assert bundle.account.stats["stars"] == 777
+    assert attempts["count"] == 2
+    assert sleeps == [ps.MAX_503_RETRY_WAIT]
+
+    # Repeated 503 on changes raises without evicting the valid cached cursor.
+    def always_busy(owner, action, *, timeout=10.0, **fields):
+        raise ps.ServiceBusyError("still busy", retry_after=1)
+
+    with pytest.raises(ps.ServiceBusyError):
+        ps.fetch_service_profile(
+            "u9", "p9", requester=always_busy, cache=cache3, env_url="http://local"
+        )
+    assert cache3.get("http://local", "u9", "p9")["cursor"] == "c-ok"
+
+
+async def test_forced_online_header_and_guarded_demon_split_override(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount import profile_command as command
+    from xiaozu_bot.plugins.gdlevelsearch.render.icons import FORMS
+
+    full_icons = {form.key: idx + 1 for idx, form in enumerate(FORMS)}
+    full_icons.update(color1=19, color2=12, glow=True, glowColor=51)
+
+    # Complete local archive still fetches online user for extended header fields.
+    complete_local = {
+        "account": {"username": "FullPlayer", "account_id": 500},
+        "snapshot": {"imported_at": 1700000000},
+        "stats": {"stars": 1000, "moons": 200, "demons": 10, "secret_coins": 5, "user_coins": 6, "diamonds": 7},
+        "icons": full_icons,
+        "levels": {
+            "online:101": {
+                "completed": True,
+                "sources": {"normal": {"completed": True, "stars": 4, "length": 2}},
+            }
+        },
+    }
+    monkeypatch.setattr(remote, "selected", SimpleNamespace(read_only=False, lookup=lambda owner: None))
+    monkeypatch.setattr(ps.store, "profiles", SimpleNamespace(read_only=False, lookup=lambda owner: complete_local))
+
+    online_calls = []
+
+    def fake_online(name):
+        online_calls.append(name)
+        return SimpleNamespace(
+            user_name="FullPlayer",
+            account_id=500,
+            global_rank=42,
+            follower_count=1234,
+            creator_points=9,
+            modlevel=2,
+            color=1,
+            color2=2,
+            color3=3,
+            acc_glow=False,
+        )
+
+    captured = {}
+    monkeypatch.setattr(command.gdapi, "get_user_by_name", fake_online)
+    monkeypatch.setattr(command.profile_render, "render", lambda model, images: (captured.setdefault("m", model), b"\xff\xd8\xff")[1])
+
+    res = await command.generate("qq:bot:1")
+    assert res == b"\xff\xd8\xff"
+    assert online_calls == ["FullPlayer"]
+    hdr = captured["m"].header
+    assert (hdr.global_rank, hdr.followers, hdr.creator_points, hdr.mod_level) == (42, 1234, 9, 2)
+    assert hdr.icons["color1"] == 19  # Complete save icons are preserved.
+
+    # Guarded Demon Split override rejects stale cloud save that would regress local total or GDDL Tier Split.
+    acc, cat = _make_bulk_demons(50, 10, plat_easy_count=10)
+    acc.levels["online:99998"] = _make_level(99998, stars=10, length=3)  # 1 unclassified Classic
+    model = pm.build_profile_model(acc, cat)
+    assert model.demon_split.classic.all == 51 and model.gddl_tier_split.tiered_total == 50
+
+    stale_user = SimpleNamespace(demons_breakdown=[10, 5, 5, 5, 5, 2, 2, 2, 2, 2, 1, 1])  # 30 Classic < 51
+    unchanged = command._apply_online_demon(
+        model.demon_split,
+        stale_user,
+        apply_classic=True,
+        apply_plat=False,
+        classic_floor=model.gddl_tier_split.tiered_total,
+        guard_regression=True,
+    )
+    assert unchanged is model.demon_split
+
+    # Fresh cloud save that meets floors updates ONLY the needed mode.
+    fresh_user = SimpleNamespace(demons_breakdown=[15, 15, 10, 10, 5, 99, 0, 0, 0, 0, 3, 4])  # 55 Classic >= 51
+    updated = command._apply_online_demon(
+        model.demon_split,
+        fresh_user,
+        apply_classic=True,
+        apply_plat=False,
+        classic_floor=model.gddl_tier_split.tiered_total,
+        guard_regression=True,
+    )
+    assert updated.classic.all == 55 and updated.classic.unclassified == 0
+    assert updated.plat.all == 10  # Untouched because apply_plat=False.
+
+
+def test_save_k76_fallback_respects_online_catalog_priority():
+    import base64
+    import gzip
+
+    from xiaozu_bot.plugins.gdaccount import save
+
+    def row(level, extra=""):
+        return (
+            f"<k>{level}</k><d><k>k1</k><i>{level}</i><k>k18</k><i>10</i>"
+            f"<k>k19</k><i>100</i><k>k25</k><t/><k>k26</k><i>10</i><k>k23</k><i>3</i>{extra}</d>"
+        )
+
+    xml = (
+        "<plist><dict><k>GJA_001</k><s>K76Tester</s><k>GJA_003</k><i>789</i>"
+        "<k>GS_value</k><d><k>5</k><s>4</s><k>6</k><s>40</s><k>28</k><s>0</s>"
+        "<k>8</k><s>0</s><k>12</k><s>0</s><k>13</k><s>0</s></d>"
+        "<k>GS_completed</k><d></d><k>GLM_03</k><d>"
+        # Omitted k76 -> Hard Demon fallback when missing online.
+        + row(30001)
+        # Explicit k76=3 (Easy) -> Easy fallback when missing online.
+        + row(30002, "<k>k76</k><i>3</i>")
+        # Explicit k76=6 (Extreme) -> Extreme fallback when missing online.
+        + row(30003, "<k>k76</k><i>6</i>")
+        # Online GDDL says Medium while save says Easy -> trusted online wins.
+        + row(30004, "<k>k76</k><i>3</i>")
+        + "</d></dict></plist>"
+    )
+    raw = base64.urlsafe_b64encode(gzip.compress(xml.encode())).translate(save.XOR)
+    parsed = save.parse(raw)
+    assert parsed["levels"]["online:30001"]["demon_difficulty"] == "Hard"
+    assert parsed["levels"]["online:30002"]["demon_difficulty"] == "Easy"
+    assert parsed["levels"]["online:30003"]["demon_difficulty"] == "Extreme"
+
+    account = pm.normalize_local_profile(parsed)
+    catalog = pm.CatalogSnapshot(
+        gddl={30004: pm.GddlEntry(30004, "TrustedOnline", "Medium", 7.5)}
+    )
+    model = pm.build_profile_model(account, catalog)
+    assert model.demon_split.classic.counts == {
+        "Easy": 1,
+        "Medium": 1,
+        "Hard": 1,
+        "Insane": 0,
+        "Extreme": 1,
+    }
+    assert model.demon_split.classic.unclassified == 0
 
 
 

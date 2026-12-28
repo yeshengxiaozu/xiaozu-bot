@@ -132,7 +132,9 @@ async def test_b50_group_image(monkeypatch, charts):
     await gdaccount.handle_gdb50("bot", "group")
     assert sent[0][:2] == ("bot", "group")
     with Image.open(BytesIO(sent[0][2])) as image:
-        assert image.size == (1600, 1710)
+        assert image.width == 1600
+        assert image.height == b50.render.__globals__["compute_height"](2, 0)
+        assert image.height < 1000
         image.load()
     assert isinstance(await b50.generate(set(), {}), str)
     assert isinstance(await b50.generate({999}, {}), str)
@@ -190,3 +192,25 @@ def test_synced_complete_wire_icons_skip_network(monkeypatch):
     assert player["icons"]["color2"] == 12
     assert player["icons"]["glowColor"] == 51
     assert player["icons"]["glow"] is True
+
+
+def test_b50_dynamic_height_scales_with_rows():
+    from xiaozu_bot.plugins.gdaccount import b50_render
+
+    full_old = [
+        b50.Entry(100 + i, f"Old {i}", "Easy", None, 2.0) for i in range(35)
+    ]
+    full_new = [
+        b50.Entry(b50.FIRST_22 + i, f"New {i}", "Medium", None, 6.0) for i in range(15)
+    ]
+    player = {"username": "Demo", "stats": {"stars": 100, "moons": 20, "demons": 50}, "icons": {}}
+
+    sparse_jpg = b50_render.render(full_old[:3], [], 0, {}, player)
+    full_jpg = b50_render.render(full_old, full_new, 1, {}, player)
+    assert sparse_jpg.startswith(b"\xff\xd8\xff")
+    assert full_jpg.startswith(b"\xff\xd8\xff")
+    with Image.open(BytesIO(sparse_jpg)) as sparse_img, Image.open(BytesIO(full_jpg)) as full_img:
+        assert sparse_img.width == 1600 and full_img.width == 1600
+        assert sparse_img.height == b50_render.compute_height(3, 0)
+        assert full_img.height == b50_render.compute_height(35, 15)
+        assert sparse_img.height < full_img.height

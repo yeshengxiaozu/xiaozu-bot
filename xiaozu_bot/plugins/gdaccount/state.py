@@ -48,6 +48,22 @@ def needs_confirmation(old, new):
     return False
 
 
+def same_local_player(old, new) -> bool:
+    """Return True when two local imports belong to the same GD player."""
+    if not old or not new:
+        return False
+    a, b = old.get("account") or {}, new.get("account") or {}
+    aid_a, aid_b = a.get("account_id"), b.get("account_id")
+    if aid_a or aid_b:
+        return bool(aid_a and aid_b and aid_a == aid_b)
+    pid_a, pid_b = a.get("player_id"), b.get("player_id")
+    if pid_a or pid_b:
+        return bool(pid_a and pid_b and pid_a == pid_b)
+    name_a = str(a.get("username") or "").strip().casefold()
+    name_b = str(b.get("username") or "").strip().casefold()
+    return bool(name_a and name_b and name_a == name_b)
+
+
 class AccountStore:
     def __init__(self, folder) -> None:
         self.profiles = Profiles(folder / "state.json")
@@ -56,6 +72,10 @@ class AccountStore:
     def delete(self, key):
         with self.lock, self.profiles.change() as draft:
             draft["profiles"].pop(key, None)
+        from . import config_store, remote
+
+        config_store.prefs_store.clear_local(key)
+        remote.bump_selection_version(key)
 
     def replace(self, key, new, *, confirmed=False):
         with self.lock:
@@ -63,7 +83,12 @@ class AccountStore:
             if not confirmed and needs_confirmation(old, new):
                 return False
             self.profiles.put(key, new)
-            return True
+        from . import config_store, remote
+
+        if old and not same_local_player(old, new):
+            config_store.prefs_store.clear_local(key)
+        remote.bump_selection_version(key)
+        return True
 
     def status(self, key, level_id):
         if self.profiles.read_only:

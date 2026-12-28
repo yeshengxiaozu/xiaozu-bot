@@ -411,10 +411,11 @@ def _tiers(canvas, draw, section, y):
     _panel(draw, MARGIN, y, INNER, 337)
     _title(draw, y, "GDDL Tier Split",
            f"{section.tiered_total} tiered clears    /    Max T{section.max_tier}")
-    step = min(335, 1352 // section.column_count)
-    left = (WIDTH - step * section.column_count) // 2
+    slot = 1352 // section.column_count
+    col_w = min(440, slot)
+    left = (WIDTH - slot * section.column_count) // 2
     for col, cells in enumerate(section.columns):
-        x = left + step * col + 8
+        x = left + slot * col + 8
         for row, cell in enumerate(cells):
             cy = y + 100 + row * 51
             if 1 <= cell.tier <= 39:
@@ -422,13 +423,16 @@ def _tiers(canvas, draw, section, y):
                 _paste(canvas, badge, x + 23, cy, 46, 46)
             else:
                 _label(draw, x + 23, cy, cell.tier, 20, 44, MUTED, "mm")
-            span = step - 66
+            span = col_w - 66
             bar = log_bar_width(cell.count, section.max_cell_count, span)
             if bar:
                 tone = "#e5def8" if cell.tier <= 5 else "#f0d3f0" if cell.tier <= 10 else (
                     "#ffcfc4" if cell.tier <= 20 else "#fbdcc7" if cell.tier <= 30 else "#efbfdc"
                 )
-                draw.rounded_rectangle((x + 56, cy - 18, x + 56 + bar, cy + 18), min(8, bar // 2), tone)
+                # Keep positive pills wide enough to enclose the digit at high max_cell_count.
+                min_pill = ceil(_font(28, True, False).getlength(str(cell.count))) + 14
+                bar_w = min(span, max(bar, min_pill))
+                draw.rounded_rectangle((x + 56, cy - 18, x + 56 + bar_w, cy + 18), min(8, bar_w // 2), tone)
             _label(draw, x + 62, cy, cell.count, 28, span - 8, "#a79fa8" if cell.is_zero else INK)
 
 
@@ -494,5 +498,5 @@ def render(
     if model.collection.visible:
         _collection(canvas, draw, model.collection, y, collection_h)
     out = BytesIO()
-    canvas.save(out, "PNG")
+    canvas.save(out, "JPEG", quality=93, subsampling=0)
     return out.getvalue()

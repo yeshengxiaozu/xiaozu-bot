@@ -57,10 +57,21 @@ XOR = bytes(i ^ 11 for i in range(256))
 # Pre-XOR byte values that decode to b"=\0\r\n" so trailing trim stays zero-copy.
 _TRIM_PRE_XOR = frozenset(b ^ 11 for b in b"=\0\r\n")
 _LEVEL_FIELDS = frozenset(
-    {"k1", "k18", "k19", "k20", "k23", "k25", "k26", "k74", "k88"}
+    {"k1", "k18", "k19", "k20", "k23", "k25", "k26", "k74", "k76", "k88"}
 )
+_DEMON_DIFF_CODES = {
+    0: "Hard",
+    3: "Easy",
+    4: "Medium",
+    5: "Insane",
+    6: "Extreme",
+}
 _DOC_FIELDS = frozenset({"GJA_001", "GJA_003", "playerName", "playerUserID"})
-_SELECTED_SECTIONS = frozenset(TABLES.keys() | {"GS_value", "GS_completed"})
+_SELECTED_SECTIONS = frozenset(
+    TABLES.keys() | {"GS_value", "GS_completed", "GS_3", "GS_4", "GS_8"}
+)
+_USER_COIN_KEY = re.compile(r"^([1-9][0-9]{0,9})_([1-3])(?:_(g|[1-9][0-9]{0,9}))?$")
+_SECRET_COIN_KEY = re.compile(r"^unique_([1-9][0-9]?)_([1-3])$")
 
 
 def number(value, maximum=2147483647):
@@ -455,6 +466,16 @@ def detail(row, kind, raw_id):
     deltas = None
     if pb and len(pb) <= 512 and re.fullmatch(r"[0-9]{1,3}(,[0-9]{1,3})*,?", pb):
         deltas = [int(x) for x in pb.rstrip(",").split(",")]
+    stars = number(row.get("k26"), 255)
+    demon_diff = None
+    if row.get("k25") == "1" and stars == 10:
+        raw_k76 = row.get("k76")
+        if raw_k76 is None:
+            # GD's DS_Dictionary omits k76 when m_demonDifficulty == 0 (Hard Demon).
+            demon_diff = "Hard"
+        else:
+            code = number(raw_k76, 10)
+            demon_diff = _DEMON_DIFF_CODES.get(code)
     return (
         f"{namespace}:{level}",
         source,
@@ -464,16 +485,43 @@ def detail(row, kind, raw_id):
             "normal_percent": normal,
             "practice_percent": number(row.get("k20"), 100),
             "progress_deltas": deltas,
-            "stars": number(row.get("k26"), 255),
+            "stars": stars,
             "length": number(row.get("k23"), 5),
+            "demon_difficulty": demon_diff,
         },
     )
+
+
+def _timely_source(slot: int) -> str:
+    origin = "event" if slot >= 200000 else "weekly" if slot >= 100000 else "daily"
+    return f"{origin}:{slot}"
+
+
+def _record_user_coin(bucket: dict, key: str | None, value: str | None) -> None:
+    if value != "1" or not key:
+        return
+    match = _USER_COIN_KEY.fullmatch(key)
+    if not match:
+        return
+    level_id = int(match.group(1))
+    coin_idx = int(match.group(2))
+    suffix = match.group(3)
+    if suffix is None:
+        source = "normal"
+    elif suffix == "g":
+        source = "gauntlet"
+    else:
+        source = _timely_source(int(suffix))
+    bucket.setdefault(f"online:{level_id}", {}).setdefault(source, set()).add(coin_idx)
 
 
 def parse(raw):
     doc = {}
     stats = {}
     wins = set()
+    unverified_coins: dict[str, dict[str, set[int]]] = {}
+    verified_coins: dict[str, dict[str, set[int]]] = {}
+    secret_coins: dict[str, set[int]] = {}
     levels = {}
     has_table = False
     for section, key, value in decode(raw):
@@ -489,6 +537,19 @@ def parse(raw):
                 and re.fullmatch(r"(?:[cndg]|[gd]?demon)_[0-9]{1,10}", key)
             ):
                 wins.add(key)
+        elif section == "GS_3":
+            _record_user_coin(unverified_coins, key, value)
+        elif section == "GS_4":
+            _record_user_coin(verified_coins, key, value)
+        elif section == "GS_8":
+            if value == "1" and key:
+                match = _SECRET_COIN_KEY.fullmatch(key)
+                if match:
+                    level_num = int(match.group(1))
+                    if level_num <= 22:
+                        secret_coins.setdefault(f"official:{level_num}", set()).add(
+                            int(match.group(2))
+                        )
         else:
             has_table = True
             if key is None:
@@ -506,13 +567,32 @@ def parse(raw):
     if not stats or not has_table:
         raise ValueError("Missing save data")
 
-    # GS_completed can occur after any level table.
-    for record in levels.values():
+    # GS_completed and coin tables can occur after any level table.
+    for original_key, record in levels.items():
         sources = record["sources"]
-        for item in sources.values():
+        lvl_verified_by_src = verified_coins.get(original_key, {})
+        lvl_unverified_by_src = unverified_coins.get(original_key, {})
+        lvl_secret = secret_coins.get(original_key, set())
+        all_slots: set[int] = set(lvl_secret)
+        verified_slots: set[int] = set(lvl_secret)
+        for src_key, item in sources.items():
             item["completed"] = (
                 not wins.isdisjoint(item.pop("checks")) or item["normal_percent"] == 100
             )
+            if original_key.startswith("official:"):
+                src_verified = lvl_secret
+                src_all = lvl_secret
+            else:
+                src_verified = lvl_verified_by_src.get(src_key, set())
+                src_unverified = lvl_unverified_by_src.get(src_key, set())
+                src_all = src_verified | src_unverified
+            item["coins"] = len(src_all)
+            item["verified_coins"] = len(src_verified)
+        for slots in lvl_verified_by_src.values():
+            verified_slots.update(slots)
+            all_slots.update(slots)
+        for slots in lvl_unverified_by_src.values():
+            all_slots.update(slots)
         completed = sorted(
             {key.split(":")[0] for key, item in sources.items() if item["completed"]}
         )
@@ -531,6 +611,8 @@ def parse(raw):
                 ),
                 default=None,
             ),
+            coins=len(all_slots),
+            verified_coins=len(verified_slots),
             # Prefer normal source metadata while keeping missing values as None.
             stars=next(
                 (r["stars"] for _, r in ordered if r["stars"] is not None),
@@ -538,6 +620,14 @@ def parse(raw):
             ),
             length=next(
                 (r["length"] for _, r in ordered if r["length"] is not None),
+                None,
+            ),
+            demon_difficulty=next(
+                (
+                    r["demon_difficulty"]
+                    for _, r in ordered
+                    if r.get("demon_difficulty") is not None
+                ),
                 None,
             ),
         )

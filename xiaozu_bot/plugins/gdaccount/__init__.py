@@ -26,7 +26,7 @@ from xiaozu_bot.utils.qq_ingress import (
     take_upload,
 )
 
-from . import network, pairing, remote
+from . import config_command, network, pairing, remote
 from .state import store
 
 
@@ -37,7 +37,7 @@ class Config(BaseModel):
 __plugin_meta__ = PluginMetadata(
     name="GD 个人档案",
     description="私聊管理个人存档",
-    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50 / *gdprofile",
+    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50 / *gdprofile / *gdconfig",
     config=Config,
 )
 
@@ -45,6 +45,7 @@ gdpair = on_command(
     "gdlink", aliases={"gdbind", "gdpair"}, force_whitespace=True, block=True
 )
 gdprofile = on_command("gdprofile", force_whitespace=True, block=True)
+gdconfig = on_command("gdconfig", force_whitespace=True, block=True)
 gdprofiles = on_command("gdprofiles", force_whitespace=True, block=True)
 gduse = on_command("gduse", force_whitespace=True, block=True)
 gdunlink = on_command("gdunlink", force_whitespace=True, block=True)
@@ -74,10 +75,12 @@ def prepare_command(bot, event):
         bot.adapter, SanitizingQQAdapter
     ):
         return "此版本仅支持 QQ 官方机器人好友私聊。请勿发送存档。"
-    previous = sessions.get(session_key(bot, event))
+    key = session_key(bot, event)
+    previous = sessions.get(key)
     if previous and previous.stage == "writing":
         return "正在保存，请稍后再试。"
     close(previous)
+    config_command.close_for(key)
     return None
 
 
@@ -128,6 +131,40 @@ async def handle_pair_reply(bot: Bot, event: Event, state: T_State):
 @gdprofiles.handle()
 async def handle_gdprofiles(bot: Bot, event: Event, arg: Message = CommandArg()):
     await manage(gdprofiles, remote.profiles, bot, event, arg)
+
+
+@gdconfig.handle()
+async def handle_gdconfig(bot: Bot, event: Event, arg: Message = CommandArg()):
+    if error := prepare_command(bot, event):
+        await gdconfig.finish(error)
+        return
+    reply = await config_command.handle_command(
+        session_key(bot, event), owner(bot, event), arg.extract_plain_text()
+    )
+    if reply:
+        await gdconfig.finish(reply)
+
+
+async def is_config_reply(bot: Bot, event: Event) -> bool:
+    if not isinstance(event, QQC2CMessageCreateEvent) or not isinstance(
+        bot.adapter, SanitizingQQAdapter
+    ):
+        return False
+    return config_command.matches_reply(
+        session_key(bot, event), event.get_plaintext()
+    )
+
+
+config_reply = on_message(rule=is_config_reply, priority=1, block=True)
+
+
+@config_reply.handle()
+async def handle_config_reply(bot: Bot, event: Event):
+    reply = await config_command.handle_reply(
+        session_key(bot, event), event.get_plaintext()
+    )
+    if reply:
+        await config_reply.finish(reply)
 
 
 @gduse.handle()
@@ -224,7 +261,7 @@ async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
     target, is_mention = _extract_profile_target(bot, arg)
     if not is_mention and target.casefold() in ("help", "帮助"):
         await gdprofile.finish(
-            "发送 *gdprofile 查看本人当前档案，或 *gdprofile <GD用户名/account_id/QQ号/@用户> 查询指定用户。"
+            "发送 *gdprofile 查看本人当前档案，或 *gdprofile <GD用户名/QQ号/@用户> 查询指定用户。"
             "群内可见昵称、外观和成绩。私聊 *gdprofiles 管理档案。"
         )
         return

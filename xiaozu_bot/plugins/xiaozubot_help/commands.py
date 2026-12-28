@@ -93,6 +93,21 @@ COMMANDS: dict[str, Cmd] = {
     "gdimport": Cmd("*gdimport", "私聊导入 GD 存档", "QQ 好友私聊，阅读说明并同意后再发送 Windows 存档。", "gd"),
     "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看当前档案统计。本地档另有导入时间及公开对账结果。", "gd"),
     "gdb50": Cmd("*gdb50", "Demon 娱乐成绩单", "按 AREDL 名次和 GDDL Tier 取本人通关的旧版 35 关和 2.2 起 15 关。版本按 ID 估算，群内可见昵称和成绩。", "gd"),
+    "gdconfig": Cmd(
+        usage="*gdconfig [mode|hardest|help]",
+        summary="设置个人主页展示偏好",
+        category="gd",
+        detail=(
+            "私聊配置本人当前档案在 *gdprofile 中的 Hardest / Top 展示偏好：\n"
+            "*gdconfig — 查看当前展示模式和两侧 Hardest\n"
+            "*gdconfig mode <auto|classic|plat|both> — 设置展示模式\n"
+            "*gdconfig hardest <关卡ID或关卡名> — 手动指定对应模式的 Hardest\n"
+            "*gdconfig hardest classic auto / plat auto — 恢复单侧自动选择\n"
+            "仅保存在 Bot 本地，不改变统计口径或 B50。"
+        ),
+        examples=("*gdconfig", "*gdconfig mode both", "*gdconfig hardest Bloodbath"),
+        constraints="仅限 QQ 好友私聊",
+    ),
     "gdlogout": Cmd("*gdlogout", "删除本地导入档", "私聊确认后仅删除本地导入档。", "gd"),
     "gduser": Cmd(
         usage="*gduser 用户名",

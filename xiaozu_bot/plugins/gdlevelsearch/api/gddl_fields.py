@@ -64,16 +64,8 @@ def is_two_player_row(row: Any) -> bool:
     return isinstance(row, dict) and row.get("mode") == "two_player"
 
 
-def normalize_snapshot_row(row: Any) -> dict[str, Any] | None:
-    """Return one GDDL search row in the shared shape used by gddl_levels.json.
-
-    v4 rows carry ``levelId`` (the in-game id), a UUID ``id`` and a ``mode``.
-    The snapshot file is read by a separate project that keys rows by ``id``,
-    so rows are stored as ``id`` = in-game id with the established field spellings and
-    two-player duplicates dropped. Returns None when a row has no usable id.
-    """
-    if not isinstance(row, dict) or is_two_player_row(row):
-        return None
+def _normalize_row_fields(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize a GDDL level row to the shared game-ID snapshot shape."""
     raw_id = row["levelId"] if "levelId" in row else row.get("id")
     if isinstance(raw_id, bool):
         return None
@@ -92,6 +84,39 @@ def normalize_snapshot_row(row: Any) -> dict[str, Any] | None:
     if "rarity" in out:
         out["rarity"] = normalize_rarity(out["rarity"])
     return out
+
+
+def normalize_snapshot_row(row: Any) -> dict[str, Any] | None:
+    """Return one solo GDDL row in the shared shape used by gddl_levels.json.
+
+    v4 rows carry ``levelId`` (the in-game id), a UUID ``id`` and a ``mode``.
+    The snapshot file is read by a separate project that keys rows by ``id``,
+    so rows are stored as ``id`` = in-game id with the established field spellings and
+    two-player duplicates dropped. Returns None when a row has no usable id.
+    """
+    if not isinstance(row, dict) or is_two_player_row(row):
+        return None
+    return _normalize_row_fields(row)
+
+
+def normalize_two_player_api_row(row: Any) -> dict[str, Any] | None:
+    """Normalize one online GDDL v4 two-player row, rejecting solo rows."""
+    if not is_two_player_row(row):
+        return None
+    try:
+        api_level_id(row)
+    except (KeyError, ValueError):
+        return None
+    return _normalize_row_fields(row)
+
+
+def normalize_two_player_snapshot_row(row: Any) -> dict[str, Any] | None:
+    """Normalize one persisted two-player sidecar row, rejecting explicit solo rows."""
+    if not isinstance(row, dict):
+        return None
+    if "mode" in row and not is_two_player_row(row):
+        return None
+    return _normalize_row_fields(row)
 
 
 def api_level_id(row: dict[str, Any]) -> int:
