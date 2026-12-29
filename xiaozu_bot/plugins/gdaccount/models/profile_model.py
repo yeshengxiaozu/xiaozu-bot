@@ -13,9 +13,12 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import plat_ranking, read_model
+
+if TYPE_CHECKING:
+    from ...gdlevelsearch.api.rated_plat import RatedPlat
 
 DEMON_DIFFICULTIES: tuple[str, ...] = (
     "Easy",
@@ -224,6 +227,8 @@ class CatalogSnapshot:
     solo_levels: frozenset[str] = frozenset()
     plat_ranking_index: plat_ranking.PlatRankingIndex | None = None
 
+    rated_plat: Mapping[int, RatedPlat] = field(default_factory=dict)
+
     def get_plat_ranking(self) -> plat_ranking.PlatRankingIndex:
         if self.plat_ranking_index is not None:
             return self.plat_ranking_index
@@ -265,6 +270,8 @@ class CatalogSnapshot:
     def lookup_name(self, namespace: str, level_id: int) -> str | None:
         if namespace == "official":
             return OFFICIAL_MAIN_LEVEL_NAMES.get(level_id)
+        if level_id in self.rated_plat:
+            return self.rated_plat[level_id].name
         row = self.gddl.get(level_id) or self.gddl_two_player.get(level_id)
         if row and row.name:
             return row.name
@@ -295,6 +302,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         cache,
         gddl_store,
         platapi,
+        rated_plat,
         unratedlevels,
     )
 
@@ -402,6 +410,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         gddl_fetched_at=gddl_stamp,
         extra_name_lookup=_disk_name if include_level_cache else None,
         plat_ranking_index=ranking_index,
+        rated_plat=rated_plat.by_id,
     )
 
 
@@ -519,7 +528,7 @@ class ClassifiedLevel:
     namespace: str
     level_id: int
     mode: str  # "classic" | "plat" | "unknown"
-    mode_source: str  # "profile_length" | "aredl" | "arepl" | "platinfo" | "gddl_tier_fallback" | "official" | "conflict" | "unknown"
+    mode_source: str  # "profile_length" | "aredl" | "arepl" | "platinfo" | "rated_plat" | "gddl_tier_fallback" | "official" | "conflict" | "unknown"
     category: str  # "demon" | "non_demon" | "unrated" | "official" | "conflict" | "unknown"
     demon_difficulty: str | None  # "Easy".."Extreme" or None (unclassified demon)
     non_demon_bucket: str | None  # "auto".."insane" or None
@@ -1110,7 +1119,8 @@ def _infer_mode_without_length(
     in_arepl = level_id in catalog.arepl
     in_platinfo = level_id in catalog.platinfo
 
-    if in_aredl and (in_arepl or in_platinfo):
+    in_rated_plat = level_id in catalog.rated_plat
+    if in_aredl and (in_arepl or in_platinfo or in_rated_plat):
         return "unknown", "conflict"
     if in_aredl:
         return "classic", "aredl"
@@ -1118,6 +1128,9 @@ def _infer_mode_without_length(
         return "plat", "arepl"
     if in_platinfo:
         return "plat", "platinfo"
+
+    if in_rated_plat:
+        return "plat", "rated_plat"
 
     # GDDL only assigns numeric Tier 1..39 to Classic Demons; allow this
     # fallback strictly when length is absent (e.g. local imports).
@@ -1142,6 +1155,8 @@ def _resolve_demon_difficulty(
         if row and row.difficulty in _DEMON_DIFFICULTY_SET:
             return row.difficulty
         return "Extreme" if catalog.classic_rank(level_id) else None
+    if mode == "plat" and level_id in catalog.rated_plat:
+        return catalog.rated_plat[level_id].difficulty
     gddl_row = catalog.gddl.get(level_id)
     if gddl_row is not None and gddl_row.difficulty in _DEMON_DIFFICULTY_SET:
         return gddl_row.difficulty
@@ -1288,6 +1303,7 @@ def classify_level(
         or level_id in catalog.aredl_solo
         or level_id in catalog.aredl_two_player
         or level_id in catalog.arepl
+        or (mode == "plat" and level_id in catalog.rated_plat)
         or (plat_row is not None and plat_row.pemonlist is not None)
     )
     if confirmed_rated_demon:

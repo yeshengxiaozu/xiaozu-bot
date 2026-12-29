@@ -23,6 +23,7 @@ from .jobs import (
     pemonlist,
     platbatch,
     platdiff,
+    rated_plat,
     ratedplus,
     sfh,
     tpl,
@@ -46,6 +47,7 @@ JOBS: dict[str, Callable[..., object]] = {
     "platbatch": platbatch.batch_process,
     "sfh": sfh.fetch,
     "ratedplus": ratedplus.fetch,
+    "rated_plat": rated_plat.fetch,
     "demon_totals": demon_totals.fetch,
     "getmetadata": getmetadata.main,
 }
@@ -76,6 +78,7 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "platbatch": ("plat_combined.json",),
     "sfh": ("nong_index.json",),
     "ratedplus": ("ratedplus.json",),
+    "rated_plat": ("rated_plat.json",),
     "demon_totals": ("demon_totals.json",),
     "getmetadata": (),
 }

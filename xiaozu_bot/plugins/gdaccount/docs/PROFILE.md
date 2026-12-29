@@ -16,6 +16,7 @@
 - **外观优先使用档案数据**。此前误将 Mod/Server 协议键 `color`/`color3` 当成 `color1`/`glowColor` 读取，导致主色静默回退为 `0`（荧光绿）、辉光色丢失。现已通过 `read_model.normalize_icons` 统一兼容两套键名（经 `yeshengxiaozu` 实档验证 9 形态像素一致，主色 `#ff7d7d` 粉色、辉光 `#fdd4ce`），不再强制覆盖完整存档外观；仅在档案外观缺失或不完整时回退到 GD 公开资料（游客、查不到、错配或超时仍隐藏载具行）。昵称、统计和通关仍读选中档案。
 - 综合档宏观累计取逐项最大值，单设备只切统计和外观。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
 - 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。[save.py](../services/save.py) 导入时读取这两项。早期三份试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
+- 缺少 length 时，除 AREPL、Platinfo 外，也按 Boomlings 全量 Rated Plat Demon 索引确认平台关和 Demon 资格。与 AREDL 冲突时保留未知模式，GDDL rating 为空本身不能证明是平台关。普通平台关优先采用官方子难度，缺少社区名次和真实 Tier 时沿用官方难度估位。Top、Demon Split、活动和进度卡共用分类，2P 仍按声明区分。
 - 2P 与手选规则已由 [配置说明](PROFILE_SETTINGS.md) 更新，默认 Duo，可声明 Solo。
 - 有候选时模式占比达到 20% 或可靠全集完成率达到 50% 可展开，手选保留该侧，合计不足五张用紧凑布局。Classic 排名见 `rank_classic_candidates`；Plat 排名见 [plat_ranking.py](../models/plat_ranking.py) 与 `rank_plat_candidates`：每个有效通关的 Rated Plat Demon 均进入候选池，全目录按 AREPL MainList 内部顺序桶插入 Pemonlist 独有项，两榜均无名次时按加权单调回归映射的真实普通 Platinfo Tier（含缺档线性插值与超 13 档外推）或官方 Demon 难度参考档（Easy=1、Medium=2、Hard=3、Insane=4.5、Extreme=Tier 6 最靠后样本门槛，对外只展示真实来源或官方难度，绝不伪造排名/Tier）统一排序；Duo 2P 缺双人数据与未知官方难度入未定序尾部，不借单人排名。目录层由 [platbatch.py](../../gdlevelsearch/updater/jobs/platbatch.py) 隔离挑战/变体词条并保留无 Tier 的普通 Pemonlist 条目。
 

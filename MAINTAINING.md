@@ -156,4 +156,6 @@ GD 插件与独立更新脚本统一从 `xiaozu_bot.utils.http_client` 导入请
 
 每日主更新独立执行 demon_totals，可在仓库根目录单跑 python scripts/run_updater.py demon_totals。按 Classic、Plat 各五档串行读取 Boomlings 首页分页总数，间隔一秒。gdlevelsearch/data/demon_totals.json 记录 UTC 日期和十档原始总数。遇到 403、429、空页、截断上限或模式与难度不符立即停止，整批沿用旧文件，不阻塞其他分支。定时更新后由 reload_all() 重载，单独运行脚本后需让运行中的 Bot 重载。
 
+每日 03:00 主更新独立执行 `rated_plat`，可用 `python scripts/run_updater.py rated_plat` 单独刷新。按 Boomlings 的 Rated、Plat 和五档 Demon 筛选条件逐页读取，每页间隔一秒。校验总数、偏移、页长、星月、模式、难度和全局 ID 唯一性后才发布 `gdlevelsearch/data/rated_plat.json`。任一档失败保留旧索引，不影响社区榜或分母任务。定时任务自动重载，独立脚本执行后需重载 Bot 缓存。
+
 主页查询只读内存。首次缺快照时隐藏 Collection。单档达到 30% 才显示，实际通关超过快照时以通关数作为展示分母，保留原始快照供排查。

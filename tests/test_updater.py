@@ -45,6 +45,7 @@ from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import (
     pemonlist,
     platbatch,
     platdiff,
+    rated_plat,
     ratedplus,
     sfh,
     tpl,
@@ -163,6 +164,7 @@ class TestPaths:
             "plat_combined.json",
             "nong_index.json",
             "ratedplus.json",
+            "rated_plat.json",
             "demon_totals.json",
         )
 
@@ -451,6 +453,7 @@ class TestRunnerTables:
             "platbatch": platbatch.batch_process,
             "sfh": sfh.fetch,
             "ratedplus": ratedplus.fetch,
+            "rated_plat": rated_plat.fetch,
             "demon_totals": demon_totals.fetch,
             "getmetadata": getmetadata.main,
         } == runner.JOBS
@@ -4996,3 +4999,49 @@ def test_demon_totals_batch(data_dirs, stub_httpx, monkeypatch, failure):
     _write_json(previous, {"classic": {}})
     api.reload()
     assert api.snapshot() is totals
+
+@pytest.mark.parametrize("failure", [None, "duplicate", "short", "changed", "wrong_mode"])
+def test_rated_plat_pages(data_dirs, stub_httpx, monkeypatch, failure):
+    api = gdlevelsearch.rated_plat
+    monkeypatch.setattr(api, "DATA_DIR", data_dirs.data)
+    monkeypatch.setattr(api, "by_id", {})
+    monkeypatch.setattr(rated_plat, "PAGE_DELAY", 0)
+
+    def respond(request):
+        data = urllib.parse.parse_qs(request.content.decode())
+        assert [data[k][0] for k in ("star", "diff", "len")] == ["1", "-2", "5"]
+        index = int(data["demonFilter"][0])
+        offset = int(data["page"][0]) * 10
+        code = (3, 4, 0, 5, 6)[index - 1]
+        total = 11
+        start = index * 100 + offset
+        length = 5
+        if offset and index == 5:
+            if failure == "short":
+                return httpx.Response(200, text="-1")
+            if failure == "duplicate":
+                start = 100
+            if failure == "changed":
+                total = 12
+            if failure == "wrong_mode":
+                length = 3
+        rows = "|".join(
+            f"1:{i}:2:Name:15:{length}:17:1:18:10:43:{code}"
+            for i in range(start, start + min(10, total - offset))
+        )
+        return httpx.Response(200, text=f"{rows}###{total}:{offset}:10#hash")
+
+    stub_httpx.post("getGJLevels21.php", respond)
+    if failure:
+        with pytest.raises(ValueError):
+            rated_plat.fetch()
+        assert not (data_dirs.staging / api.FILE).exists()
+        return
+    runner.JOBS["rated_plat"]()
+    assert paths.publish(allowed=runner.OUTPUTS["rated_plat"]) == [api.FILE]
+    api.reload()
+    assert len(api.by_id) == 55
+    assert api.by_id[310] == api.RatedPlat("Name", "Hard")
+    _write_json(data_dirs.data / api.FILE, {"levels": []})
+    api.reload()
+    assert len(api.by_id) == 55

@@ -3046,3 +3046,32 @@ def test_save_k76_fallback_respects_online_catalog_priority():
 
 
 
+
+def test_imported_plat_demons_without_lengths():
+    from xiaozu_bot.plugins.gdlevelsearch.api.rated_plat import RatedPlat
+
+    rows = {
+        138530778: RatedPlat("Really Fun Sorting", "Hard"),
+        130554388: RatedPlat("D0ublecr0ssed", "Medium"),
+        134077341: RatedPlat("Level Devil", "Easy"),
+    }
+    catalog = pm.CatalogSnapshot(
+        rated_plat=rows,
+        gddl={138530778: pm.GddlEntry(138530778, "Really Fun Sorting", "Hard", None)},
+        platinfo={134077341: pm.PlatCatalogEntry(134077341, "Level Devil", "1 - BEGINNER")},
+    )
+    account = _make_account([
+        _make_level(i, stars=None, length=None, attempts=n)
+        for i, n in zip(rows, (4, 324, 58), strict=True)
+    ])
+    model = pm.build_profile_model(account, catalog)
+    assert [e.level_id for e in model.top.plat.entries] == list(rows)
+    assert [e.rank_source for e in model.top.plat.entries] == [
+        "official_difficulty", "official_difficulty", "platinfo_tier"
+    ]
+    assert catalog.lookup_name("online", 130554388) == "D0ublecr0ssed"
+    assert list(model.demon_split.plat.counts.values()) == [1, 1, 1, 0, 0]
+    assert model.demon_split.plat.all == model.top.plat_demons == 3
+    assert pm._infer_mode_without_length(138530778, pm.CatalogSnapshot(gddl=catalog.gddl)) == (
+        "unknown", "unknown"
+    )

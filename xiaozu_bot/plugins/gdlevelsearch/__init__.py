@@ -22,6 +22,7 @@ from .api import (
     listsapi,
     nlwapi,
     platapi,
+    rated_plat,
     ratedplusapi,
     unratedlevels,
 )
@@ -63,6 +64,7 @@ def reload_all(offline: bool = False) -> None:
         ("plat", platapi),
         ("aredl", aredlapi),
         ("lists", listsapi),
+        ("rated_plat", rated_plat),
         ("ratedplus", ratedplusapi),
         ("unrated", unratedlevels),
         ("nong", draw),

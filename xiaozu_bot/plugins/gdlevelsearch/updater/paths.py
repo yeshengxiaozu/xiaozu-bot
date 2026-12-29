@@ -32,6 +32,7 @@ PUBLISHED_FILES = (
     "plat_combined.json",
     "nong_index.json",
     "ratedplus.json",
+    "rated_plat.json",
     "demon_totals.json",
 )
 

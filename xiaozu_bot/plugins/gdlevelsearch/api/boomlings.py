@@ -323,10 +323,10 @@ def _search_levels(
     )
 
 
-def rated_demon_page(demon_filter: int, *, platformer: bool) -> SearchPage:
-    """Read a single first page for a scheduled count, without retries."""
+def rated_demon_page(demon_filter: int, *, platformer: bool, page: int = 0) -> SearchPage:
+    """Read one filtered Rated Demon page, without retries."""
     return _search_levels(
-        query="", diff=-2, demon_filter=demon_filter, star=True,
+        query="", page=page, diff=-2, demon_filter=demon_filter, star=True,
         lengths="5" if platformer else "0,1,2,3,4", raise_on_request_error=True,
     )
 
