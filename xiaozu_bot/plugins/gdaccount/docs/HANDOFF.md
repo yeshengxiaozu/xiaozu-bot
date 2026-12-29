@@ -2,6 +2,12 @@
 
 [命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
 
+## 2026-12-30 · 字体修复（本地已验证，尚未部署）
+
+启动时的 Fontconfig 默认配置报错来自未使用的 HTMLKit。已移除依赖和 NoneBot 自动加载项。现有 GD 图片由 Pillow 直接渲染，无需额外安装 Fontconfig。Mac 的固定苹方路径不存在时，资料卡、进度图和 B50 增加 STHeiti Medium 备选。
+
+Mac 隔离加载第三方插件，移除前后警告从 1 条降至 0 条。使用相同华文黑体和 Pusab 的中英文样图像素一致。禁用 HTMLKit 导入后全套测试 2311 项通过，1 项跨仓跳过。补齐 Server 路径并加入字体用例后，相关 106 项全部通过。下次部署须同步 pyproject.toml 和渲染代码，重启后核对新日志和中文出图。
+
 ## 2026-12-30 · v1.1.0 上线
 
 Server v0.12.0（7617ab5）、Mac Bot、Mod v1.1.0（ac51c29）已依次上线。下方 12 月 29 日的部署状态仅作历史记录。

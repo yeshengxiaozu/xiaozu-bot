@@ -39,6 +39,7 @@ RESAMPLE = Image.Resampling.LANCZOS
 def _font(size, display, cjk):
     if cjk:
         for path in ("C:/Windows/Fonts/msyh.ttc", "/System/Library/Fonts/PingFang.ttc",
+                     "/System/Library/Fonts/STHeiti Medium.ttc",
                      "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"):
             if Path(path).is_file():
                 return ImageFont.truetype(path, size)

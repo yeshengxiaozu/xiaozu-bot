@@ -44,6 +44,7 @@ def font(size, display=False, cjk=False):
         for path in (
             "C:/Windows/Fonts/msyh.ttc",
             "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         ):
             if Path(path).is_file():

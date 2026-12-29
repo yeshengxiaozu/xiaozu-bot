@@ -11,7 +11,7 @@
 走的是和 bot 里一模一样的 search_by_name / getlevelinfo / create_image_from_gdlevel，
 只是最后一步 bot.send 换成了写文件，所以出来的图应该和群里收到的一样。
 
-不需要装 onebot 适配器和 htmlkit —— 见 _bootstrap.py 的说明。
+不需要装 onebot 适配器 —— 见 _bootstrap.py 的说明。
 """
 
 import argparse

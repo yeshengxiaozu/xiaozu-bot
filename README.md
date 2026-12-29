@@ -82,7 +82,7 @@ python bot.py
 - 本地 LLM 地址、各插件开关走环境变量 / 配置文件；密钥别明文提交。
 - OneBot V11 与 QQ 两个适配器都注册了，图片、音频等媒体发送统一走
   `xiaozu_bot/utils/adapter_compat.py`。
-- 出图依赖 `nonebot_plugin_htmlkit`。
+- GD 图片使用 Pillow 渲染。
 
 ## 目录
 

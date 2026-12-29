@@ -2124,6 +2124,21 @@ def test_default_profile_skips_activity():
     assert bundle.activity_view is None
 
 
+def test_mac_cjk_font_without_pingfang(monkeypatch):
+    from pathlib import Path
+
+    from PIL import ImageFont
+
+    from xiaozu_bot.plugins.gdaccount.render import b50_render, profile_render
+
+    available = "/System/Library/Fonts/STHeiti Medium.ttc"
+    monkeypatch.setattr(Path, "is_file", lambda path: path.as_posix() == available)
+    monkeypatch.setattr(ImageFont, "truetype", lambda path, size: (path, size))
+    for loader in (profile_render._font, b50_render.font):
+        assert loader.__wrapped__(24, False, True) == (available, 24)
+        assert loader.__wrapped__(24, True, False)[0].endswith("PUSAB.TTF")
+
+
 def test_static_profile_render_layouts():
     from io import BytesIO
 

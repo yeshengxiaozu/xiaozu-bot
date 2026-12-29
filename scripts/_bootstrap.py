@@ -1,7 +1,7 @@
 """让 gdlevelsearch 的子模块能脱离 bot 进程被 import。
 
 `import xiaozu_bot.plugins.gdlevelsearch.draw` 会先执行包的 __init__.py，
-而那个 __init__.py 要拉 onebot 适配器、htmlkit、注册 matcher —— 只有真在
+而那个 __init__.py 要拉 onebot 适配器、注册 matcher —— 只有真在
 bot 里跑才装得齐。
 
 这里往 sys.modules 里塞一个同名的空壳包（把 __path__ 指对），Python 就不会
