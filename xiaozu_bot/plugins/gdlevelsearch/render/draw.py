@@ -29,6 +29,7 @@ from ..api.unratedlevels import UnratedLevels
 from ..paths import PLUGIN_DIR, RES_DIR
 from ..services import prefetch
 from ..services.performance import measure
+from .special_themes import SpecialTheme, pick_special_theme, render_special_background
 from .theme import (
     CANVAS_H,
     CANVAS_W,
@@ -203,7 +204,11 @@ def _base_background(left_bg_path: Path) -> Image.Image:
     return base
 
 
-def _draw_background(data: LevelRenderData) -> Image.Image:
+def _draw_background(
+    data: LevelRenderData, theme: SpecialTheme | None = None
+) -> Image.Image:
+    if theme is not None:
+        return render_special_background(theme)
     return _base_background(data.left_bg_path).copy()
 
 
@@ -232,7 +237,11 @@ def _draw_personal(img, draw, data, font, x, y, right, badge):
         draw_outlined_text(draw, start, text, font, fill="#FFD700", outline_width=OUTLINE_SUB)
 
 
-def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
+def _draw_main_panel(
+    img: Image.Image,
+    data: LevelRenderData,
+    theme: SpecialTheme | None = None,
+) -> Image.Image:
     draw = ImageDraw.Draw(img)
     font_title = _load_font(data.pusab_font_path, FONT_PUSAB_TITLE)
     font_sub = _load_font(data.pusab_font_path, FONT_PUSAB_SUB)
@@ -338,14 +347,21 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
     )
     y += SPACING_TIER_ROW
 
-    skillset_outline_width = 3
+    if theme is not None:
+        small_fill = theme.main_text_fill
+        small_outline = theme.main_text_outline
+        skillset_outline_width = theme.main_text_outline_width
+    else:
+        small_fill = "black"
+        small_outline = "white"
+        skillset_outline_width = 3
     draw_outlined_text(
         draw,
         (x, y),
         data.skillset_line,
         font_small,
-        fill="black",
-        outline="white",
+        fill=small_fill,
+        outline=small_outline,
         outline_width=skillset_outline_width,
     )
     y += draw.textbbox((0, 0), data.skillset_line, font=font_small)[3] + SPACING_SMALL
@@ -354,8 +370,8 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
         (x, y),
         data.song_line1,
         font_small,
-        fill="black",
-        outline="white",
+        fill=small_fill,
+        outline=small_outline,
         outline_width=skillset_outline_width,
     )
     y += SPACING_SONG_LINE
@@ -364,8 +380,8 @@ def _draw_main_panel(img: Image.Image, data: LevelRenderData) -> Image.Image:
         (x, y),
         data.song_line2,
         font_small,
-        fill="black",
-        outline="white",
+        fill=small_fill,
+        outline=small_outline,
         outline_width=skillset_outline_width,
     )
 
@@ -443,9 +459,14 @@ def _draw_thumbnail(img: Image.Image, data: LevelRenderData) -> Image.Image:
     return img
 
 
-def _draw_sidebar(img: Image.Image, data: LevelRenderData) -> Image.Image:
+def _draw_sidebar(
+    img: Image.Image,
+    data: LevelRenderData,
+    theme: SpecialTheme | None = None,
+) -> Image.Image:
     sb_rect = _sidebar_rect()
     sb_w = sb_rect[2] - sb_rect[0]
+    sb_h = sb_rect[3] - sb_rect[1]
     text_left = sb_rect[0] + SIDEBAR_TEXT_LEFT
     text_right = sb_rect[2] - SIDEBAR_TEXT_RIGHT_MARGIN
     avail_px = max(SIDEBAR_MIN_AVAIL_PX, text_right - text_left)
@@ -470,30 +491,39 @@ def _draw_sidebar(img: Image.Image, data: LevelRenderData) -> Image.Image:
     bg_height = CANVAS_H - PANEL_BOTTOM_OFFSET - bg_y_top
     img_before_sidebar = img.copy()
 
-    right_bg_img = _load_static_rgba(data.right_bg_path) if bg_height > 0 else None
-    if right_bg_img is not None:
-        try:
-            crop_w = min(right_bg_img.width, sb_w + 1)
-            crop_h = min(right_bg_img.height, bg_height + 20)
-            cropped = right_bg_img.crop((0, 0, crop_w, crop_h))
-            if crop_w < sb_w:
-                padded = Image.new("RGBA", (sb_w, bg_height), (0, 0, 0, 0))
-                padded.paste(cropped, (0, 0))
-                img.paste(padded, (sb_rect[0], bg_y_top), padded)
-            else:
-                img.paste(cropped, (sb_rect[0], bg_y_top), cropped)
-        except Exception as e:
-            logger.error("[gdlevelsearch.draw] ERROR: {}", e)
+    if theme is None:
+        right_bg_img = _load_static_rgba(data.right_bg_path) if bg_height > 0 else None
+        if right_bg_img is not None:
+            try:
+                crop_w = min(right_bg_img.width, sb_w + 1)
+                crop_h = min(right_bg_img.height, bg_height + 20)
+                cropped = right_bg_img.crop((0, 0, crop_w, crop_h))
+                if crop_w < sb_w:
+                    padded = Image.new("RGBA", (sb_w, bg_height), (0, 0, 0, 0))
+                    padded.paste(cropped, (0, 0))
+                    img.paste(padded, (sb_rect[0], bg_y_top), padded)
+                else:
+                    img.paste(cropped, (sb_rect[0], bg_y_top), cropped)
+            except Exception as e:
+                logger.error("[gdlevelsearch.draw] ERROR: {}", e)
+    elif white_rect_height > sb_h * 0.5:
+        # Hide the baked sidebar art when text occupies more than half the sidebar.
+        ImageDraw.Draw(img).rectangle(sb_rect, fill=theme.side_rgba)
 
+    text_fill = theme.ink_rgb if theme is not None else (0, 0, 0)
     draw = ImageDraw.Draw(img)
     for row_y, line in visible_rows:
-        draw.text((text_left, row_y), line, fill=(0, 0, 0), font=font_small)
+        draw.text((text_left, row_y), line, fill=text_fill, font=font_small)
 
     sidebar_mask = _rounded_mask((CANVAS_W, CANVAS_H), sb_rect, PANEL_RADIUS)
     return Image.composite(img, img_before_sidebar, sidebar_mask)
 
 
-def _draw_card(img: Image.Image, data: LevelRenderData) -> Image.Image:
+def _draw_card(
+    img: Image.Image,
+    data: LevelRenderData,
+    theme: SpecialTheme | None = None,
+) -> Image.Image:
     draw = ImageDraw.Draw(img)
     icon_paths = [data.tier_icon_path, *data.skill_icons]
     icons: list[Image.Image] = []
@@ -563,10 +593,11 @@ def _draw_card(img: Image.Image, data: LevelRenderData) -> Image.Image:
     card_w_int = max(1, int(block_w))
     card_h_int = max(1, int(block_h))
     card_tile = Image.new("RGBA", (card_w_int, card_h_int), (0, 0, 0, 0))
+    card_fill = theme.card_rgba if theme is not None else CARD_BG_COLOR
     ImageDraw.Draw(card_tile).rounded_rectangle(
         [0, 0, card_w_int - 1, card_h_int - 1],
         radius=CARD_BG_RADIUS,
-        fill=CARD_BG_COLOR,
+        fill=card_fill,
     )
     _alpha_composite_at(img, card_tile, (int(block_x), int(block_y)))
 
@@ -591,11 +622,12 @@ def _draw_card(img: Image.Image, data: LevelRenderData) -> Image.Image:
 
 
 def create_level_image(data: LevelRenderData) -> Image.Image:
-    img = _draw_background(data)
-    img = _draw_main_panel(img, data)
+    theme = pick_special_theme()
+    img = _draw_background(data, theme=theme)
+    img = _draw_main_panel(img, data, theme=theme)
     img = _draw_thumbnail(img, data)
-    img = _draw_sidebar(img, data)
-    img = _draw_card(img, data)
+    img = _draw_sidebar(img, data, theme=theme)
+    img = _draw_card(img, data, theme=theme)
     return img.convert("RGB")
 
 
