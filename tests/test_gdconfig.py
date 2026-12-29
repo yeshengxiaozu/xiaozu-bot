@@ -600,6 +600,7 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
     assert "当前仅展示 Plat" in direct
 
     # Direct by ID.
+    monkeypatch.setattr(config_command, "_online_metadata", lambda _: (None, None))
     by_id = await config_command.handle_command(skey, owner, "hardest 201")
     assert "已设置 Plat Hardest：Coaster Mountain (201)" in by_id
 
@@ -1091,3 +1092,87 @@ def test_all_active_adjustments_and_revert_commands():
     assert all(len(part) <= 1400 for part in chunks)
     assert "\n".join(chunks) == text
     assert "存档" not in ga.PRIVATE_ONLY
+
+
+@pytest.mark.parametrize(("length", "side"), [(0, "classic"), (5, "plat")])
+def test_pin_online_metadata_roundtrip(monkeypatch, tmp_path, length, side):
+    from xiaozu_bot.plugins.gdlevelsearch.api import boomlings
+
+    account = _make_account([
+        _make_level(777, stars=0, length=None),
+        _make_level(778, excluded=True),
+        _make_level(779, completed=False),
+    ])
+    catalog = pm.CatalogSnapshot()
+    calls = []
+
+    def lookup(query, **_):
+        calls.append(query)
+        return SimpleNamespace(levels=[
+            SimpleNamespace(level_id=999, level_name="Wrong", length=1),
+            SimpleNamespace(level_id=777, level_name="Into the Night", length=length),
+        ])
+
+    monkeypatch.setattr(boomlings, "search_levels_page", lookup)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: catalog)
+    monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: True)
+    bundle = SimpleNamespace(account=account)
+    monkeypatch.setattr(config_command, "_load_active_bundle", lambda _: (None, "k", 0, bundle))
+    for query in ("778", "779", "Into the Night", "555"):
+        config_command._prepare_hardest_sync("u", query)
+    assert not calls
+    _, reply = config_command._prepare_hardest_sync("u", "777")
+    assert "Into the Night" in reply
+    config_store.prefs_store.set_mode("k", "both")
+    store = config_store.PreferenceStore(tmp_path / "profile_prefs.json")
+    prefs = store.get("k")
+    assert getattr(prefs, f"{side}_hardest") == "online:777"
+    model = pm.build_profile_model(account, catalog, preferences=prefs)
+    entry = getattr(model.top, side).hardest
+    assert entry.display_name == "Into the Night" and not entry.name_missing
+    assert entry.mode == side and entry.is_manual
+    assert model.demon_split == pm.build_profile_model(account, catalog).demon_split
+    assert calls == ["777"]
+    store.clear_hardest_if_matches("k", [(side, "online:777")])
+    assert getattr(store.get("k"), f"{side}_hardest_name") is None
+
+
+def test_pin_backfill_deduplicates_and_preserves_edits(monkeypatch):
+    store = config_store.prefs_store
+    for key in ("a", "b", "c"):
+        store.state.put(key, {"classic_hardest": "online:13519"})
+    calls = []
+
+    def lookup(level_id):
+        calls.append(level_id)
+        store.set_hardest("c", "classic", "online:7", "New")
+        return "The Nightmare", "classic"
+
+    monkeypatch.setattr(config_command, "_online_metadata", lookup)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: pm.CatalogSnapshot())
+    assert config_command.backfill_hardest_names() == 2
+    assert config_command.backfill_hardest_names() == 0
+    assert calls == [13519]
+    assert store.get("a").classic_hardest_name == "The Nightmare"
+    assert store.get("c").classic_hardest_name == "New"
+    store.set_hardest("a", "classic", None)
+    assert store.get("a").classic_hardest_name is None
+
+
+def test_pin_metadata_mismatch_and_failure(monkeypatch):
+    from xiaozu_bot.plugins.gdlevelsearch.api import boomlings
+
+    chosen = config_command.HardestCandidate("online:7", "online", 7, "unknown", None, "Level #7")
+    other = SimpleNamespace(level_id=8, level_name="Wrong", length=5)
+    monkeypatch.setattr(boomlings, "search_levels_page", lambda *a, **k: SimpleNamespace(levels=[other]))
+    assert config_command._resolve_pin(chosen) is None
+    known = config_command.HardestCandidate("online:7", "online", 7, "classic", "Old", "Old")
+    other.level_id = 7
+    assert config_command._resolve_pin(known) is None
+
+    def fail(*a, **k):
+        raise TimeoutError
+
+    monkeypatch.setattr(boomlings, "search_levels_page", fail)
+    assert config_command._resolve_pin(known) == known
+    assert config_command._resolve_pin(chosen) is None

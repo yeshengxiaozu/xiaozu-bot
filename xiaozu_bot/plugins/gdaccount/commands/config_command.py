@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from nonebot import logger
 
@@ -58,6 +58,7 @@ class HardestCandidate:
     name: str | None
     display_name: str
     author: str | None = None
+    by_id: bool = False
 
 
 @dataclass(eq=False, repr=False)
@@ -278,10 +279,62 @@ def _reset_hardest_sync(owner: str, side: str) -> str:
     return f"已恢复 {_MODE_LABELS[side]} Hardest 为自动选择。发送 *gdprofile 查看效果。{undo}"
 
 
-def _update_pin(pref_key, side, key):
+def _online_metadata(level_id: int) -> tuple[str | None, str | None]:
+    from ...gdlevelsearch.api import boomlings
+
+    try:
+        page = boomlings.search_levels_page(str(level_id), raise_on_request_error=True)
+        for level in page.levels:
+            if level.level_id != level_id:
+                continue
+            length = level.length
+            mode = None
+            if type(length) is int and 0 <= length <= 5:
+                mode = "plat" if length == 5 else "classic"
+            name = level.level_name
+            return (name.strip() or None if isinstance(name, str) else None), mode
+    except Exception as exc:
+        logger.warning(f"[gdconfig] Hardest {level_id}: {type(exc).__name__}")
+    return None, None
+
+
+def backfill_hardest_names() -> int:
+    prefs = config_store.prefs_store
+    pending = prefs.missing_names()
+    if not pending:
+        return 0
+    catalog = profile_model.load_local_catalog(include_level_cache=True)
+    cache = {}
+    count = 0
+    for key, side, pin in pending:
+        namespace, level_id = profile_model.parse_original_key(pin)
+        if pin not in cache:
+            name, mode = _online_metadata(level_id) if namespace == "online" else (None, "classic")
+            cache[pin] = (name or catalog.lookup_name(namespace, level_id), mode)
+        name, mode = cache[pin]
+        if name and mode in (None, side):
+            count += prefs.fill_name(key, side, pin, name)
+    return count
+
+
+def _resolve_pin(chosen: HardestCandidate) -> HardestCandidate | None:
+    if chosen.namespace != "online":
+        return chosen
+    name, mode = _online_metadata(chosen.level_id)
+    if mode and chosen.mode not in ("unknown", mode):
+        return None
+    if not mode and chosen.mode == "unknown":
+        return None
+    return replace(
+        chosen, mode=mode or chosen.mode, name=name or chosen.name,
+        display_name=name or chosen.display_name,
+    )
+
+
+def _update_pin(pref_key, side, key, name=None):
     with config_store.prefs_store.lock:
         previous = getattr(config_store.prefs_store.get(pref_key), f"{side}_hardest")
-        prefs = config_store.prefs_store.set_hardest(pref_key, side, key)
+        prefs = config_store.prefs_store.set_hardest(pref_key, side, key, name)
     target = previous or f"{side} auto"
     return prefs, _undo([f"hardest {target}"]) if previous != key else ""
 
@@ -294,6 +347,7 @@ def _collect_hardest_candidates(
     result: list[HardestCandidate] = []
     exact = profile_model.parse_original_key(query.casefold())
     numeric = int(query) if query.isascii() and query.isdigit() else None
+    by_id = exact is not None or numeric is not None
     for original_key, level in account.levels.items():
         if exact and original_key != query.casefold():
             continue
@@ -311,7 +365,8 @@ def _collect_hardest_candidates(
             catalog=catalog,
             save_demon_difficulty=level.demon_difficulty,
         )
-        if not all_levels and classified.mode not in ("classic", "plat"):
+        can_resolve = by_id and classified.mode_source == "unknown" and level.length is None
+        if not all_levels and classified.mode == "unknown" and not can_resolve:
             continue
         name = catalog.lookup_name(level.namespace, level.level_id)
         result.append(
@@ -321,6 +376,7 @@ def _collect_hardest_candidates(
                 level_id=level.level_id,
                 mode=classified.mode,
                 name=name,
+                by_id=by_id,
                 display_name=name or f"Level #{level.level_id}",
             )
         )
@@ -389,17 +445,7 @@ def _attach_authors(items: list[HardestCandidate]) -> tuple[HardestCandidate, ..
     enriched: list[HardestCandidate] = []
     for item in items:
         author = _lookup_author(item.namespace, item.level_id)
-        enriched.append(
-            HardestCandidate(
-                original_key=item.original_key,
-                namespace=item.namespace,
-                level_id=item.level_id,
-                mode=item.mode,
-                name=item.name,
-                display_name=item.display_name,
-                author=author,
-            )
-        )
+        enriched.append(replace(item, author=author))
     return tuple(enriched)
 
 
@@ -437,15 +483,19 @@ def _prepare_hardest_sync(owner: str, query: str):
         return "message", "暂无个人档案，请私聊 *gdlink 绑定。"
     profile_id, pref_key, version, bundle = loaded
     catalog = profile_model.load_local_catalog(include_level_cache=True)
-    pool = _collect_hardest_candidates(bundle.account, catalog)
+    pool = _collect_hardest_candidates(bundle.account, catalog, query=query)
     kind, matches = _match_hardest_query(query, pool)
     if kind == "none":
         return "message", f"未在当前档案的有效通关记录中找到「{query}」，原设置未变更。"
     if kind == "direct":
         chosen = matches[0]
+        if chosen.by_id:
+            chosen = _resolve_pin(chosen)
+            if chosen is None:
+                return "message", "无法确认该关卡的模式或与档案冲突，原设置未变更。"
         if not _selection_unchanged(owner, profile_id, version):
             return "message", "当前档案已切换，原设置未变更，请重试。"
-        prefs, undo = _update_pin(pref_key, chosen.mode, chosen.original_key)
+        prefs, undo = _update_pin(pref_key, chosen.mode, chosen.original_key, chosen.name)
         return "message", _format_hardest_saved(chosen, prefs) + undo
     total = len(matches)
     shown = _attach_authors(matches[:MAX_CANDIDATES])
@@ -499,13 +549,17 @@ def _confirm_hardest_sync(
         catalog=catalog,
         save_demon_difficulty=level.demon_difficulty,
     )
-    if classified.mode != chosen.mode:
+    if classified.mode != chosen.mode or classified.mode_source == "conflict":
+        return "该关卡的模式已变化或无法判定，原设置未变更。"
+    if chosen.by_id:
+        chosen = _resolve_pin(chosen)
+    if chosen is None:
         return "该关卡的模式已变化或无法判定，原设置未变更。"
     if not _selection_unchanged(
         session.owner, session.profile_id, session.selection_version
     ):
         return "当前档案已切换，本次选择已失效，原设置未变更。"
-    prefs, undo = _update_pin(session.pref_key, chosen.mode, chosen.original_key)
+    prefs, undo = _update_pin(session.pref_key, chosen.mode, chosen.original_key, chosen.name)
     return _format_hardest_saved(chosen, prefs) + undo
 
 

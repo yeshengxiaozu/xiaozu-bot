@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from threading import RLock
 
@@ -55,6 +56,10 @@ def profile_key(owner: str, profile_id: str | None) -> str:
     return f"local:{owner}"
 
 
+def _saved_name(value: object) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
 def _entry_to_prefs(entry: object) -> profile_model.DisplayPreferences:
     if not isinstance(entry, dict):
         return profile_model.DisplayPreferences()
@@ -74,6 +79,8 @@ def _entry_to_prefs(entry: object) -> profile_model.DisplayPreferences:
         mode=mode,
         classic_hardest=classic,
         plat_hardest=plat,
+        classic_hardest_name=_saved_name(entry.get("classic_hardest_name")) if classic else None,
+        plat_hardest_name=_saved_name(entry.get("plat_hardest_name")) if plat else None,
     )
 
 
@@ -82,6 +89,8 @@ def _prefs_to_entry(prefs: profile_model.DisplayPreferences) -> dict[str, str | 
         "mode": prefs.mode,
         "classic_hardest": prefs.classic_hardest,
         "plat_hardest": prefs.plat_hardest,
+        "classic_hardest_name": prefs.classic_hardest_name,
+        "plat_hardest_name": prefs.plat_hardest_name,
     }
 
 
@@ -121,16 +130,12 @@ class PreferenceStore:
             if self.state.read_only:
                 raise remote.ServiceError(STORE_UNAVAILABLE)
             current = _entry_to_prefs(self.state.lookup(key))
-            updated = profile_model.DisplayPreferences(
-                mode=normalized,
-                classic_hardest=current.classic_hardest,
-                plat_hardest=current.plat_hardest,
-            )
+            updated = replace(current, mode=normalized)
             self._write(key, updated)
             return updated
 
     def set_hardest(
-        self, key: str, side: str, original_key: str | None
+        self, key: str, side: str, original_key: str | None, name: str | None = None
     ) -> profile_model.DisplayPreferences:
         if side not in ("classic", "plat"):
             raise ValueError(f"Unsupported mode side: {side}")
@@ -140,13 +145,35 @@ class PreferenceStore:
             if self.state.read_only:
                 raise remote.ServiceError(STORE_UNAVAILABLE)
             current = _entry_to_prefs(self.state.lookup(key))
-            updated = profile_model.DisplayPreferences(
-                mode=current.mode,
-                classic_hardest=original_key if side == "classic" else current.classic_hardest,
-                plat_hardest=original_key if side == "plat" else current.plat_hardest,
-            )
+            field = f"{side}_hardest"
+            if original_key and not name and getattr(current, field) == original_key:
+                name = getattr(current, field + "_name")
+            updated = replace(current, **{
+                field: original_key,
+                field + "_name": _saved_name(name) if original_key else None,
+            })
             self._write(key, updated)
             return updated
+
+    def missing_names(self):
+        with self.lock:
+            pending = []
+            for key in list(self.state.data["prefs"]):
+                prefs = self.get(key)
+                for side in ("classic", "plat"):
+                    pin = getattr(prefs, f"{side}_hardest")
+                    if pin and not getattr(prefs, f"{side}_hardest_name"):
+                        pending.append((key, side, pin))
+            return pending
+
+    def fill_name(self, key: str, side: str, pin: str, name: str) -> bool:
+        with self.lock:
+            prefs = self.get(key)
+            field = f"{side}_hardest"
+            if getattr(prefs, field) != pin or getattr(prefs, field + "_name"):
+                return False
+            self.set_hardest(key, side, pin, name)
+            return True
 
     def clear_hardest_if_matches(
         self, key: str | None, pairs: Iterable[tuple[str, str]]
@@ -173,6 +200,8 @@ class PreferenceStore:
                 mode=current.mode,
                 classic_hardest=classic,
                 plat_hardest=plat,
+                classic_hardest_name=current.classic_hardest_name if classic else None,
+                plat_hardest_name=current.plat_hardest_name if plat else None,
             )
             try:
                 self._write(key, updated)

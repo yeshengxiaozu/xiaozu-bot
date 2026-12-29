@@ -605,6 +605,8 @@ class DisplayPreferences:
     mode: str = DEFAULT_DISPLAY_MODE
     classic_hardest: str | None = None
     plat_hardest: str | None = None
+    classic_hardest_name: str | None = None
+    plat_hardest_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2207,6 +2209,9 @@ def build_profile_model(
             manual_ignored_reason = manual_ignored_reason or "not_effectively_completed"
             continue
         m_class = classified_levels[pinned_key]
+        # The pin slot records the selected mode. Never change aggregate stats.
+        if m_class.mode_source == "unknown" and m_level.length is None:
+            m_class = replace(m_class, mode=side)
         if m_class.mode != side:
             reason = (
                 "unknown_mode"
@@ -2216,6 +2221,9 @@ def build_profile_model(
             manual_ignored_reason = manual_ignored_reason or reason
             continue
         entry = _manual_hardest_entry(m_level, m_class, side, catalog)
+        saved_name = getattr(prefs, f"{side}_hardest_name")
+        if saved_name:
+            entry = replace(entry, name=saved_name, display_name=saved_name, name_missing=False)
         if side == "classic":
             manual_classic = entry
         else:

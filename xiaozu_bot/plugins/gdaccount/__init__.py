@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from xml.parsers.expat import errors as expat_errors
 
-from nonebot import logger, on_command, on_message
+from nonebot import get_driver, logger, on_command, on_message
 from nonebot.internal.adapter import Bot, Event, Message
 from nonebot.params import CommandArg
 from nonebot.plugin import PluginMetadata
@@ -29,6 +29,23 @@ from xiaozu_bot.utils.qq_ingress import (
 from .commands import config_command, pairing, progress_command
 from .services import network, remote
 from .storage.state import store
+
+_backfill_task: asyncio.Task | None = None
+
+
+async def _backfill_pins() -> None:
+    try:
+        count = await asyncio.to_thread(config_command.backfill_hardest_names)
+        if count:
+            logger.info(f"[gdaccount] 已补全 {count} 条手选 Hardest 关卡名")
+    except Exception as exc:
+        logger.warning(f"[gdaccount] Hardest 补全失败: {type(exc).__name__}")
+
+
+@get_driver().on_startup
+async def _start_backfill() -> None:
+    global _backfill_task
+    _backfill_task = asyncio.create_task(_backfill_pins())
 
 
 class Config(BaseModel):
