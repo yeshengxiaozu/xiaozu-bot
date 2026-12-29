@@ -14,7 +14,7 @@
 ### 容易误改的口径
 
 - **外观优先使用档案数据**。此前误将 Mod/Server 协议键 `color`/`color3` 当成 `color1`/`glowColor` 读取，导致主色静默回退为 `0`（荧光绿）、辉光色丢失。现已通过 `read_model.normalize_icons` 统一兼容两套键名（经 `yeshengxiaozu` 实档验证 9 形态像素一致，主色 `#ff7d7d` 粉色、辉光 `#fdd4ce`），不再强制覆盖完整存档外观；仅在档案外观缺失或不完整时回退到 GD 公开资料（游客、查不到、错配或超时仍隐藏载具行）。昵称、统计和通关仍读选中档案。
-- 综合档宏观累计取逐项最大值，单设备只切统计和外观。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
+- 综合档宏观累计取逐项最大值，单设备切换统计、外观和该设备的关卡名，仍沿用档案的通关判定。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
 - 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。[save.py](../services/save.py) 导入时读取这两项。早期三份试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
 - 缺少 length 时，除 AREPL、Platinfo 外，也按 Boomlings 全量 Rated Plat Demon 索引确认平台关和 Demon 资格。与 AREDL 冲突时保留未知模式，GDDL rating 为空本身不能证明是平台关。普通平台关优先采用官方子难度，缺少社区名次和真实 Tier 时沿用官方难度估位。Top、Demon Split、活动和进度卡共用分类，2P 仍按声明区分。
 - 2P 与手选规则已由 [配置说明](PROFILE_SETTINGS.md) 更新，默认 Duo，可声明 Solo。
@@ -49,7 +49,7 @@
 | A4 缺采样 | 满八天但 `no_disk_sample` 时返回 `confirmed_zero` | 模型拆四态：`hidden_gate`、`insufficient_evidence`、`partial_confirmed`、`confirmed_zero`（与 `shown`）；缺采样或仅有非严格赢局时无新增记 `insufficient_evidence`，绝不冒充零；图上对 `insufficient_evidence` 静默，对 `partial_confirmed` 照常显示已证实的 `+N` |
 | A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案仅缺有效 PB 时隐藏 | 按百分比语义处理：仅当 `1 <= normal_pb <= 99`（如 autoscroller 等，待 Mod v1.0.1 采集非 0 非 100 进度）时与 Classic 一样画进度条；`None`、`0` 和 `100` 均隐藏进度条（`100` 退回原本 Plat 已通关语义） |
 
-**后续上线顺序**：Bot 侧 A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。开启前须先核实线上服务端实际版本、v7 迁移覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）；v7 部署前先在获授权的备份副本演练迁移与回退（v6 程序拒绝 v7 库，不可直接用旧库覆盖上线后的新写入）。生产变更需另行确认范围。
+**后续上线顺序**：Bot 侧 A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。[Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md) 已到 v0.11.0 / SQLite 010。开启前须核实实际活动基线覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）。生产变更需另行确认范围。
 
 ## 保留的设计基线（自原方案迁移）
 

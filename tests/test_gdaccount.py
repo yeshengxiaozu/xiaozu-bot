@@ -104,15 +104,17 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
         + row(14, 10, 100, "<k>k26</k><i>14</i>")
         + "</d>"
         "<k>GLM_03</k><d>"
-        + row(1001, 5, 100, "<k>k26</k><i>0</i><k>k23</k><i>0</i>")
+        + row(1001, 5, 100, "<k>k2</k><s> Blue &amp; Sky </s><k>k26</k><i>0</i><k>k23</k><i>0</i>")
         + row(1002, 8, 100, "<k>k26</k><i>10</i><k>k23</k><i>5</i>")
         + row(1003, 3, 100, "<k>k26</k><i>256</i><k>k23</k><i>6</i>")
         + row(1004, 4, 100, "<k>k26</k><i>-1</i><k>k23</k><s>bad</s>")
         + row(1005, 6, 50)
+        + row(1010, 0, 0, "<k>k2</k><s>Cached Sky</s>")
         + row(1006, 7, 100, "<k>k26</k><i>10</i><k>k23</k><i>3</i>")
         + "</d>"
         "<k>GLM_10</k><d>"
-        + row(1005, 2, 100, "<k>k74</k><i>100001</i><k>k26</k><i>10</i><k>k23</k><i>4</i>")
+        + row(1010, 1, 100, "<k>k74</k><i>100002</i>")
+        + row(1005, 2, 100, "<k>k2</k><s>Weekly Star</s><k>k74</k><i>100001</i><k>k26</k><i>10</i><k>k23</k><i>4</i>")
         + "</d>"
         "<k>GLM_16</k><d>"
         + row(1006, 2, 100, "<k>k26</k><i>9</i><k>k23</k><i>5</i>")
@@ -121,6 +123,9 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     raw = base64.urlsafe_b64encode(gzip.compress(xml.encode())).translate(save.XOR)
     parsed = save.parse(raw)
     levels = parsed["levels"]
+
+    assert levels["online:1001"]["levelName"] == "Blue & Sky"
+    assert levels["online:1005"]["levelName"] == "Weekly Star"
 
     # Official level keeps its stars (>10), secret coins (GS_value and GS_8), and missing length as None.
     assert levels["official:14"]["stars"] == 14
@@ -186,6 +191,16 @@ def test_parse_preserves_stars_and_length_metadata(tmp_path):
     db = state.AccountStore(tmp_path)
     assert db.replace("u", legacy)
     assert db.replace("u", parsed)
+    assert levels["online:1010"]["levelName"] == "Cached Sky"
+    assert set(levels["online:1010"]["sources"]) == {"weekly:100002"}
+    blank = deepcopy(parsed)
+    blank["levels"]["online:1001"]["levelName"] = None
+    blank["levels"]["online:1001"]["sources"]["normal"]["levelName"] = None
+    assert db.replace("u", deepcopy(blank))
+    assert state.AccountStore(tmp_path).profiles.lookup("u")["levels"]["online:1001"]["levelName"] == "Blue & Sky"
+    blank["account"]["account_id"] = 987
+    assert db.replace("u", blank, confirmed=True)
+    assert not db.profiles.lookup("u")["levels"]["online:1001"]["levelName"]
 
 
 @pytest.mark.parametrize("bad", [b"\xab", b"\x00", b"\x1a", b"\xbf", "\u2e2e".encode(), "\u00bf".encode()])

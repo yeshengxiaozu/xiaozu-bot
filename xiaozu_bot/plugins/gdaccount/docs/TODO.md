@@ -2,6 +2,18 @@
 
 [命令说明](../README.md) · [维护交接](HANDOFF.md) · [主页与活动规则](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [配置与修正](PROFILE_SETTINGS.md)
 
+## 当前分工 · 2026-12-29
+
+按可独立验收的事项计，剩 5 项，其中 1 项可选。范围为 GDAccount，未把已完成的部署和无限期搁置项计入。
+
+| 顺序 | 事项 | 负责人和下一步 |
+| --- | --- | --- |
+| 1 | v1.0.1 Plat PB | Mod 工作区真机取证，Server 核对回执，Bot 验证进度卡。已有本地实现，避免重复开发 |
+| 2 | [v1.1.0 档案关名搜索](V1.1.0.md) | 三仓已在本地实现并联调，待真机验收及独立发布 |
+| 并行 | Collection 超额 | Bot 主查，Server 提供同一时点的脱敏对照。先解释样例，再定规则 |
+| 并行 | 主页 Activity 开放 | Bot 抽样检查证据与布局，Server 协助核对采样，独立决定开关 |
+| 可选 | 查询他人进度 | 先决定公开范围和授权方式，默认仅本人 |
+
 ## 1. `*gdprogress`（二合一：单关进度卡 + 近期动态周报，已实现）
 
 ### Phase 1 · 单关进度卡（`*gdprogress <关卡名/ID>`）
@@ -30,12 +42,13 @@
 ### 近期可执行（本地 / 发布）
 
 - [x] **本地 `.env` 验活**：已通过 `python bot.py` 实测插件加载、调度与测试号 QQ 建连正常。
-- [x] **生产机（Mac）部署同步**：2026-12-29 15:13 已备份至 `~/bot-backups/gdaccount-deploy-20261229-151256` 并完成目录重构、A1–A5、Plat 排行重构、`platbatch` 与 `*gdprogress`（暂未加入线上 `*help`）部署，4 份玩家 JSON 一致、`com.xiaozu.bot` 重启正常。
-- [ ] **生产 `plat_combined.json` 刷新核对**：待下次 03:00 主更新或手动 `*gdsearch_update` 后，核对五档覆盖数与 4 关 Easy Demon 回归。
+- [x] **生产机（Mac）部署同步**：2026-12-29 15:13 已备份至 `~/bot-backups/gdaccount-deploy-20261229-151256` 并完成目录重构、A1–A5、Plat 排行重构、`platbatch` 与 `*gdprogress`（后续已加入线上 `*help`）部署，4 份玩家 JSON 一致、`com.xiaozu.bot` 重启正常。
+- [x] **生产 Plat 缓存核对**：2026-12-29 只读检查 Mac 16:21 的 `plat_combined.json` 及 `rated_plat.json`。Easy 到 Extreme 官方数量 278/183/168/177/212，共 1018；按 ID 匹配社区普通主条目 136/109/137/161/210，其中有普通 Tier 124/109/137/161/209。此处未合并 AREPL。Maethrillian 和 Third Axis 主条目为 Pemon #517、#516，Mountain Roof 和 Zafield 只有 Deathless 派生条目，普通榜回退官方 Easy。与 `tests/test_gdprofile_model.py` 四关用例一致。
+- [x] **按 ID 手选关名及模式**：`3f3b00a` 已部署，补齐两条 The Nightmare。按名检索档案见 [v1.1.0](V1.1.0.md)。
 
 ### 待外部条件 / 取证 / 跨仓定稿
 
-- [ ] **Activity 正式开放（`*gdprofile` 开关）**：核实线上 Server 版本与 SQLite v7 迁移覆盖率 → 抽样观察真实采样缺口分布 → 校准非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等阈值 → 开启 `include_activity` / `show_activity`。
+- [ ] **Activity 正式开放（`*gdprofile` 开关）**：Server 部署记录已到 v0.11.0 / SQLite 010。抽样观察真实采样缺口分布 → 校准非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等阈值 → 开启 `include_activity` / `show_activity`。
 - [ ] **Collection 超额与 `71681909` 历史改评级**：取脱敏实档对照各入口原始记录、同步 history、GDDL 与 Boomlings 当前评级，查清超额根因后再定归类政策（当前维持展示分母 `max(分子, 分母)` 兜底）。
 - [ ] **Mod v1.0.1 Plat 非 0 非 100 进度联调**：Bot 侧 A5 与 `*gdprogress`（`1–99%` 画条、`0/100` 隐藏）均已提前就位，待 Mod v1.0.1 采集上线后实测 autoscroller 关卡。
 

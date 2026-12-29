@@ -59,6 +59,10 @@ class HardestCandidate:
     display_name: str
     author: str | None = None
     by_id: bool = False
+    alias: str | None = None
+
+    def names(self):
+        return (value.casefold() for value in (self.name, self.alias) if value)
 
 
 @dataclass(eq=False, repr=False)
@@ -218,7 +222,8 @@ def _active_adjustments(account, catalog):
         return ["当前无关卡调整。"]
     lines = [f"生效中的关卡调整（{len(labels)} 关）"]
     for key in sorted(labels, key=profile_model.parse_original_key):
-        name = catalog.lookup_name(*profile_model.parse_original_key(key))
+        level = account.levels.get(key)
+        name = (level and level.level_name) or catalog.lookup_name(*profile_model.parse_original_key(key))
         title = f"{' '.join(name.split())} ({key})" if name else key
         lines.append(f"• {title} · {' / '.join(labels[key])}")
     return lines
@@ -321,6 +326,8 @@ def _resolve_pin(chosen: HardestCandidate) -> HardestCandidate | None:
     if chosen.namespace != "online":
         return chosen
     name, mode = _online_metadata(chosen.level_id)
+    if not chosen.by_id and chosen.name:
+        name = chosen.name
     if mode and chosen.mode not in ("unknown", mode):
         return None
     if not mode and chosen.mode == "unknown":
@@ -365,10 +372,11 @@ def _collect_hardest_candidates(
             catalog=catalog,
             save_demon_difficulty=level.demon_difficulty,
         )
-        can_resolve = by_id and classified.mode_source == "unknown" and level.length is None
+        can_resolve = classified.mode_source == "unknown" and level.length is None
         if not all_levels and classified.mode == "unknown" and not can_resolve:
             continue
-        name = catalog.lookup_name(level.namespace, level.level_id)
+        catalog_name = catalog.lookup_name(level.namespace, level.level_id)
+        name = level.level_name or catalog_name
         result.append(
             HardestCandidate(
                 original_key=original_key,
@@ -377,6 +385,7 @@ def _collect_hardest_candidates(
                 mode=classified.mode,
                 name=name,
                 by_id=by_id,
+                alias=catalog_name if catalog_name != name else None,
                 display_name=name or f"Level #{level.level_id}",
             )
         )
@@ -411,7 +420,7 @@ def _match_hardest_query(
                 return "pick", id_hits
 
     # Exact case-insensitive name match.
-    exact = [c for c in pool if c.name and c.name.casefold() == q_cf]
+    exact = [c for c in pool if q_cf in c.names()]
     if len(exact) == 1:
         return "direct", exact
     if len(exact) > 1:
@@ -420,13 +429,13 @@ def _match_hardest_query(
 
     # Non-exact substring or multi-token name match always enters picker confirmation.
     tokens = q_cf.split()
-    fuzzy: list[HardestCandidate] = []
-    for item in pool:
-        if not item.name:
-            continue
-        name_cf = item.name.casefold()
-        if q_cf in name_cf or (len(tokens) > 1 and all(tok in name_cf for tok in tokens)):
-            fuzzy.append(item)
+    fuzzy = [
+        item for item in pool
+        if any(
+            q_cf in name or (len(tokens) > 1 and all(tok in name for tok in tokens))
+            for name in item.names()
+        )
+    ]
     if not fuzzy:
         return "none", []
     fuzzy.sort(
@@ -489,7 +498,7 @@ def _prepare_hardest_sync(owner: str, query: str):
         return "message", f"未在当前档案的有效通关记录中找到「{query}」，原设置未变更。"
     if kind == "direct":
         chosen = matches[0]
-        if chosen.by_id:
+        if chosen.by_id or chosen.mode == "unknown":
             chosen = _resolve_pin(chosen)
             if chosen is None:
                 return "message", "无法确认该关卡的模式或与档案冲突，原设置未变更。"
@@ -549,9 +558,11 @@ def _confirm_hardest_sync(
         catalog=catalog,
         save_demon_difficulty=level.demon_difficulty,
     )
+    if level.level_name:
+        chosen = replace(chosen, name=level.level_name, display_name=level.level_name)
     if classified.mode != chosen.mode or classified.mode_source == "conflict":
         return "该关卡的模式已变化或无法判定，原设置未变更。"
-    if chosen.by_id:
+    if chosen.by_id or chosen.mode == "unknown":
         chosen = _resolve_pin(chosen)
     if chosen is None:
         return "该关卡的模式已变化或无法判定，原设置未变更。"

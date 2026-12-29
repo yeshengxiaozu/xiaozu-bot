@@ -890,7 +890,7 @@ async def test_server_corrections_contract(monkeypatch):
         pid = link["profile"]
         remote.selected.put(owner, pid)
         c.s["data"]["levels"][0].update(
-            normal=100, completed=True, practice=100, length=3
+            normal=100, completed=True, practice=100, length=3, levelName="Server Sky"
         )
         c.s["accountId"] = 102
         c.post("device/sync", c.s, t=link["token"])
@@ -922,7 +922,8 @@ async def test_server_corrections_contract(monkeypatch):
             {"user": user, "profile": pid, "level": c.level, "practice": 0},
         )
         pref = config_store.profile_key(owner, pid)
-        config_store.prefs_store.set_hardest(pref, "classic", "online:10565740")
+        assert "Server Sky" in await config_command.handle_command(key, owner, "hardest server sky")
+        assert config_store.prefs_store.get(pref).classic_hardest == "online:10565740"
         for command, expected, undo in [
             ("2p solo", "Solo", "2p duo"),
             ("2p duo", "Duo", "2p solo"),
@@ -1176,3 +1177,89 @@ def test_pin_metadata_mismatch_and_failure(monkeypatch):
     monkeypatch.setattr(boomlings, "search_levels_page", fail)
     assert config_command._resolve_pin(known) == known
     assert config_command._resolve_pin(chosen) is None
+
+
+@pytest.mark.parametrize("device", [None, "phone", "local"])
+@pytest.mark.parametrize(("length", "side"), [(2, "classic"), (5, "plat")])
+def test_profile_name_pin(monkeypatch, tmp_path, device, length, side):
+    name = "Into the Sky"
+    if device == "local":
+        account = pm.normalize_local_profile({"levels": {"online:777": {
+            "completed": True,
+            "sources": {"normal": {"stars": 0, "length": length, "levelName": name}},
+        }}})
+    else:
+        view = _make_query_view(PROFILE_A, device=device, level_specs=[("online:777", 0, length, True)])
+        patch = dict(view, since=view["cursor"], cursor="next", completed={}, history={
+            "online:777:normal:0": dict(view["history"]["online:777:normal:0"], levelName=name),
+        })
+        updated = pm.read_model.apply_changes(view, patch)
+        account = pm.normalize_service_query(updated, PROFILE_A)
+        assert pm.normalize_service_query(view, PROFILE_A).levels["online:777"].level_name is None
+    catalog = pm.CatalogSnapshot()
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: catalog)
+    monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: True)
+    monkeypatch.setattr(config_command, "_online_metadata", lambda _: pytest.fail("unexpected lookup"))
+    bundle = SimpleNamespace(account=account)
+    monkeypatch.setattr(config_command, "_load_active_bundle", lambda _: (None, "k", 0, bundle))
+    _, reply = config_command._prepare_hardest_sync("u", "into THE sky")
+    assert name in reply
+    prefs = config_store.PreferenceStore(tmp_path / "profile_prefs.json").get("k")
+    entry = getattr(pm.build_profile_model(account, catalog, preferences=prefs).top, side).hardest
+    assert entry.display_name == name and entry.is_manual
+    assert catalog.lookup_name("online", 777) is None
+
+
+def test_profile_name_picker(monkeypatch):
+    view = _make_query_view(PROFILE_A, level_specs=[
+        ("online:777", 0, None, True), ("online:778", 0, None, True),
+        ("online:779", 0, 2, False),
+    ])
+    for row in view["history"].values():
+        row["levelName"] = "Same Name"
+    account = pm.normalize_service_query(view, PROFILE_A)
+    catalog = pm.CatalogSnapshot(unrated_names={777: "Other Name"})
+    calls = []
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: catalog)
+    monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: True)
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    monkeypatch.setattr(config_command, "_online_metadata", lambda i: (calls.append(i), "plat"))
+    bundle = SimpleNamespace(account=account)
+    monkeypatch.setattr(config_command, "_load_active_bundle", lambda _: (None, "k", 0, bundle))
+    kind, (_, _, _, items, total) = config_command._prepare_hardest_sync("u", "Same Name")
+    assert kind == "pick" and total == 2 and not calls
+    session = SimpleNamespace(owner="u", profile_id=None, pref_key="k", selection_version=0)
+    assert "Same Name" in config_command._confirm_hardest_sync(session, items[0])
+    assert calls == [777] and config_store.prefs_store.get("k").plat_hardest == "online:777"
+    pool = config_command._collect_hardest_candidates(account, catalog, all_levels=True)
+    assert len(config_command._match_hardest_query("same name", pool)[1]) == 3
+    assert config_command._match_hardest_query("other name", pool)[0] == "direct"
+
+
+def test_profile_name_guards(monkeypatch):
+    from xiaozu_bot.plugins.gdlevelsearch.api import boomlings
+
+    view = _make_query_view(PROFILE_A, level_specs=[
+        ("official:1", 1, 1, True), ("online:1", 0, 2, True), ("online:777", 0, None, True),
+    ])
+    view["history"]["official:1:normal:0"]["levelName"] = "Wrong"
+    view["history"]["online:777:normal:0"]["levelName"] = "Lost Star"
+    bundle = SimpleNamespace(account=pm.normalize_service_query(view, PROFILE_A))
+    monkeypatch.setattr(config_command, "_load_active_bundle", lambda _: (None, "k", 0, bundle))
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: pm.CatalogSnapshot())
+    monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: True)
+    monkeypatch.setattr(boomlings, "search_levels_page", lambda *_a, **_k: pytest.fail("lookup"))
+    prepare = config_command._prepare_hardest_sync
+    assert prepare("u", "1")[0] == "pick"
+    for query in ("official:1", "Stereo Madness"):
+        assert "Stereo Madness" in prepare("u", query)[1]
+    for level_id in (111, 777):
+        def lookup(*_a, level_id=level_id, **_k):
+            if level_id == 777:
+                monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: False)
+            return SimpleNamespace(levels=[SimpleNamespace(level_id=level_id, length=2, level_name="X")])
+
+        monkeypatch.setattr(boomlings, "search_levels_page", lookup)
+        prepare("u", "Lost Star")
+        assert config_store.prefs_store.get("k").classic_hardest == "official:1"

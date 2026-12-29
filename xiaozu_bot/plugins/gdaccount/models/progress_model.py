@@ -415,7 +415,7 @@ def build_single_level_progress(
         catalog=catalog,
         save_demon_difficulty=level.demon_difficulty,
     )
-    name = catalog.lookup_name(level.namespace, level.level_id)
+    name = level.level_name or catalog.lookup_name(level.namespace, level.level_id)
     display_name = name or (
         f"Official #{level.level_id}"
         if level.namespace == "official"
@@ -640,7 +640,8 @@ def _extract_recent_clears(
             elif classified.category == "demon":
                 win_stars = 10
 
-        name = catalog.lookup_name("online", level_id) or f"Level #{level_id}"
+        record = account.levels.get(original_key)
+        name = (record and record.level_name) or catalog.lookup_name("online", level_id) or f"Level #{level_id}"
         primary_badge, _ = _level_badges(
             namespace="online",
             level_id=level_id,

@@ -11,6 +11,8 @@ from xml.parsers import expat
 from defusedxml import ElementTree
 from defusedxml.common import EntitiesForbidden, ExternalReferenceForbidden
 
+from ..models.read_model import clean_level_name, original_name
+
 # Generous caps sized for a 16 GB host: streaming XOR/base64/gzip/Expat keeps
 # parser working set tiny so transient peak is ~1x MAX_FILE (the download buffer).
 MAX_FILE = 128 << 20
@@ -57,7 +59,7 @@ XOR = bytes(i ^ 11 for i in range(256))
 # Pre-XOR byte values that decode to b"=\0\r\n" so trailing trim stays zero-copy.
 _TRIM_PRE_XOR = frozenset(b ^ 11 for b in b"=\0\r\n")
 _LEVEL_FIELDS = frozenset(
-    {"k1", "k18", "k19", "k20", "k23", "k25", "k26", "k74", "k76", "k88"}
+    {"k1", "k2", "k18", "k19", "k20", "k23", "k25", "k26", "k74", "k76", "k88"}
 )
 _DEMON_DIFF_CODES = {
     0: "Hard",
@@ -250,7 +252,10 @@ def _entries(stream):
             if field_count % 2 == 0:
                 field_key = text
             else:
-                if field_key in _LEVEL_FIELDS:
+                if field_key == "k2":
+                    if tag in ("s", "string"):
+                        row[field_key] = clean_level_name(text)
+                elif field_key in _LEVEL_FIELDS:
                     row[field_key] = "1" if tag in ("t", "true") else text
                 field_key = None
             field_count += 1
@@ -481,6 +486,7 @@ def detail(row, kind, raw_id):
         source,
         {
             "attempts": attempts,
+            "levelName": row.get("k2") if namespace == "online" else None,
             "checks": checks,
             "normal_percent": normal,
             "practice_percent": number(row.get("k20"), 100),
@@ -523,6 +529,7 @@ def parse(raw):
     verified_coins: dict[str, dict[str, set[int]]] = {}
     secret_coins: dict[str, set[int]] = {}
     levels = {}
+    cached_names = {}
     has_table = False
     for section, key, value in decode(raw):
         if section is None:
@@ -556,6 +563,11 @@ def parse(raw):
                 continue
             kind = TABLES[section]
             result = detail(value, kind, key)
+            if not result and kind != "official" and value.get("k2"):
+                # A cached row may supply text, never progress or a timely identity.
+                original = number(value.get("k1") or (key if kind != "timely" else None))
+                if original:
+                    cached_names.setdefault(f"online:{original}", value["k2"])
             if result:
                 level, source, item = result
                 levels.setdefault(level, {"sources": {}})["sources"][source] = item
@@ -602,6 +614,7 @@ def parse(raw):
             sources.items(), key=lambda pair: (pair[0] != "normal", pair[0])
         )
         record.update(
+            levelName=original_name(record) or cached_names.get(original_key),
             completed=bool(completed),
             completed_sources=completed,
             normal_percent=sources.get("normal", {}).get("normal_percent"),

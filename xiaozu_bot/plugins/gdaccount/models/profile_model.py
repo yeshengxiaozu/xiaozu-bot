@@ -229,6 +229,8 @@ class CatalogSnapshot:
 
     rated_plat: Mapping[int, RatedPlat] = field(default_factory=dict)
 
+    profile_names: Mapping[int, str] = field(default_factory=dict)
+
     def get_plat_ranking(self) -> plat_ranking.PlatRankingIndex:
         if self.plat_ranking_index is not None:
             return self.plat_ranking_index
@@ -270,6 +272,8 @@ class CatalogSnapshot:
     def lookup_name(self, namespace: str, level_id: int) -> str | None:
         if namespace == "official":
             return OFFICIAL_MAIN_LEVEL_NAMES.get(level_id)
+        if level_id in self.profile_names:
+            return self.profile_names[level_id]
         if level_id in self.rated_plat:
             return self.rated_plat[level_id].name
         row = self.gddl.get(level_id) or self.gddl_two_player.get(level_id)
@@ -503,6 +507,7 @@ class NormalizedLevel:
     length_conflict: bool
     mode_conflict: bool
     demon_difficulty: str | None = None
+    level_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -967,6 +972,7 @@ def normalize_service_query(
             completed=bool(rec.get("completed")) and original_key not in excluded,
             excluded=original_key in excluded,
             sources=normalized_sources,
+            level_name=read_model.original_name(rec) if namespace == "online" else None,
             normal_percent=_extract_int_field(
                 rec.get("normal_percent"), minimum=0, maximum=100
             ),
@@ -1070,6 +1076,7 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
             completed=bool(rec.get("completed")),
             excluded=False,
             sources=normalized_sources,
+            level_name=read_model.original_name(rec) if namespace == "online" else None,
             normal_percent=_extract_int_field(
                 rec.get("normal_percent"), minimum=0, maximum=100
             ),
@@ -2107,7 +2114,15 @@ def build_profile_model(
     preferences: DisplayPreferences | None = None,
 ) -> ProfileViewModel:
     """Compute the complete *gdprofile view model from offline inputs."""
-    catalog = replace(catalog, solo_levels=account.solo_levels)
+    catalog = replace(
+        catalog,
+        solo_levels=account.solo_levels,
+        profile_names={
+            level.level_id: level.level_name
+            for level in account.levels.values()
+            if level.namespace == "online" and level.level_name
+        },
+    )
     classified_levels: dict[str, ClassifiedLevel] = {}
     for original_key, level in account.levels.items():
         classified_levels[original_key] = classify_level(
@@ -2222,7 +2237,7 @@ def build_profile_model(
             continue
         entry = _manual_hardest_entry(m_level, m_class, side, catalog)
         saved_name = getattr(prefs, f"{side}_hardest_name")
-        if saved_name:
+        if saved_name and not m_level.level_name:
             entry = replace(entry, name=saved_name, display_name=saved_name, name_missing=False)
         if side == "classic":
             manual_classic = entry

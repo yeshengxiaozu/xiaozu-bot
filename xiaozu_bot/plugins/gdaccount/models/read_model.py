@@ -9,6 +9,23 @@ SOURCE = re.compile(
 )
 
 
+def clean_level_name(value):
+    if not isinstance(value, str) or len(value) > 128:
+        return None
+    if not value.isprintable() or "\ufffd" in value or len(value.encode()) > 128:
+        return None
+    return value.strip() or None
+
+
+def original_name(record):
+    sources = record.get("sources") or {}
+    for source in sorted(sources, key=lambda key: (key != "normal", key)):
+        name = clean_level_name(sources[source].get("levelName"))
+        if name:
+            return name
+    return clean_level_name(record.get("levelName"))
+
+
 def level_key(level_id):
     return (
         f"official:{OFFICIAL[level_id]}"
@@ -138,6 +155,11 @@ def from_query(view, expected_profile):
             "attempts": row.get("attempts"),
             "k88": row.get("k88"),
             "completed": rec["completed"] and bool(best.get("won")),
+            "levelName": (
+                clean_level_name(best.get("levelName"))
+                or clean_level_name(row.get("levelName"))
+                or clean_level_name((disk.get(key) or {}).get("levelName"))
+            ),
             "history": best,
             "disk": disk.get(key),
         }
@@ -145,6 +167,7 @@ def from_query(view, expected_profile):
     excluded = set(view["excluded"])
     for key, rec in levels.items():
         sources = rec["sources"]
+        rec["levelName"] = original_name(rec) if key.startswith("online:") else None
         rec["normal_percent"] = sources.get("normal", {}).get("normal_percent")
         rec["practice_percent"] = _peak(sources, "practice_percent")
         correction = corrections.get(key, {})

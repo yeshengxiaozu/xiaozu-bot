@@ -83,6 +83,12 @@ class AccountStore:
             old = self.profiles.lookup(key)
             if not confirmed and needs_confirmation(old, new):
                 return False
+            if same_local_player(old, new):
+                for original, record in new["levels"].items():
+                    if original.startswith("online:") and not read_model.original_name(record):
+                        previous = old["levels"].get(original, {})
+                        if name := read_model.original_name(previous):
+                            record["levelName"] = name
             self.profiles.put(key, new)
         from ..services import remote
         from . import config_store
