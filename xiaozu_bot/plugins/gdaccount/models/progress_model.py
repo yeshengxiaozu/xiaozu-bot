@@ -98,6 +98,7 @@ class SingleLevelProgressModel:
     show_progression: bool
     active_sources: tuple[LevelSourceSummary, ...]
     show_sources: bool
+    face_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,7 @@ class RecentClearItem:
     stars: int | None
     rank_badge: str | None
     observed_date: str | None  # MM-DD in UTC+8 if known
+    face_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +162,9 @@ def _level_badges(
         if row and row.rating is not None:
             return f"GDDL T{row.rating:.2f}", "Official"
         return "Official", None
+
+    if correction := catalog.corrections.get(level_id):
+        return f"{correction.stars}★", None
 
     if classified.is_unrated:
         if classified.mode == "plat":
@@ -405,16 +410,7 @@ def build_single_level_progress(
     if account.solo_levels and catalog.solo_levels != account.solo_levels:
         catalog = profile_model.replace(catalog, solo_levels=account.solo_levels)
 
-    classified = profile_model.classify_level(
-        level.namespace,
-        level.level_id,
-        stars=level.stars,
-        length=level.length,
-        stars_conflict=level.stars_conflict,
-        mode_conflict=level.mode_conflict,
-        catalog=catalog,
-        save_demon_difficulty=level.demon_difficulty,
-    )
+    classified = profile_model.classify_record(level, catalog)
     name = level.level_name or catalog.lookup_name(level.namespace, level.level_id)
     display_name = name or (
         f"Official #{level.level_id}"
@@ -422,11 +418,10 @@ def build_single_level_progress(
         else f"Level #{level.level_id}"
     )
 
-    resolved_stars = (
-        level.stars
-        if level.stars is not None
-        else (10 if classified.category == "demon" else None)
-    )
+    correction = catalog.corrections.get(level.level_id) if level.namespace == "online" else None
+    resolved_stars = 10 if classified.category == "demon" else level.stars
+    if correction:
+        resolved_stars = correction.stars
     primary_badge, secondary_badge = _level_badges(
         namespace=level.namespace,
         level_id=level.level_id,
@@ -516,7 +511,8 @@ def build_single_level_progress(
         author=author,
         mode=classified.mode,
         length_label=length_label,
-        demon_difficulty=classified.demon_difficulty,
+        demon_difficulty=None if correction else classified.demon_difficulty,
+        face_index=correction.face if correction else None,
         stars=resolved_stars,
         is_unrated=classified.is_unrated,
         primary_badge=primary_badge,
@@ -633,12 +629,15 @@ def _extract_recent_clears(
         win_stars = profile_model._extract_int_field(
             item.get("stars"), minimum=0, maximum=255
         )
-        if win_stars is None:
+        correction = catalog.corrections.get(level_id)
+        if correction:
+            win_stars = correction.stars
+        elif classified.category == "demon":
+            win_stars = 10
+        elif win_stars is None:
             acc_lv = account.levels.get(original_key)
             if acc_lv is not None and acc_lv.stars is not None:
                 win_stars = acc_lv.stars
-            elif classified.category == "demon":
-                win_stars = 10
 
         record = account.levels.get(original_key)
         name = (record and record.level_name) or catalog.lookup_name("online", level_id) or f"Level #{level_id}"
@@ -661,7 +660,8 @@ def _extract_recent_clears(
                     level_id=level_id,
                     display_name=name,
                     mode=classified.mode,
-                    demon_difficulty=classified.demon_difficulty,
+                    demon_difficulty=None if correction else classified.demon_difficulty,
+                    face_index=correction.face if correction else None,
                     stars=win_stars,
                     rank_badge=primary_badge,
                     observed_date=observed_date,
@@ -687,16 +687,7 @@ def build_weekly_progress(
 
     classified_levels: dict[str, profile_model.ClassifiedLevel] = {}
     for original_key, level in account.levels.items():
-        classified_levels[original_key] = profile_model.classify_level(
-            level.namespace,
-            level.level_id,
-            stars=level.stars,
-            length=level.length,
-            stars_conflict=level.stars_conflict,
-            mode_conflict=level.mode_conflict,
-            catalog=catalog,
-            save_demon_difficulty=level.demon_difficulty,
-        )
+        classified_levels[original_key] = profile_model.classify_record(level, catalog)
 
     gate = profile_activity.evaluate_history_gate(
         source_kind=account.source_kind,

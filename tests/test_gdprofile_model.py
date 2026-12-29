@@ -3077,6 +3077,51 @@ def test_imported_plat_demons_without_lengths():
     )
 
 
+@pytest.mark.parametrize(("level_id", "diff", "face"), [(71681909, "Easy", 2), (74593535, "Medium", 3)])
+def test_downgrade_keeps_one_historical_clear(level_id, diff, face):
+    from xiaozu_bot.plugins.gdlevelsearch.api.difficulty import CORRECTIONS
+
+    catalog = pm.CatalogSnapshot(
+        corrections=CORRECTIONS,
+        gddl={level_id: pm.GddlEntry(level_id, "Stale", "Extreme", 30.0)},
+    )
+    denom = pm.DemonDenominators(classic={diff: 2})
+    pin = pm.DisplayPreferences(classic_hardest=f"online:{level_id}")
+    old = pm.NormalizedSource("weekly:1", "weekly", 1, True, 100, None, 10, 10, 3)
+    level = _make_level(level_id, stars=9, extra_sources={"weekly:1": old})
+    model = pm.build_profile_model(_make_account([level]), catalog, denominators=denom, preferences=pin)
+    assert model.demon_split.classic.counts[diff] == 1
+    assert model.non_demon_split.classic.all == 0
+    assert model.top.classic.hardest.face_index == face
+    assert model.gddl_tier_split.tiered_total == 0
+    item, = model.collection.items
+    assert (item.completed, item.denominator) == (1, 3)
+    assert denom.classic[diff] == 2
+
+    from xiaozu_bot.plugins.gdaccount.models import progress_model
+
+    progress = progress_model.build_single_level_progress(_make_account([level]), level, catalog)
+    assert (progress.stars, progress.face_index, progress.demon_difficulty) == (9, face, None)
+    for stars in (9, None):
+        current = pm.build_profile_model(_make_account([_make_level(level_id, stars=stars)]), catalog)
+        assert current.non_demon_split.classic.counts["easy" if face == 2 else "normal"] == 1
+        assert current.demon_split.classic.all == 0
+
+
+def test_current_rating_overrides_stale_save():
+    from xiaozu_bot.plugins.gdlevelsearch.api.rated_plat import RatedPlat
+
+    catalog = pm.CatalogSnapshot(
+        rated_plat={106675199: RatedPlat("An Evening Hike", "Easy")},
+        gddl={i: pm.GddlEntry(i, "Test", "Medium", 4.5) for i in (106675199, 54321)},
+    )
+    account = _make_account([_make_level(i, stars=9) for i in (106675199, 54321)])
+    model = pm.build_profile_model(account, catalog)
+    assert model.demon_split.plat.counts["Easy"] == 1
+    assert model.demon_split.classic.counts["Medium"] == 1
+    assert model.non_demon_split.classic.all == 0
+
+
 @pytest.mark.asyncio
 async def test_main_level_cover_is_not_gddl_slot(monkeypatch):
     from xiaozu_bot.plugins.gdaccount.commands import b50

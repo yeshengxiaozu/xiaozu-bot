@@ -188,6 +188,7 @@ def _draw_cover(
     h: int,
     radius: int = 18,
     use_no_thumb: bool = False,
+    face_index: int | None = None,
 ) -> Image.Image:
     data = images.get(level_id) if namespace == "online" else None
     thumb: Image.Image | None = None
@@ -204,7 +205,7 @@ def _draw_cover(
         icon_sz = round(h * 0.56)
         pr._paste(
             thumb,
-            pr._face(_face_index(demon_difficulty, stars)),
+            pr._face(face_index if face_index is not None else _face_index(demon_difficulty, stars)),
             w // 2,
             h // 2,
             icon_sz,
@@ -279,7 +280,7 @@ def render_single_level(
         namespace=model.namespace,
         level_id=model.level_id,
         demon_difficulty=model.demon_difficulty,
-        stars=model.stars,
+        face_index=model.face_index, stars=model.stars,
         x=cov_x,
         y=cov_y,
         w=cov_w,
@@ -298,7 +299,7 @@ def render_single_level(
     )
     pr._paste(
         canvas,
-        pr._face(_face_index(model.demon_difficulty, model.stars)),
+        pr._face(model.face_index or _face_index(model.demon_difficulty, model.stars)),
         cov_x + 42,
         cov_y + 38,
         30,
@@ -639,7 +640,7 @@ def render_weekly(
                 namespace=item.namespace,
                 level_id=item.level_id,
                 demon_difficulty=item.demon_difficulty,
-                stars=item.stars,
+                face_index=item.face_index, stars=item.stars,
                 x=cx + 8,
                 y=cy_card + 8,
                 w=134,
@@ -648,7 +649,7 @@ def render_weekly(
             )
             pr._paste(
                 canvas,
-                pr._face(_face_index(item.demon_difficulty, item.stars)),
+                pr._face(item.face_index or _face_index(item.demon_difficulty, item.stars)),
                 cx + 166,
                 cy_card + 46,
                 36,

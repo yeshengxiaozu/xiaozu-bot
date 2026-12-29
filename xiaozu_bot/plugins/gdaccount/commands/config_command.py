@@ -364,16 +364,7 @@ def _collect_hardest_candidates(
             continue
         if not all_levels and (not level.completed or level.excluded):
             continue
-        classified = profile_model.classify_level(
-            level.namespace,
-            level.level_id,
-            stars=level.stars,
-            length=level.length,
-            stars_conflict=level.stars_conflict,
-            mode_conflict=level.mode_conflict,
-            catalog=catalog,
-            save_demon_difficulty=level.demon_difficulty,
-        )
+        classified = profile_model.classify_record(level, catalog)
         can_resolve = classified.mode_source == "unknown" and level.length is None
         if not all_levels and classified.mode == "unknown" and not can_resolve:
             continue
@@ -550,16 +541,7 @@ def _confirm_hardest_sync(
     if level is None or not level.completed or level.excluded:
         return "该关卡已不再是当前档案的有效通关记录，原设置未变更。"
     catalog = profile_model.load_local_catalog(include_level_cache=True)
-    classified = profile_model.classify_level(
-        level.namespace,
-        level.level_id,
-        stars=level.stars,
-        length=level.length,
-        stars_conflict=level.stars_conflict,
-        mode_conflict=level.mode_conflict,
-        catalog=catalog,
-        save_demon_difficulty=level.demon_difficulty,
-    )
+    classified = profile_model.classify_record(level, catalog)
     if level.level_name:
         chosen = replace(chosen, name=level.level_name, display_name=level.level_name)
     if classified.mode != chosen.mode or classified.mode_source == "conflict":

@@ -1,4 +1,23 @@
-"""Shared official difficulty faces."""
+"""Shared official difficulty faces and reviewed rating changes."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RatingCorrection:
+    name: str
+    mode: str
+    stars: int
+    face: int
+    former_demon: str
+    reviewed: str
+
+
+# Boomlings fields 8/9/18/43 and Strange Ratings, reviewed by level ID.
+CORRECTIONS = {
+    71681909: RatingCorrection("Luster", "classic", 9, 2, "Easy", "2026-12-29"),
+    74593535: RatingCorrection("Smetana", "classic", 9, 3, "Medium", "2026-12-29"),
+}
 
 FACE_NAMES = ("Unrated", "auto", "easy", "normal", "hard", "hard", "harder", "harder", "insane", "insane")
 

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from . import plat_ranking, read_model
 
 if TYPE_CHECKING:
+    from ...gdlevelsearch.api.difficulty import RatingCorrection
     from ...gdlevelsearch.api.rated_plat import RatedPlat
 
 DEMON_DIFFICULTIES: tuple[str, ...] = (
@@ -232,6 +233,7 @@ class CatalogSnapshot:
     rated_plat: Mapping[int, RatedPlat] = field(default_factory=dict)
 
     profile_names: Mapping[int, str] = field(default_factory=dict)
+    corrections: Mapping[int, RatingCorrection] = field(default_factory=dict)
 
     def get_plat_ranking(self) -> plat_ranking.PlatRankingIndex:
         if self.plat_ranking_index is not None:
@@ -276,6 +278,8 @@ class CatalogSnapshot:
             return OFFICIAL_MAIN_LEVEL_NAMES.get(level_id)
         if level_id in self.profile_names:
             return self.profile_names[level_id]
+        if level_id in self.corrections:
+            return self.corrections[level_id].name
         if level_id in self.rated_plat:
             return self.rated_plat[level_id].name
         row = self.gddl.get(level_id) or self.gddl_two_player.get(level_id)
@@ -311,6 +315,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         rated_plat,
         unratedlevels,
     )
+    from ...gdlevelsearch.api.difficulty import CORRECTIONS
 
     with gddl_store._lock:
         gddl_rows: dict[int, GddlEntry] = {}
@@ -417,6 +422,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         extra_name_lookup=_disk_name if include_level_cache else None,
         plat_ranking_index=ranking_index,
         rated_plat=rated_plat.by_id,
+        corrections=CORRECTIONS,
     )
 
 
@@ -543,6 +549,7 @@ class ClassifiedLevel:
     gddl_tier: int | None
     is_unrated: bool
     conflict_reasons: tuple[str, ...] = ()
+    historical_demon: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1185,6 +1192,19 @@ def _resolve_demon_difficulty(
     return None
 
 
+def classify_record(level: NormalizedLevel, catalog: CatalogSnapshot) -> ClassifiedLevel:
+    # A stale rating on an unfinished source cannot establish a historical clear.
+    historical = None
+    if level.namespace == "online" and level.level_id in catalog.corrections:
+        historical = any(s.completed and s.stars == 10 for s in level.sources.values())
+    return classify_level(
+        level.namespace, level.level_id, stars=level.stars, length=level.length,
+        stars_conflict=level.stars_conflict, mode_conflict=level.mode_conflict,
+        catalog=catalog, save_demon_difficulty=level.demon_difficulty,
+        completed_as_demon=historical,
+    )
+
+
 def classify_level(
     namespace: str,
     level_id: int,
@@ -1195,6 +1215,7 @@ def classify_level(
     mode_conflict: bool,
     catalog: CatalogSnapshot,
     save_demon_difficulty: str | None = None,
+    completed_as_demon: bool | None = None,
 ) -> ClassifiedLevel:
     """Classify one deduplicated level using current metadata and local snapshots."""
     if namespace == "official":
@@ -1211,8 +1232,21 @@ def classify_level(
             is_unrated=False,
         )
 
+    correction = catalog.corrections.get(level_id)
+    if correction is not None:
+        historical = stars == 10 if completed_as_demon is None else completed_as_demon
+        return ClassifiedLevel(
+            namespace=namespace, level_id=level_id, mode=correction.mode, mode_source="correction",
+            category="demon" if historical else "non_demon",
+            demon_difficulty=correction.former_demon if historical else None,
+            non_demon_bucket=None if historical else _STARS_TO_NON_DEMON[correction.face],
+            gddl_rating=None, gddl_tier=None, is_unrated=False, historical_demon=historical,
+        )
+
     conflicts: list[str] = []
-    if mode_conflict:
+    if level_id in catalog.rated_plat:
+        mode, mode_source = "plat", "rated_plat"
+    elif mode_conflict:
         mode, mode_source = "unknown", "conflict"
         conflicts.append("mode_conflict")
     elif length is not None:
@@ -1232,6 +1266,12 @@ def classify_level(
         gddl_row = catalog.gddl_two_player.get(level_id) if mode == "classic" else None
     gddl_rating = gddl_row.rating if (gddl_row and mode == "classic") else None
     gddl_tier = gddl_tier_bucket(gddl_rating) if gddl_rating is not None else None
+
+    # GDDL slots 1..3 refer to official levels, never to online clears.
+    if level_id in catalog.rated_plat or (
+        level_id not in read_model.OFFICIAL and gddl_row and gddl_row.difficulty in _DEMON_DIFFICULTY_SET
+    ):
+        stars, stars_conflict = 10, False
 
     if stars_conflict:
         conflicts.append("stars_conflict")
@@ -2130,21 +2170,13 @@ def build_profile_model(
     )
     classified_levels: dict[str, ClassifiedLevel] = {}
     for original_key, level in account.levels.items():
-        classified_levels[original_key] = classify_level(
-            level.namespace,
-            level.level_id,
-            stars=level.stars,
-            length=level.length,
-            stars_conflict=level.stars_conflict,
-            mode_conflict=level.mode_conflict,
-            catalog=catalog,
-            save_demon_difficulty=level.demon_difficulty,
-        )
+        classified_levels[original_key] = classify_record(level, catalog)
 
     demon_counts = {
         "classic": dict.fromkeys(DEMON_DIFFICULTIES, 0),
         "plat": dict.fromkeys(DEMON_DIFFICULTIES, 0),
     }
+    historical_counts = {mode: counts.copy() for mode, counts in demon_counts.items()}
     demon_unclassified = {"classic": 0, "plat": 0}
     unknown_mode_demons = 0
 
@@ -2182,6 +2214,8 @@ def build_profile_model(
         elif classified.category == "unknown":
             unknown_completed += 1
         elif classified.category == "demon":
+            if classified.historical_demon and classified.demon_difficulty:
+                historical_counts[classified.mode][classified.demon_difficulty] += 1
             if classified.mode == "classic":
                 classic_demons.append(classified)
                 if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
@@ -2246,6 +2280,8 @@ def build_profile_model(
             face = _MAIN_FACES[m_level.level_id] if m_level.level_id < len(_MAIN_FACES) else 0
             if face == 10 and entry.demon_difficulty:
                 face = None
+        elif m_level.level_id in catalog.corrections:
+            face = catalog.corrections[m_level.level_id].face
         elif m_class.category == "demon":
             if entry.demon_difficulty or face is None or face < 10:
                 face = None
@@ -2259,6 +2295,18 @@ def build_profile_model(
             manual_classic = entry
         else:
             manual_plat = entry
+
+    # Only this player's denominators include retired completions.
+    if denominators and any(sum(counts.values()) for counts in historical_counts.values()):
+        base = denominators
+
+        def adjusted(mode: str) -> dict[str, int | None]:
+            return {
+                diff: value + bonus if (value := base.get(mode, diff)) else None
+                for diff, bonus in historical_counts[mode].items()
+            }
+
+        denominators = replace(denominators, classic=adjusted("classic"), plat=adjusted("plat"))
 
     # Top 5 ranking & mode expansion.
     classic_ranked, classic_unranked = rank_classic_candidates(classic_demons, catalog)
