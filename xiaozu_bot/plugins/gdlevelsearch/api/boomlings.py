@@ -191,10 +191,12 @@ def _search_levels(
     query: str | None = None,
     page: int = 0,
     *,
+    search_type: int = 0,
     diff: str | int | None = None,
     demon_filter: int | None = None,
     star: bool | None = None,
     lengths: str | None = None,
+    allow_retry: bool | None = None,
     raise_on_request_error: bool = False,
 ) -> SearchPage:
     """One getGJLevels21 request, including its pagination block."""
@@ -202,12 +204,13 @@ def _search_levels(
 
     url = f"{BOOMLINGS_BASE}/getGJLevels21.php"
     headers = {"User-Agent": USER_AGENT}
+    effective_retry = (lengths is None) if allow_retry is None else allow_retry
 
     data: dict[str, Any] = {
         "secret": BOOMLINGS_SECRET,
         "gameVersion": 22,
         "binaryVersion": 42,
-        "type": 0,
+        "type": search_type,
         "page": page,
         "gdw": 0,
     }
@@ -230,8 +233,8 @@ def _search_levels(
             headers=headers,
             timeout=GD_TIMEOUT,
             policy=GD_RETRY_POLICY,
-            # A blocked totals scan must stop on the first rejection.
-            allow_retry=lengths is None,
+            # A blocked batch scan must stop on the first rejection.
+            allow_retry=effective_retry,
         )
     except httpx.HTTPError as e:
         logger.error(f"[gdapi] search request exhausted: {e}")
@@ -241,9 +244,11 @@ def _search_levels(
             ) from e
         return SearchPage(page=page)
 
-    if lengths is not None and resp.status_code != 200:
-        raise GDAPIUnavailable(f"Demon totals: HTTP {resp.status_code}")
+    if not effective_retry and resp.status_code != 200:
+        raise GDAPIUnavailable(f"Boomlings search: HTTP {resp.status_code}")
     text = resp.text.strip()
+    if not effective_retry:
+        _raise_if_blocked(text, "getGJLevels21")
     if text == "-1":
         return SearchPage(page=page)
 
@@ -328,6 +333,17 @@ def rated_demon_page(demon_filter: int, *, platformer: bool, page: int = 0) -> S
     return _search_levels(
         query="", page=page, diff=-2, demon_filter=demon_filter, star=True,
         lengths="5" if platformer else "0,1,2,3,4", raise_on_request_error=True,
+    )
+
+
+def awarded_demon_page(page: int = 0) -> SearchPage:
+    """Read one Awarded (type=11) Demon page across both modes and all five difficulties."""
+    return _search_levels(
+        page=page,
+        search_type=11,
+        diff=-2,
+        allow_retry=False,
+        raise_on_request_error=True,
     )
 
 

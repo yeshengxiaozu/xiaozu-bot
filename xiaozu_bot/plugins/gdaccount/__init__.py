@@ -7,8 +7,9 @@ from xml.parsers.expat import errors as expat_errors
 
 from nonebot import get_driver, logger, on_command, on_message
 from nonebot.internal.adapter import Bot, Event, Message
-from nonebot.params import CommandArg
+from nonebot.params import CommandArg, CommandWhitespace
 from nonebot.plugin import PluginMetadata
+from nonebot.rule import Rule
 from nonebot.typing import T_State
 from pydantic import BaseModel
 
@@ -59,10 +60,22 @@ __plugin_meta__ = PluginMetadata(
     config=Config,
 )
 
+async def _gdprofile_boundary(
+    arg: Message = CommandArg(),
+    whitespace: str | None = CommandWhitespace(),
+) -> bool:
+    if not arg or whitespace is not None:
+        return True
+    # Allow QQ/OneBot @mentions glued directly after *gdprofile while rejecting *gdprofileextra.
+    return getattr(arg[0], "type", None) in ("at", "mention_user")
+
+
 gdpair = on_command(
     "gdlink", aliases={"gdbind", "gdpair"}, force_whitespace=True, block=True
 )
-gdprofile = on_command("gdprofile", force_whitespace=True, block=True)
+gdprofile = on_command(
+    "gdprofile", rule=Rule(_gdprofile_boundary), block=True
+)
 gdprogress = on_command("gdprogress", force_whitespace=True, block=True)
 gdconfig = on_command("gdconfig", force_whitespace=True, block=True)
 gdprofiles = on_command("gdprofiles", force_whitespace=True, block=True)

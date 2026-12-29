@@ -165,6 +165,7 @@ class TestPaths:
             "nong_index.json",
             "ratedplus.json",
             "rated_plat.json",
+            "recent_demons.json",
             "demon_totals.json",
         )
 
@@ -440,6 +441,8 @@ class TestRunnerTables:
     """JOBS / DEPS / OUTPUTS 这三张表本身"""
 
     def test_jobs_表就是这些且指向对的函数(self) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import recent_demons
+
         assert {
             "nlw": nlw.fetch,
             "ids": ids.fetch,
@@ -454,6 +457,7 @@ class TestRunnerTables:
             "sfh": sfh.fetch,
             "ratedplus": ratedplus.fetch,
             "rated_plat": rated_plat.fetch,
+            "recent_demons": recent_demons.fetch,
             "demon_totals": demon_totals.fetch,
             "getmetadata": getmetadata.main,
         } == runner.JOBS
@@ -5045,3 +5049,202 @@ def test_rated_plat_pages(data_dirs, stub_httpx, monkeypatch, failure):
     _write_json(data_dirs.data / api.FILE, {"levels": []})
     api.reload()
     assert len(api.by_id) == 55
+
+
+def test_rated_plat_weekly_due_and_runner_defer(data_dirs, monkeypatch):
+    api = gdlevelsearch.rated_plat
+    monkeypatch.setattr(rated_plat, "DATA_DIR", data_dirs.data)
+    monkeypatch.setattr(api, "DATA_DIR", data_dirs.data)
+
+    # Missing file -> due (first build).
+    assert rated_plat.is_due(now=1_800_000_000) is True
+
+    # Fresh published snapshot (< 7 days) -> not due.
+    fresh = {
+        "fetched_at": "2026-12-28T03:00:00Z",
+        "counts": {"Easy": 1, "Medium": 1, "Hard": 1, "Insane": 1, "Extreme": 1},
+        "levels": [
+            {"id": 100 + i, "name": f"P{i}", "difficulty": d}
+            for i, d in enumerate(("Easy", "Medium", "Hard", "Insane", "Extreme"))
+        ],
+    }
+    _write_json(data_dirs.data / api.FILE, fresh)
+    one_day_later = 1798426800 + 86400  # 2026-12-29T03:00:00Z
+    assert rated_plat.is_due(now=one_day_later) is False
+
+    # Past 7 days -> due again.
+    eight_days_later = 1798426800 + 8 * 86400
+    assert rated_plat.is_due(now=eight_days_later) is True
+
+    # Runner defers weekly job when not due without marking it failed/skipped,
+    # and runs it when force_weekly=True.
+    called = []
+    monkeypatch.setattr(runner, "JOBS", {"rated_plat": lambda: (called.append("run"), _write_json(data_dirs.staging / api.FILE, fresh))})
+    monkeypatch.setattr(runner, "DEPS", {})
+    monkeypatch.setattr(runner, "OUTPUTS", {"rated_plat": (api.FILE,)})
+    monkeypatch.setattr(runner, "WEEKLY_DUE_CHECKERS", {"rated_plat": lambda: False})
+
+    res_deferred = asyncio.run(runner.run_all_async())
+    assert called == []
+    assert res_deferred["deferred"] == ["rated_plat"]
+    assert res_deferred["failed"] == [] and res_deferred["skipped"] == []
+
+    res_forced = asyncio.run(runner.run_all_async(force_weekly=True))
+    assert called == ["run"]
+    assert res_forced["deferred"] == []
+    assert res_forced["published"] == [api.FILE]
+
+
+def test_recent_demons_backfill_overlap_resume_and_handover(data_dirs, stub_httpx, monkeypatch):
+    from xiaozu_bot.plugins.gdlevelsearch.api import gddl_store
+    from xiaozu_bot.plugins.gdlevelsearch.api import rated_plat as rplat_api
+    from xiaozu_bot.plugins.gdlevelsearch.api import recent_demons as rd_api
+    from xiaozu_bot.plugins.gdlevelsearch.updater.jobs import recent_demons as rd_job
+
+    monkeypatch.setattr(rd_api, "DATA_DIR", data_dirs.data)
+    monkeypatch.setattr(rd_job, "DATA_DIR", data_dirs.data)
+    monkeypatch.setattr(rd_api, "by_id", {})
+    monkeypatch.setattr(rd_api, "meta", {})
+    monkeypatch.setattr(rd_job, "PAGE_DELAY", 0)
+    monkeypatch.setattr(rd_job, "OVERLAP_PAGES", 2)
+    monkeypatch.setattr(rd_job, "REGULAR_MAX_PAGES", 3)
+    monkeypatch.setattr(rd_job, "BACKFILL_MAX_PAGES", 4)
+    monkeypatch.setattr(rplat_api, "by_id", {})
+    monkeypatch.setattr(gddl_store, "by_id", {})
+
+    def encode_row(lid, name, length, code):
+        return f"1:{lid}:2:{name}:15:{length}:17:1:18:10:43:{code}"
+
+    # 4 pages (40 levels), mixing Classic and Plat plus reference levels.
+    pages = {
+        0: [
+            encode_row(154515655, "Retail Rush", 4, 3),
+            encode_row(153345398, "SkyBridge", 3, 3),
+            encode_row(106675199, "An Evening Hike", 5, 4),  # initially Medium, changes to Easy later
+            *(encode_row(200000 + i, f"C{i}", 3, 6) for i in range(7)),
+        ],
+        1: [encode_row(200010 + i, f"C{10 + i}", 2, 5) for i in range(10)],
+        2: [encode_row(200020 + i, f"P{i}", 5, 0) for i in range(10)],
+        3: [encode_row(200030 + i, f"C{30 + i}", 1, 3) for i in range(10)],
+        4: [encode_row(200040 + i, f"C{40 + i}", 1, 3) for i in range(10)],
+    }
+    state = {"pages": pages, "total": 50, "fail": False}
+
+    def respond(request):
+        if state["fail"]:
+            return httpx.Response(403, text="1005")
+        data = urllib.parse.parse_qs(request.content.decode())
+        assert data["type"][0] == "11" and data["diff"][0] == "-2"
+        p = int(data["page"][0])
+        rows = state["pages"].get(p, [])
+        return httpx.Response(200, text=f"{'|'.join(rows)}###{state['total']}:{p * 10}:10#hash")
+
+    stub_httpx.post("getGJLevels21.php", respond)
+
+    # 1) Initial backfill caps at BACKFILL_MAX_PAGES=4 (40 levels).
+    t0 = 1_798_500_000.0
+    m1 = rd_job.fetch(now=t0)
+    assert m1["pages_scanned"] == 4 and m1["caught_up"] is True
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    rd_api.reload()
+    assert len(rd_api.by_id) == 40
+    assert rd_api.by_id[154515655].mode == "classic" and rd_api.by_id[154515655].difficulty == "Easy"
+    assert rd_api.by_id[106675199].mode == "plat" and rd_api.by_id[106675199].difficulty == "Medium"
+    first_seen_hike = rd_api.by_id[106675199].first_seen_at
+
+    # 2) Overlap refresh catches difficulty change on An Evening Hike without stopping at first known ID.
+    state["pages"][0][2] = encode_row(106675199, "An Evening Hike", 5, 3)  # Medium -> Easy
+    t1 = t0 + 3600
+    m2 = rd_job.fetch(now=t1)
+    assert m2["pages_scanned"] == 2 and m2["caught_up"] is True
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    rd_api.reload()
+    assert rd_api.by_id[106675199].difficulty == "Easy"
+    assert rd_api.by_id[106675199].first_seen_at == first_seen_hike
+
+    # 3) Burst of unseen IDs hits REGULAR_MAX_PAGES=3 -> marks caught_up=False, resume_page=3; next run resumes.
+    burst_pages = {
+        0: [encode_row(300000 + i, f"N{i}", 3, 3) for i in range(10)],
+        1: [encode_row(300010 + i, f"N{10 + i}", 3, 4) for i in range(10)],
+        2: [encode_row(300020 + i, f"N{20 + i}", 3, 5) for i in range(10)],
+        3: [encode_row(300030 + i, f"N{30 + i}", 3, 6) for i in range(10)],
+        4: pages[0],  # all already known -> stops resume
+    }
+    state["pages"] = burst_pages
+    t2 = t1 + 3600
+    m3 = rd_job.fetch(now=t2)
+    assert m3["caught_up"] is False and m3["resume_page"] == 3
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    rd_api.reload()
+    assert 300029 in rd_api.by_id and 300030 not in rd_api.by_id
+
+    # A resumed scan shares its request budget with the overlap pages.
+    monkeypatch.setattr(rd_job, "BACKFILL_MAX_PAGES", 6)
+    t3 = t2 + 3600
+    partial = rd_job.fetch(now=t3 - 60)
+    assert partial["pages_scanned"] == 3
+    assert not partial["caught_up"] and partial["resume_page"] == 4
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    m4 = rd_job.fetch(now=t3)
+    assert m4["caught_up"] is True and m4["resume_page"] == 0
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    rd_api.reload()
+    assert 300030 in rd_api.by_id
+
+    # 4) After >30 days: entries NOT covered downstream are retained; covered entries exit cleanly.
+    monkeypatch.setattr(
+        rplat_api, "by_id", {106675199: rplat_api.RatedPlat("An Evening Hike", "Easy")}
+    )
+    monkeypatch.setattr(
+        gddl_store,
+        "by_id",
+        {
+            154515655: {"id": 154515655, "difficulty": "Easy", "rating": 2.5},  # covered -> exits
+            153345398: {"id": 153345398, "difficulty": "Easy", "rating": None},  # no rating -> kept
+        },
+    )
+    t_old = t3 + 31 * 86400
+    rd_job.fetch(now=t_old)
+    assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
+    rd_api.reload()
+    assert 106675199 not in rd_api.by_id  # handed over to rated_plat
+    assert 154515655 not in rd_api.by_id  # handed over to gddl_store with rating
+    assert 153345398 in rd_api.by_id      # missing GDDL rating -> stays in recent_demons
+
+    # 5) Rate limit / block raises and preserves live snapshot.
+    from xiaozu_bot.plugins.gdlevelsearch.api.boomlings import GDAPIUnavailable
+
+    with monkeypatch.context() as ctx:
+        from types import SimpleNamespace
+        ctx.setattr(rd_job.boomlings, "awarded_demon_page", lambda page: SimpleNamespace(total=0, levels=[]))
+        with pytest.raises(ValueError, match="Empty Awarded"):
+            rd_job.fetch(now=t_old + 1800)
+        assert 153345398 in rd_api.by_id
+
+    state["fail"] = True
+    with pytest.raises(GDAPIUnavailable):
+        rd_job.fetch(now=t_old + 3600)
+    assert 153345398 in rd_api.by_id
+
+
+def test_register_recent_demons_hourly_job(monkeypatch):
+    import sys
+
+    from xiaozu_bot.plugins.gdlevelsearch import updater
+
+    recorded = {}
+
+    class FakeScheduler:
+        def add_job(self, func, trigger, **kwargs):
+            recorded["func"] = func
+            recorded["trigger"] = trigger
+            recorded["kwargs"] = kwargs
+            return SimpleNamespace(next_run_time="2026-12-29 21:15:00")
+
+    fake_mod = SimpleNamespace(scheduler=FakeScheduler())
+    monkeypatch.setitem(sys.modules, "nonebot_plugin_apscheduler", fake_mod)
+    assert updater.register_recent_demons_job() is True
+    assert recorded["func"] is updater.recent_demons_refresh_job
+    assert recorded["trigger"] == "cron"
+    assert recorded["kwargs"]["minute"] == 15
+    assert recorded["kwargs"]["id"] == updater.RECENT_DEMONS_JOB_ID

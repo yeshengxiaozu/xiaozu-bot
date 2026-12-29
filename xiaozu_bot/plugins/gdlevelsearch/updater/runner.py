@@ -25,6 +25,7 @@ from .jobs import (
     platdiff,
     rated_plat,
     ratedplus,
+    recent_demons,
     sfh,
     tpl,
 )
@@ -48,8 +49,15 @@ JOBS: dict[str, Callable[..., object]] = {
     "sfh": sfh.fetch,
     "ratedplus": ratedplus.fetch,
     "rated_plat": rated_plat.fetch,
+    "recent_demons": recent_demons.fetch,
     "demon_totals": demon_totals.fetch,
     "getmetadata": getmetadata.main,
+}
+
+# Weekly calibration jobs run on first build, when due (>= 7 days), or on manual
+# force refresh. Skipping while fresh keeps the published file without erroring.
+WEEKLY_DUE_CHECKERS: dict[str, Callable[[], bool]] = {
+    "rated_plat": rated_plat.is_due,
 }
 
 # Only direct upstream edges live here. A failure may travel along these edges
@@ -79,6 +87,7 @@ OUTPUTS: dict[str, tuple[str, ...]] = {
     "sfh": ("nong_index.json",),
     "ratedplus": ("ratedplus.json",),
     "rated_plat": ("rated_plat.json",),
+    "recent_demons": ("recent_demons.json",),
     "demon_totals": ("demon_totals.json",),
     "getmetadata": (),
 }
@@ -173,7 +182,7 @@ def _publishable_files(
     return allowed
 
 
-async def run_all_async() -> dict:
+async def run_all_async(*, force_weekly: bool = False) -> dict:
     """Run independent branches and publish only clean dependency closures.
 
     A job failure skips exactly its direct downstream jobs and their outputs.
@@ -192,12 +201,24 @@ async def run_all_async() -> dict:
             "success": [],
             "failed": [],
             "skipped": [],
+            "deferred": [],
             "published": [],
             "finished_at": None,
         }
         status: dict[str, bool] = {}
 
-        upstream_jobs = [name for name in JOBS if name not in DEPS]
+        upstream_jobs: list[str] = []
+        for name in JOBS:
+            if name in DEPS:
+                continue
+            due_check = WEEKLY_DUE_CHECKERS.get(name)
+            if not force_weekly and due_check is not None and not due_check():
+                logger.info(f"[RUNNER] ⏭ deferred weekly job (fresh): {name}")
+                results["deferred"].append(name)
+                status[name] = False
+                continue
+            upstream_jobs.append(name)
+
         logger.info(f"[RUNNER] 第一层：{len(upstream_jobs)} 个独立任务并发")
         outcomes = await asyncio.gather(*(_run_job(name) for name in upstream_jobs))
 

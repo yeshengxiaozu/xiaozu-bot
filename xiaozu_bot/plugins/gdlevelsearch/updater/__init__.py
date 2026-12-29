@@ -37,6 +37,7 @@ _gddl_lock = asyncio.Lock()
 
 DAILY_UPDATE_JOB_ID = "gdlevelsearch.daily_update"
 GDDL_SNAPSHOT_REFRESH_JOB_ID = "gdlevelsearch.gddl_snapshot_refresh"
+RECENT_DEMONS_JOB_ID = "gdlevelsearch.recent_demons_refresh"
 
 
 def _create_background_task(coro) -> asyncio.Task:
@@ -298,6 +299,31 @@ def _register_cron(job_id: str, hour: int, func, label: str) -> bool:
     return True
 
 
+async def recent_demons_refresh_job() -> bool:
+    """Hourly Awarded Demon incremental refresh, isolated from full daily runs."""
+    from . import runner as updater_runner
+    from .paths import publish
+
+    if updater_runner._lock.locked():
+        logger.info("[RECENT_DEMONS] skipped because main updater holds staging lock")
+        return False
+
+    async with updater_runner._lock:
+        from ..api import recent_demons as recent_demons_api
+        from .jobs import recent_demons as recent_demons_job
+
+        try:
+            await asyncio.to_thread(recent_demons_job.fetch)
+            moved = await asyncio.to_thread(publish, (recent_demons_api.FILE,))
+            if moved:
+                await asyncio.to_thread(recent_demons_api.reload)
+        except Exception:
+            logger.exception("[RECENT_DEMONS] incremental refresh failed; keeping previous snapshot")
+            return False
+        logger.info(f"[RECENT_DEMONS] incremental refresh completed ({len(recent_demons_api.by_id)} entries)")
+        return True
+
+
 def register_daily_update_job() -> bool:
     """Register the daily job after all NoneBot plugins have loaded."""
     return _register_cron(DAILY_UPDATE_JOB_ID, 3, daily_update_job, "daily update")
@@ -308,6 +334,37 @@ def register_gddl_snapshot_refresh_job() -> bool:
     return _register_cron(
         GDDL_SNAPSHOT_REFRESH_JOB_ID, 7, gddl_snapshot_refresh_job, "GDDL snapshot refresh"
     )
+
+
+def register_recent_demons_job() -> bool:
+    """Register the hourly Awarded Demon incremental refresh at :15 past each hour."""
+    try:
+        from nonebot_plugin_apscheduler import scheduler
+    except (ImportError, ValueError):
+        logger.error("[UPDATER] apscheduler is unavailable; recent demons refresh disabled")
+        return False
+
+    try:
+        job = scheduler.add_job(
+            recent_demons_refresh_job,
+            "cron",
+            minute=15,
+            id=RECENT_DEMONS_JOB_ID,
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=1800,
+        )
+    except Exception:
+        logger.exception("[UPDATER] failed to register the recent demons refresh job")
+        return False
+
+    next_run = getattr(job, "next_run_time", "unknown")
+    logger.info(
+        f"[UPDATER] recent demons refresh job registered: "
+        f"id={RECENT_DEMONS_JOB_ID}, schedule=hourly:15, next_run={next_run!s}"
+    )
+    return True
 
 
 async def _start_gd_forbidden_watcher() -> None:
@@ -331,6 +388,10 @@ def _register_daily_update_job_on_startup() -> None:
     if not register_gddl_snapshot_refresh_job():
         logger.error(
             "[UPDATER] GDDL snapshot refresh job unavailable; automatic refresh disabled"
+        )
+    if not register_recent_demons_job():
+        logger.error(
+            "[UPDATER] recent demons refresh job unavailable; hourly refresh disabled"
         )
 setup_updater()
 

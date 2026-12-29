@@ -24,6 +24,7 @@ from .api import (
     platapi,
     rated_plat,
     ratedplusapi,
+    recent_demons,
     unratedlevels,
 )
 from .render import draw
@@ -65,6 +66,7 @@ def reload_all(offline: bool = False) -> None:
         ("aredl", aredlapi),
         ("lists", listsapi),
         ("rated_plat", rated_plat),
+        ("recent_demons", recent_demons),
         ("ratedplus", ratedplusapi),
         ("unrated", unratedlevels),
         ("nong", draw),

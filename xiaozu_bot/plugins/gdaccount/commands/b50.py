@@ -105,9 +105,16 @@ def profile(owner, session):
         local = None if store.profiles.read_only else store.profiles.lookup(owner)
         if not local:
             return None
-        return read_model.exclusions(local), {
+        from ..storage import config_store
+
+        corrections = config_store.prefs_store.get_local_corrections(owner)
+        completed, solo_levels = read_model.local_completed(
+            local, corrections=corrections
+        )
+        return completed, {
             **local["account"],
             "stats": local["stats"],
+            "solo_levels": solo_levels,
         }
     completed, solo_levels = read_model.service_completed(
         remote.request(owner, "completed", profile=key), key

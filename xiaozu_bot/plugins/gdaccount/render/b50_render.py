@@ -106,16 +106,24 @@ def compute_height(old_count: int, new_count: int) -> int:
     )
 
 
-def backdrop(height: int):
+@lru_cache(maxsize=16)
+def _backdrop_template(height: int) -> Image.Image:
     ramp = Image.new("RGB", (1, 4))
     ramp.putdata(
         [(142, 154, 255), (147, 218, 255), (170, 248, 224), (255, 218, 238)]
     )
     canvas = ramp.resize((W, height), Image.Resampling.BILINEAR)
+    # Pre-render one 48x48 diamond tile and paste across canvas instead of 3,000 draw.polygon calls.
+    tile = Image.new("RGBA", (48, 48), (0, 0, 0, 0))
+    td = ImageDraw.Draw(tile, "RGBA")
+    for cx, cy in ((0, 0), (48, 0), (24, 24), (0, 48), (48, 48)):
+        td.polygon([(cx - 3, cy), (cx, cy - 3), (cx + 3, cy), (cx, cy + 3)], "#ffffff58")
+    row_strip = Image.new("RGBA", (W, 48), (0, 0, 0, 0))
+    for x in range(0, W, 48):
+        row_strip.paste(tile, (x, 0))
+    for y in range(0, height, 48):
+        canvas.paste(row_strip, (0, y), row_strip)
     draw = ImageDraw.Draw(canvas, "RGBA")
-    for y in range(0, height, 24):
-        for x in range(y % 48, W, 48):
-            draw.polygon([(x - 3, y), (x, y - 3), (x + 3, y), (x, y + 3)], "#ffffff58")
     for x in (0, W):
         for r, color in zip(
             (296, 264, 232, 200),
@@ -126,6 +134,28 @@ def backdrop(height: int):
     return canvas
 
 
+def backdrop(height: int):
+    return _backdrop_template(height).copy()
+
+
+@lru_cache(maxsize=4)
+def _cover_mask() -> Image.Image:
+    mask = Image.new("L", (92, 92), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 91, 91), 8, 255)
+    return mask
+
+
+@lru_cache(maxsize=256)
+def _b50_vehicle(resource: str, icon_id: int, c1, c2, glow, gc):
+    src = iconrender.get_icon_from_cols(resource, icon_id, c1, c2, glow, gc)
+    if src is None:
+        return None
+    bbox = src.getbbox()
+    if not bbox:
+        return None
+    return ImageOps.contain(src.crop(bbox), (96, 58), Image.Resampling.LANCZOS)
+
+
 def cover(canvas, x, y, difficulty, data):
     if data:
         try:
@@ -133,9 +163,7 @@ def cover(canvas, x, y, difficulty, data):
                 thumb = ImageOps.fit(
                     src.convert("RGB"), (92, 92), Image.Resampling.LANCZOS
                 )
-            mask = Image.new("L", (92, 92))
-            ImageDraw.Draw(mask).rounded_rectangle((0, 0, 91, 91), 8, 255)
-            canvas.paste(thumb, (x, y), mask)
+            canvas.paste(thumb, (x, y), _cover_mask())
             return
         except (OSError, ValueError):
             pass
@@ -266,7 +294,7 @@ def player_bar(canvas, draw, player):
         cx = round(left + 22 + (i + 0.5) * step)
         if icons.get(form.key):
             try:
-                src = iconrender.get_icon_from_cols(
+                img = _b50_vehicle(
                     form.resource,
                     icons[form.key],
                     icons.get("color1"),
@@ -274,10 +302,8 @@ def player_bar(canvas, draw, player):
                     icons.get("glow"),
                     icons.get("glowColor"),
                 )
-                if src is None or not src.getbbox():
+                if img is None:
                     raise ValueError("Missing icon layers")
-                src = src.crop(src.getbbox())
-                img = ImageOps.contain(src, (96, 58), Image.Resampling.LANCZOS)
                 canvas.paste(img, (cx - img.width // 2, tray_cy - img.height // 2), img)
                 continue
             except (KeyError, ValueError, TypeError, OSError, RuntimeError):

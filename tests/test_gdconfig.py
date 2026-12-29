@@ -851,7 +851,7 @@ async def test_correct_selection_cancel_local_and_namespace(monkeypatch):
     monkeypatch.setattr(ps, "service_request", request)
     monkeypatch.setattr(pm, "load_local_catalog", lambda **_: _make_catalog())
     monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
-    assert "同步档案" in await config_command.handle_command(key, owner, "level 1")
+    assert "暂无个人档案" in await config_command.handle_command(key, owner, "level 1")
     assert not calls
     remote.selected.put(owner, PROFILE_A)
     assert "编号" in await config_command.handle_command(key, owner, "normal 0 1")
@@ -1265,3 +1265,87 @@ def test_profile_name_guards(monkeypatch):
         monkeypatch.setattr(boomlings, "search_levels_page", lookup)
         prepare("u", "Lost Star")
         assert config_store.prefs_store.get("k").classic_hardest == "official:1"
+
+
+@pytest.mark.asyncio
+async def test_local_import_corrections_full_flow(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount.commands import b50
+
+    monkeypatch.setattr(b50, "store", state.store)
+    owner, key = "QQ:bot-1:local-corr", ("a", "local-corr")
+    local = _make_local_profile(
+        "Alice",
+        account_id=1001,
+        level_ids=((101, 10, 3), (102, 10, 3), (201, 10, 5)),
+    )
+    assert state.store.replace(owner, local)
+
+    catalog = _make_catalog()
+    catalog.gddl_two_player[102] = pm.GddlEntry(102, "Cataclysm", "Hard", 12.0)
+    monkeypatch.setattr(pm, "load_local_catalog", lambda **_: catalog)
+    monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
+    monkeypatch.setattr(
+        ps,
+        "service_request",
+        lambda *_a, **_k: pytest.fail("local corrections must not call sync server"),
+    )
+
+    # Pin Hardest first to verify exclude clears it while preserving corrections.
+    pkey = config_store.profile_key(owner, None)
+    config_store.prefs_store.set_hardest(pkey, "classic", "online:101", "Bloodbath")
+
+    # Query level detail on local import.
+    detail = await config_command.handle_command(key, owner, "level Bloodbath")
+    assert "Bloodbath (online:101)" in detail
+    assert "已通关" in detail
+    assert "completed exclude" in detail
+
+    # Exclude completion -> clears Hardest pin, updates status/exclusions/b50/profile.
+    res = await config_command.handle_command(key, owner, "completed exclude Bloodbath")
+    assert "已保存" in res
+    assert "已排除" in res
+    assert "已清除手选 Hardest" in res
+    assert config_store.prefs_store.get(pkey).classic_hardest is None
+    assert state.store.status(owner, 101) is None
+    assert 101 not in state.store.exclusions(owner)
+    b50_ids, b50_header = b50.profile(owner, None)
+    assert 101 not in b50_ids
+    assert 102 in b50_ids
+
+    # Lower normal PB on excluded level, then clear it, then restore completion.
+    res = await config_command.handle_command(key, owner, "normal 74 online:101")
+    assert "普通 PB 74%" in res
+    assert state.store.status(owner, 101) == 74
+    status_text = await config_command.handle_command(key, owner, "")
+    assert "已排除通关 / 普通 PB 74%" in status_text
+
+    # Setting display mode must preserve local corrections.
+    assert "both" in await config_command.handle_command(key, owner, "mode both")
+    assert config_store.prefs_store.get_local_corrections(owner)["online:101"]["normal"] == 74
+
+    res = await config_command.handle_command(key, owner, "completed restore online:101")
+    assert "已通关" in res
+    assert state.store.status(owner, 101) == 100
+    assert 101 in state.store.exclusions(owner)
+
+    # 2P solo declaration on local import propagates to b50 and profile model.
+    res = await config_command.handle_command(key, owner, "2p solo online:102")
+    assert "Solo" in res
+    _, b50_header = b50.profile(owner, None)
+    assert "online:102" in b50_header["solo_levels"]
+    bundle = ps.load_profile_bundle(owner)
+    assert bundle is not None
+    assert "online:102" in bundle.account.solo_levels
+
+    # Re-importing for the same player preserves local corrections; different player clears them.
+    local_newer = _make_local_profile(
+        "Alice",
+        account_id=1001,
+        level_ids=((101, 10, 3), (102, 10, 3)),
+    )
+    assert state.store.replace(owner, local_newer, confirmed=True)
+    assert "online:102" in config_store.prefs_store.get_local_corrections(owner)
+
+    other = _make_local_profile("Bob", account_id=2002)
+    assert state.store.replace(owner, other, confirmed=True)
+    assert config_store.prefs_store.get_local_corrections(owner) == {}

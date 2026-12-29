@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from io import BytesIO
-from math import ceil
+from math import ceil, isqrt
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
@@ -45,6 +45,43 @@ def _font(size, display, cjk):
     return ImageFont.truetype(str(RES_DIR / ("PUSAB.TTF" if display else "ARIAL.TTF")), size)
 
 
+def _draw_outlined_text(draw, x, y, text, font, color, anchor, outline):
+    """Rasterize text once on a tight bbox and dilate with an exact circular kernel."""
+    bbox = draw.textbbox((0, 0), text, font=font, anchor=anchor)
+    x0, y0, x1, y1 = bbox
+    bw = max(1, x1 - x0)
+    bh = max(1, y1 - y0)
+    glyph = Image.new("L", (bw, bh), 0)
+    ImageDraw.Draw(glyph).text((-x0, -y0), text, fill=255, anchor=anchor, font=font)
+
+    # Build 1D horizontal dilations h[0..outline] in O(outline) steps.
+    pad_w = bw + 2 * outline
+    base_row = Image.new("L", (pad_w, bh), 0)
+    base_row.paste(glyph, (outline, 0))
+    h_dilated = [base_row]
+    for step in range(1, outline + 1):
+        prev = h_dilated[-1]
+        shifted = Image.new("L", (pad_w, bh), 0)
+        shifted.paste(base_row, (-step, 0))
+        cur = ImageChops.lighter(prev, shifted)
+        shifted2 = Image.new("L", (pad_w, bh), 0)
+        shifted2.paste(base_row, (step, 0))
+        h_dilated.append(ImageChops.lighter(cur, shifted2))
+
+    # Combine rows vertically with circular radius hx = isqrt(r^2 - dy^2).
+    out_h = bh + 2 * outline
+    out_mask = Image.new("L", (pad_w, out_h), 0)
+    r2 = outline * outline
+    for dy in range(-outline, outline + 1):
+        hx = isqrt(r2 - dy * dy)
+        ty = outline + dy
+        row_band = out_mask.crop((0, ty, pad_w, ty + bh))
+        out_mask.paste(ImageChops.lighter(row_band, h_dilated[hx]), (0, ty))
+
+    draw.bitmap((x + x0 - outline, y + y0 - outline), out_mask, fill=INK)
+    draw.bitmap((x + x0, y + y0), glyph, fill=color)
+
+
 def _label(draw, x, y, text, size, width, color=INK, anchor="lm", display=True, outline=0):
     text = " ".join(str(text).split())[:180] or "--"
     cjk = any(ord(ch) > 255 for ch in text)
@@ -58,22 +95,47 @@ def _label(draw, x, y, text, size, width, color=INK, anchor="lm", display=True, 
             text = text[:-1]
         text += "..."
     if outline:
-        # FreeType stroke_width leaves hollow rings inside tight PUSAB counters;
-        # stamp solid circular offsets before painting the foreground fill.
-        r2 = outline * outline
-        for dx in range(-outline, outline + 1):
-            for dy in range(-outline, outline + 1):
-                if dx * dx + dy * dy <= r2:
-                    draw.text((x + dx, y + dy), text, fill=INK, anchor=anchor, font=font)
-        draw.text((x, y), text, fill=color, anchor=anchor, font=font)
+        _draw_outlined_text(draw, x, y, text, font, color, anchor, outline)
     else:
         stroke = 0 if display else 1
         draw.text((x, y), text, fill=color, anchor=anchor, font=font,
                   stroke_width=stroke, stroke_fill=color)
 
 
+@lru_cache(maxsize=256)
+def _rounded_mask(w: int, h: int, radius: int) -> Image.Image:
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius, 255)
+    return mask
+
+
+@lru_cache(maxsize=256)
+def _vehicle_icon(resource: str, icon_id: int, c1, c2, glow, gc, w: int, h: int):
+    src = iconrender.get_icon_from_cols(resource, icon_id, c1, c2, glow, gc)
+    if src is None:
+        return None
+    bbox = src.getbbox()
+    if not bbox:
+        return None
+    return ImageOps.contain(src.crop(bbox), (w, h), RESAMPLE)
+
+
 def _paste(canvas, src, x, y, w, h):
     icon = ImageOps.contain(src, (w, h), RESAMPLE)
+    canvas.paste(icon, (round(x - icon.width / 2), round(y - icon.height / 2)), icon)
+
+
+@lru_cache(maxsize=256)
+def _asset_scaled(name: str, w: int, h: int) -> Image.Image:
+    return ImageOps.contain(_asset(name), (w, h), RESAMPLE)
+
+
+@lru_cache(maxsize=64)
+def _local_icon_scaled(name: str, w: int, h: int) -> Image.Image:
+    return ImageOps.contain(_local_icon(name), (w, h), RESAMPLE)
+
+
+def _paste_cached(canvas, icon: Image.Image, x, y) -> None:
     canvas.paste(icon, (round(x - icon.width / 2), round(y - icon.height / 2)), icon)
 
 
@@ -125,8 +187,8 @@ def _subtitle_items(player) -> list[tuple[str, str]]:
 
 
 def _mode(canvas, x, y, mode, size=48):
-    icon = _asset("moon.png") if mode == "plat" else _star()
-    _paste(canvas, icon, x, y, size, size)
+    icon = _asset_scaled("moon.png", size, size) if mode == "plat" else _local_icon_scaled("GJ_bigStar_noShadow_001.png", size, size)
+    _paste_cached(canvas, icon, x, y)
 
 
 def _panel(draw, x, y, w, h):
@@ -198,12 +260,12 @@ def _header(canvas, draw, player, height):
         cx = 112 + i * 152
         if icons.get(form.key):
             try:
-                src = iconrender.get_icon_from_cols(
+                img = _vehicle_icon(
                     form.resource, icons[form.key], icons.get("color1"), icons.get("color2"),
-                    icons.get("glow"), icons.get("glowColor"),
+                    icons.get("glow"), icons.get("glowColor"), 120, 84,
                 )
-                if src is not None and src.getbbox():
-                    _paste(canvas, src.crop(src.getbbox()), cx, icon_cy, 120, 84)
+                if img is not None:
+                    _paste_cached(canvas, img, cx, icon_cy)
                     continue
             except (KeyError, ValueError, TypeError, OSError, RuntimeError):
                 pass
@@ -230,8 +292,7 @@ def _cover(canvas, images, entry, x, y, w, h, face_dy=None):
             face = 10 + DEMON_DIFFICULTY.get(entry.demon_difficulty, 0)
         _paste(thumb, _face(face),
                w // 2, h // 2 + ((15 if h > 100 else 0) if face_dy is None else face_dy), size, size)
-    mask = Image.new("L", (w, h))
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 18, 255)
+    mask = _rounded_mask(w, h, 18)
     canvas.paste(thumb, (x, y), mask)
     return mask
 
@@ -423,8 +484,7 @@ def _tiers(canvas, draw, section, y):
         for row, cell in enumerate(cells):
             cy = y + 100 + row * 51
             if 1 <= cell.tier <= 39:
-                badge = _asset(f"tiers/tier_{cell.tier}.png")
-                _paste(canvas, badge, x + 23, cy, 46, 46)
+                _paste_cached(canvas, _asset_scaled(f"tiers/tier_{cell.tier}.png", 46, 46), x + 23, cy)
             else:
                 _label(draw, x + 23, cy, cell.tier, 20, 44, MUTED, "mm")
             span = col_w - 66

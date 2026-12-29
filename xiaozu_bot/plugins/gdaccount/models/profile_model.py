@@ -20,6 +20,7 @@ from . import plat_ranking, read_model
 if TYPE_CHECKING:
     from ...gdlevelsearch.api.difficulty import RatingCorrection
     from ...gdlevelsearch.api.rated_plat import RatedPlat
+    from ...gdlevelsearch.api.recent_demons import RecentDemon
 
 DEMON_DIFFICULTIES: tuple[str, ...] = (
     "Easy",
@@ -28,6 +29,13 @@ DEMON_DIFFICULTIES: tuple[str, ...] = (
     "Insane",
     "Extreme",
 )
+_OFFICIAL_DEMON_RANK: dict[str, int] = {
+    "Extreme": 0,
+    "Insane": 1,
+    "Hard": 2,
+    "Medium": 3,
+    "Easy": 4,
+}
 NON_DEMON_BUCKETS: tuple[str, ...] = (
     "auto",
     "easy",
@@ -147,10 +155,16 @@ def parse_original_key(key: Any) -> tuple[str, int] | None:
     """Parse 'official:<id>' or 'online:<id>' with a positive integer ID."""
     if not isinstance(key, str):
         return None
-    match = _ORIGINAL_KEY_RE.fullmatch(key)
-    if not match:
+    sep = key.find(":")
+    if sep <= 0:
         return None
-    return match.group(1), int(match.group(2))
+    ns = key[:sep]
+    if ns not in {"online", "official"}:
+        return None
+    rest = key[sep + 1 :]
+    if not rest or rest[0] == "0" or not (rest.isascii() and rest.isdigit()):
+        return None
+    return ns, int(rest)
 
 
 def gddl_tier_bucket(rating: float | None) -> int | None:
@@ -231,6 +245,7 @@ class CatalogSnapshot:
     plat_ranking_index: plat_ranking.PlatRankingIndex | None = None
 
     rated_plat: Mapping[int, RatedPlat] = field(default_factory=dict)
+    recent_demons: Mapping[int, RecentDemon] = field(default_factory=dict)
 
     profile_names: Mapping[int, str] = field(default_factory=dict)
     corrections: Mapping[int, RatingCorrection] = field(default_factory=dict)
@@ -280,6 +295,8 @@ class CatalogSnapshot:
             return self.profile_names[level_id]
         if level_id in self.corrections:
             return self.corrections[level_id].name
+        if level_id in self.recent_demons:
+            return self.recent_demons[level_id].name
         if level_id in self.rated_plat:
             return self.rated_plat[level_id].name
         row = self.gddl.get(level_id) or self.gddl_two_player.get(level_id)
@@ -305,27 +322,69 @@ class CatalogSnapshot:
         return None
 
 
+_catalog_cache_lock = __import__("threading").Lock()
+_catalog_cache: dict[tuple[Any, ...], tuple[float, CatalogSnapshot]] = {}
+_CATALOG_CACHE_TTL_SECONDS = 60.0
+
+
+def _dict_anchor(mapping: Mapping[Any, Any]) -> tuple[int, int, int]:
+    """Capture container identity, length, and first-value identity to detect in-place clear()+update()."""
+    n = len(mapping)
+    first_val_id = id(next(iter(mapping.values()))) if n else 0
+    return id(mapping), n, first_val_id
+
+
 def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
     """Snapshot the in-memory gdlevelsearch charts without touching the network."""
+    import time
+
     from ...gdlevelsearch.api import (
         aredlapi,
         cache,
         gddl_store,
         platapi,
         rated_plat,
+        recent_demons,
         unratedlevels,
     )
     from ...gdlevelsearch.api.difficulty import CORRECTIONS
 
-    with gddl_store._lock:
+    now = time.monotonic()
+    with gddl_store._lock, aredlapi._lock, unratedlevels._lock:
+        gddl_len = len(gddl_store.by_id)
+        cache_key = None
+        if gddl_len >= 200:
+            arepl_list = aredlapi.arepllevels
+            cache_key = (
+                include_level_cache,
+                gddl_store.fetched_at,
+                gddl_store.two_player_fetched_at,
+                _dict_anchor(gddl_store.by_id),
+                _dict_anchor(gddl_store.two_player_by_id),
+                id(gddl_store._two_player_ids), len(gddl_store._two_player_ids),
+                _dict_anchor(aredlapi.aredl_solo_dict),
+                _dict_anchor(aredlapi.aredl_two_player_dict),
+                id(arepl_list), len(arepl_list), id(arepl_list[0]) if arepl_list else 0,
+                _dict_anchor(platapi.platdata_by_id),
+                _dict_anchor(unratedlevels.by_id),
+                _dict_anchor(rated_plat.by_id),
+                _dict_anchor(recent_demons.by_id),
+                _dict_anchor(CORRECTIONS),
+            )
+            with _catalog_cache_lock:
+                hit = _catalog_cache.get(cache_key)
+                if hit is not None and (now - hit[0]) < _CATALOG_CACHE_TTL_SECONDS:
+                    return hit[1]
+
         gddl_rows: dict[int, GddlEntry] = {}
         for level_id, row in gddl_store.by_id.items():
             if not isinstance(level_id, int) or level_id <= 0:
                 continue
             diff = row.get("difficulty")
+            raw_name = row.get("name")
             gddl_rows[level_id] = GddlEntry(
                 level_id=level_id,
-                name=str(row["name"]).strip() if row.get("name") else None,
+                name=str(raw_name).strip() if raw_name else None,
                 difficulty=diff if diff in _DEMON_DIFFICULTY_SET else None,
                 rating=_finite_positive_float(row.get("rating")),
             )
@@ -336,7 +395,6 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         two_player_ids = frozenset(gddl_store._two_player_ids)
         gddl_stamp = gddl_store.fetched_at
 
-    with aredlapi._lock:
         aredl_solo: dict[int, AredlEntry] = {}
         for level_id, entry in aredlapi.aredl_solo_dict.items():
             if isinstance(level_id, int) and level_id > 0:
@@ -373,6 +431,12 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
             if existing is None or (existing.two_player and not candidate.two_player):
                 arepl[level_id] = candidate
 
+        unrated_names = {
+            level_id: entry.name
+            for level_id, entry in unratedlevels.by_id.items()
+            if isinstance(level_id, int) and level_id > 0 and entry.name
+        }
+
     plat_rows: dict[int, PlatCatalogEntry] = {}
     for raw_id, entry in list(platapi.platdata_by_id.items()):
         if not entry.is_main:
@@ -388,13 +452,6 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
             tpl=_positive_int(entry.tpl),
         )
 
-    with unratedlevels._lock:
-        unrated_names = {
-            level_id: entry.name
-            for level_id, entry in unratedlevels.by_id.items()
-            if isinstance(level_id, int) and level_id > 0 and entry.name
-        }
-
     def _disk_name(level_id: int) -> str | None:
         cached = cache.read_json("levels", str(level_id))
         if not isinstance(cached, dict):
@@ -409,7 +466,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         parse_tier_fn=parse_plat_tier_number,
     )
 
-    return CatalogSnapshot(
+    snapshot = CatalogSnapshot(
         gddl=gddl_rows,
         aredl_solo=aredl_solo,
         aredl_two_player=aredl_two_player,
@@ -422,8 +479,15 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         extra_name_lookup=_disk_name if include_level_cache else None,
         plat_ranking_index=ranking_index,
         rated_plat=rated_plat.by_id,
+        recent_demons=recent_demons.by_id,
         corrections=CORRECTIONS,
     )
+    if cache_key is not None:
+        with _catalog_cache_lock:
+            if len(_catalog_cache) > 8:
+                _catalog_cache.clear()
+            _catalog_cache[cache_key] = (now, snapshot)
+    return snapshot
 
 
 @dataclass(frozen=True)
@@ -453,26 +517,37 @@ class DemonDenominators:
 # ---------------------------------------------------------------------------
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=4096)
+def _parse_progress_deltas_str(raw: str) -> tuple[int, ...] | None:
+    text = raw.strip()
+    if not text or len(text) > 512:
+        return None
+    if text.endswith(","):
+        text = text.rstrip(",")
+    if not text:
+        return None
+    parts = text.split(",")
+    parsed: list[int] = []
+    for part in parts:
+        token = part.strip()
+        if not (0 < len(token) <= 3 and token.isascii() and token.isdigit()):
+            return None
+        num = int(token)
+        if num > 100:
+            return None
+        parsed.append(num)
+    return tuple(parsed) if parsed else None
+
+
 def _parse_progress_deltas(raw: Any) -> tuple[int, ...] | None:
     """Parse GD k88 new-best progress deltas from list/tuple or comma string."""
     if raw is None:
         return None
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text or len(text) > 512:
-            return None
-        parts = text.rstrip(",").split(",")
-        parsed: list[int] = []
-        for part in parts:
-            token = part.strip()
-            if not (token.isascii() and token.isdigit() and len(token) <= 3):
-                return None
-            num = int(token)
-            if 0 <= num <= 100:
-                parsed.append(num)
-            else:
-                return None
-        return tuple(parsed) if parsed else None
+    if type(raw) is str:
+        return _parse_progress_deltas_str(raw)
     if isinstance(raw, (list, tuple)):
         parsed = []
         for item in raw:
@@ -876,6 +951,9 @@ def _merge_source_metadata(
     sources: Mapping[str, NormalizedSource],
 ) -> tuple[int | None, int | None, bool, bool, bool, str | None]:
     """Merge stars, length, and optional save demon difficulty: normal first."""
+    if len(sources) == 1:
+        s = next(iter(sources.values()))
+        return s.stars, s.length, False, False, False, s.demon_difficulty
     ordered = sorted(sources.values(), key=lambda s: (s.source_key != "normal", s.source_key))
     stars_values = [s.stars for s in ordered if s.stars is not None]
     length_values = [s.length for s in ordered if s.length is not None]
@@ -892,162 +970,411 @@ def _merge_source_metadata(
     return stars, length, stars_conflict, length_conflict, mode_conflict, demon_difficulty
 
 
+def _build_normalized_service_level(
+    original_key: str,
+    namespace: str,
+    level_id: int,
+    wire_items: list[tuple[str, str, int | None, str]],
+    live: Mapping[str, Any],
+    history: Mapping[str, Any],
+    disk: Mapping[str, Any],
+    is_completed: bool,
+    is_excluded: bool,
+    correction: Mapping[str, Any] | None,
+) -> NormalizedLevel:
+    empty: dict[str, Any] = {}
+    normalized_sources: dict[str, NormalizedSource] = {}
+    best_name: str | None = None
+    best_name_source: str | None = None
+    practice_peak: int | None = None
+
+    for source_key, origin, slot, wire_key in wire_items:
+        row = live.get(wire_key) or empty
+        best = history.get(wire_key) or empty
+        drow = disk.get(wire_key) or empty
+
+        bn = best.get("normal")
+        raw_n = bn if bn is not None else row.get("normal")
+        npct = raw_n if type(raw_n) is int and 0 <= raw_n <= 100 else None
+
+        bp = best.get("practice")
+        raw_p = bp if bp is not None else row.get("practice")
+        ppct = raw_p if type(raw_p) is int and 0 <= raw_p <= 100 else None
+        if ppct is not None and (practice_peak is None or ppct > practice_peak):
+            practice_peak = ppct
+
+        raw_att = row.get("attempts")
+        att = raw_att if type(raw_att) is int and raw_att >= 0 else None
+
+        stars = None
+        for container in (best, row, drow):
+            if container:
+                sv = container.get("stars")
+                if type(sv) is int and 0 <= sv <= 255:
+                    stars = sv
+                    break
+
+        length = None
+        for container in (best, row, drow):
+            if container:
+                lv = container.get("length")
+                if type(lv) is int and 0 <= lv <= 5:
+                    length = lv
+                    break
+
+        demon_diff = None
+        for container in (best, row, drow):
+            if container:
+                dv = container.get("demonDifficulty")
+                if dv is None:
+                    dv = container.get("demon_difficulty")
+                if dv is not None:
+                    demon_diff = _normalize_demon_difficulty(dv)
+                    if demon_diff is not None:
+                        break
+
+        raw_k88 = row.get("k88")
+        progress_deltas = _parse_progress_deltas(raw_k88) if raw_k88 is not None else None
+        if progress_deltas is None and drow:
+            dk88 = drow.get("k88")
+            if dk88 is not None:
+                progress_deltas = _parse_progress_deltas(dk88)
+
+        if namespace == "online":
+            lname = read_model.clean_level_name(best.get("levelName"))
+            if lname is None and row:
+                lname = read_model.clean_level_name(row.get("levelName"))
+            if lname is None and drow:
+                lname = read_model.clean_level_name(drow.get("levelName"))
+            if lname is not None and (
+                best_name is None or source_key == "normal"
+                or (best_name_source != "normal" and source_key < best_name_source)
+            ):
+                best_name = lname
+                best_name_source = source_key
+
+        normalized_sources[source_key] = NormalizedSource(
+            source_key=source_key,
+            origin=origin,
+            slot=slot,
+            completed=is_completed and bool(best.get("won")),
+            normal_percent=npct,
+            practice_percent=ppct,
+            attempts=att,
+            stars=stars,
+            length=length,
+            demon_difficulty=demon_diff,
+            progress_deltas=progress_deltas,
+        )
+
+    normal_src = normalized_sources.get("normal")
+    rec_normal = normal_src.normal_percent if normal_src is not None else None
+    rec_practice = practice_peak
+    if correction:
+        cn = correction.get("normal")
+        if not is_completed and cn is not None:
+            rec_normal = _extract_int_field(cn, minimum=0, maximum=100)
+        elif is_excluded and rec_normal == 100:
+            rec_normal = None
+        cp = correction.get("practice")
+        if cp is not None:
+            rec_practice = _extract_int_field(cp, minimum=0, maximum=100)
+    elif is_excluded and rec_normal == 100:
+        rec_normal = None
+
+    stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
+        _merge_source_metadata(normalized_sources)
+    )
+    return NormalizedLevel(
+        original_key=original_key,
+        namespace=namespace,
+        level_id=level_id,
+        completed=is_completed and not is_excluded,
+        excluded=is_excluded,
+        sources=normalized_sources,
+        level_name=best_name if namespace == "online" else None,
+        normal_percent=rec_normal,
+        practice_percent=rec_practice,
+        stars=stars,
+        length=length,
+        stars_conflict=stars_conflict,
+        length_conflict=length_conflict,
+        mode_conflict=mode_conflict,
+        demon_difficulty=demon_diff,
+    )
+
+
 def normalize_service_query(
     query_view: Mapping[str, Any], expected_profile: str
 ) -> NormalizedAccountInput:
-    """Normalize a raw /v1/bot/query response via read_model.from_query."""
-    read_view = read_model.from_query(query_view, expected_profile)
-    raw_current_levels = ((query_view.get("current") or {}).get("levels")) or {}
-    excluded = frozenset(
-        k for k in (read_view.get("excluded") or ()) if parse_original_key(k) is not None
-    )
-    display = query_view.get("display")
+    """Normalize a raw /v1/bot/query response in a single pass."""
+    read_model._check_view(query_view, expected_profile)
+    current = query_view["current"] or {}
+    display = query_view.get("display", current)
+    live = current.get("levels", {})
+    history = query_view["history"]
+    disk = (query_view["disk"] or {}).get("levels", {})
+    excluded_raw = query_view["excluded"]
+    excluded_set = set(excluded_raw)
+    completed_set = set(query_view["completed"]) - excluded_set
+    corrections = query_view.get("corrections") or {}
+
+    excluded = frozenset(k for k in excluded_raw if parse_original_key(k) is not None)
     if isinstance(display, Mapping) and "device" in display:
         profile_mode = "single" if display.get("device") else "merged"
     else:
         profile_mode = "single" if query_view.get("active") else "merged"
 
+    grouped: dict[str, tuple[str, int, list[tuple[str, str, int | None, str]]]] = {}
+    for wire_key in live.keys() | history.keys() | disk.keys():
+        original, source_key = read_model._source(wire_key)
+        entry = grouped.get(original)
+        if entry is None:
+            sep = original.find(":")
+            ns = original[:sep]
+            lid = int(original[sep + 1 :])
+            entry = (ns, lid, [])
+            grouped[original] = entry
+        if ":" in source_key:
+            origin, raw_slot = source_key.split(":", 1)
+            slot: int | None = int(raw_slot)
+        else:
+            origin = source_key
+            slot = None
+        entry[2].append((source_key, origin, slot, wire_key))
+
     levels: dict[str, NormalizedLevel] = {}
-    for original_key, rec in read_view["levels"].items():
-        parsed = parse_original_key(original_key)
-        if parsed is None:
-            continue
-        namespace, level_id = parsed
-        normalized_sources: dict[str, NormalizedSource] = {}
-        for source_key, row in (rec.get("sources") or {}).items():
-            origin, slot = _parse_source_key(source_key)
-            wire_key = f"{original_key}:{origin}:{slot or 0}"
-            history = row.get("history") or {}
-            disk = row.get("disk") or {}
-            live = raw_current_levels.get(wire_key) or {}
-            # Prefer history (persisted best metadata), fall back to current/disk.
-            stars = next(
-                (
-                    val
-                    for container in (history, live, disk)
-                    if (val := _extract_int_field(container.get("stars"), minimum=0, maximum=255))
-                    is not None
-                ),
-                None,
-            )
-            length = next(
-                (
-                    val
-                    for container in (history, live, disk)
-                    if (val := _extract_int_field(container.get("length"), minimum=0, maximum=5))
-                    is not None
-                ),
-                None,
-            )
-            demon_diff = next(
-                (
-                    val
-                    for container in (history, live, disk)
-                    for key in ("demonDifficulty", "demon_difficulty")
-                    if (val := _normalize_demon_difficulty(container.get(key))) is not None
-                ),
-                None,
-            )
-            progress_deltas = next(
-                (
-                    val
-                    for raw_val in (row.get("k88"), live.get("k88"), disk.get("k88"))
-                    if (val := _parse_progress_deltas(raw_val)) is not None
-                ),
-                None,
-            )
-            normalized_sources[source_key] = NormalizedSource(
-                source_key=source_key,
-                origin=origin,
-                slot=slot,
-                completed=bool(row.get("completed")),
-                normal_percent=_extract_int_field(
-                    row.get("normal_percent"), minimum=0, maximum=100
-                ),
-                practice_percent=_extract_int_field(
-                    row.get("practice_percent"), minimum=0, maximum=100
-                ),
-                attempts=_non_negative_int(row.get("attempts")),
-                stars=stars,
-                length=length,
-                demon_difficulty=demon_diff,
-                progress_deltas=progress_deltas,
-            )
-
-        stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
-            _merge_source_metadata(normalized_sources)
-        )
-        levels[original_key] = NormalizedLevel(
-            original_key=original_key,
-            namespace=namespace,
-            level_id=level_id,
-            completed=bool(rec.get("completed")) and original_key not in excluded,
-            excluded=original_key in excluded,
-            sources=normalized_sources,
-            level_name=read_model.original_name(rec) if namespace == "online" else None,
-            normal_percent=_extract_int_field(
-                rec.get("normal_percent"), minimum=0, maximum=100
-            ),
-            practice_percent=_extract_int_field(
-                rec.get("practice_percent"), minimum=0, maximum=100
-            ),
-            stars=stars,
-            length=length,
-            stars_conflict=stars_conflict,
-            length_conflict=length_conflict,
-            mode_conflict=mode_conflict,
-            demon_difficulty=demon_diff,
+    for original_key, (ns, lid, wire_items) in grouped.items():
+        levels[original_key] = _build_normalized_service_level(
+            original_key,
+            ns,
+            lid,
+            wire_items,
+            live,
+            history,
+            disk,
+            original_key in completed_set,
+            original_key in excluded_set,
+            corrections.get(original_key),
         )
 
-    raw_stats = read_view.get("stats") or {}
+    raw_stats = display.get("stats") or {}
     stats = {
         str(k): _non_negative_int(v)
         for k, v in raw_stats.items()
         if isinstance(k, str)
     }
-    raw_icons = read_view.get("icons") or {}
-    icons = dict(raw_icons) if isinstance(raw_icons, Mapping) else {}
+    icons = read_model.normalize_icons(display.get("icons") or {})
     unresolved = tuple(
         slot
-        for raw_slot in (read_view.get("unresolved_slots") or ())
+        for raw_slot in (current.get("unresolvedSlots") or ())
         if (slot := _positive_int(raw_slot)) is not None
     )
-    manual_hardest = read_view.get("manual_hardest")
+    manual_hardest = query_view.get("manualHardest")
     if parse_original_key(manual_hardest) is None:
         manual_hardest = None
 
+    solo_levels = frozenset(
+        k for k in completed_set if (corrections.get(k) or {}).get("solo")
+    )
+    normal_corrections = {
+        key: row["normal"]
+        for key, row in corrections.items()
+        if row.get("normal") is not None and parse_original_key(key) is not None
+    }
     return NormalizedAccountInput(
         source_kind="service",
         profile_mode=profile_mode,
-        username=str(read_view.get("username") or ""),
+        username=str(query_view.get("username") or ""),
         stats=stats,
         icons=icons,
         levels=levels,
         excluded=excluded,
         manual_hardest=manual_hardest,
         unresolved_slots=unresolved,
-        solo_levels=read_view["solo_levels"],
-        normal_corrections={
-            key: row["normal"]
-            for key, row in query_view.get("corrections", {}).items()
-            if row.get("normal") is not None and parse_original_key(key) is not None
-        },
+        solo_levels=solo_levels,
+        normal_corrections=normal_corrections,
     )
 
 
-def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccountInput:
+def patch_service_account(
+    previous: NormalizedAccountInput,
+    previous_view: Mapping[str, Any],
+    updated_view: Mapping[str, Any],
+    patch: Mapping[str, Any],
+    expected_profile: str,
+) -> NormalizedAccountInput:
+    """Incrementally update NormalizedAccountInput after read_model.apply_changes."""
+    read_model._check_view(updated_view, expected_profile)
+    if patch.get("cursor") == previous_view.get("cursor"):
+        return previous
+
+    current = updated_view["current"] or {}
+    display = updated_view.get("display", current)
+    live = current.get("levels", {})
+    history = updated_view["history"]
+    disk = (updated_view["disk"] or {}).get("levels", {})
+    excluded_raw = updated_view["excluded"]
+    excluded_set = set(excluded_raw)
+    completed_set = set(updated_view["completed"]) - excluded_set
+    prev_corrections = previous_view.get("corrections") or {}
+    corrections = updated_view.get("corrections") or {}
+
+    excluded = frozenset(k for k in excluded_raw if parse_original_key(k) is not None)
+    if isinstance(display, Mapping) and "device" in display:
+        profile_mode = "single" if display.get("device") else "merged"
+    else:
+        profile_mode = "single" if updated_view.get("active") else "merged"
+
+    touched_originals: set[str] = set()
+    for wk in (patch.get("history") or ()):
+        orig, _ = read_model._source(wk)
+        touched_originals.add(orig)
+    p_cur = patch.get("current")
+    if isinstance(p_cur, Mapping):
+        for wk in (p_cur.get("levels") or ()):
+            orig, _ = read_model._source(wk)
+            touched_originals.add(orig)
+    p_disk = patch.get("disk")
+    if isinstance(p_disk, Mapping):
+        for wk in (p_disk.get("levels") or ()):
+            orig, _ = read_model._source(wk)
+            touched_originals.add(orig)
+    for orig in (patch.get("completed") or ()):
+        if parse_original_key(orig) is not None:
+            touched_originals.add(orig)
+    touched_originals.update(previous.excluded ^ excluded)
+    # Cover any added, modified, or removed normal/practice/solo correction.
+    for k in prev_corrections.keys() | corrections.keys():
+        if prev_corrections.get(k) != corrections.get(k) and parse_original_key(k) is not None:
+            touched_originals.add(k)
+
+    levels = dict(previous.levels)
+    if touched_originals:
+        wire_by_orig: dict[str, set[str]] = {orig: set() for orig in touched_originals}
+        for orig in touched_originals:
+            prev_lv = previous.levels.get(orig)
+            if prev_lv is not None:
+                for src in prev_lv.sources.values():
+                    wire_by_orig[orig].add(f"{orig}:{src.origin}:{src.slot or 0}")
+        for container in (
+            patch.get("history") or (),
+            (p_cur.get("levels") if isinstance(p_cur, Mapping) else None) or (),
+            (p_disk.get("levels") if isinstance(p_disk, Mapping) else None) or (),
+        ):
+            for wk in container:
+                orig, _ = read_model._source(wk)
+                if orig in wire_by_orig:
+                    wire_by_orig[orig].add(wk)
+
+        for orig, wkeys in wire_by_orig.items():
+            present = [wk for wk in wkeys if wk in live or wk in history or wk in disk]
+            if not present:
+                levels.pop(orig, None)
+                continue
+            parsed = parse_original_key(orig)
+            if parsed is None:
+                continue
+            ns, lid = parsed
+            wire_items: list[tuple[str, str, int | None, str]] = []
+            for wk in present:
+                _, source_key = read_model._source(wk)
+                if ":" in source_key:
+                    origin, raw_slot = source_key.split(":", 1)
+                    slot: int | None = int(raw_slot)
+                else:
+                    origin = source_key
+                    slot = None
+                wire_items.append((source_key, origin, slot, wk))
+            levels[orig] = _build_normalized_service_level(
+                orig,
+                ns,
+                lid,
+                wire_items,
+                live,
+                history,
+                disk,
+                orig in completed_set,
+                orig in excluded_set,
+                corrections.get(orig),
+            )
+
+    raw_stats = display.get("stats") or {}
+    stats = {
+        str(k): _non_negative_int(v)
+        for k, v in raw_stats.items()
+        if isinstance(k, str)
+    }
+    icons = read_model.normalize_icons(display.get("icons") or {})
+    unresolved = tuple(
+        slot
+        for raw_slot in (current.get("unresolvedSlots") or ())
+        if (slot := _positive_int(raw_slot)) is not None
+    )
+    manual_hardest = updated_view.get("manualHardest")
+    if parse_original_key(manual_hardest) is None:
+        manual_hardest = None
+
+    solo_levels = frozenset(
+        k for k in completed_set if (corrections.get(k) or {}).get("solo")
+    )
+    normal_corrections = {
+        key: row["normal"]
+        for key, row in corrections.items()
+        if row.get("normal") is not None and parse_original_key(key) is not None
+    }
+    return NormalizedAccountInput(
+        source_kind="service",
+        profile_mode=profile_mode,
+        username=str(updated_view.get("username") or ""),
+        stats=stats,
+        icons=icons,
+        levels=levels,
+        excluded=excluded,
+        manual_hardest=manual_hardest,
+        unresolved_slots=unresolved,
+        solo_levels=solo_levels,
+        normal_corrections=normal_corrections,
+    )
+
+
+def normalize_local_profile(
+    local_profile: Mapping[str, Any],
+    *,
+    corrections: Mapping[str, Mapping[str, Any]] | None = None,
+) -> NormalizedAccountInput:
     """Normalize a local imported profile from AccountStore (state.json)."""
     account = local_profile.get("account") or {}
     snapshot = local_profile.get("snapshot") or {}
     raw_stats = local_profile.get("stats") or {}
     raw_levels = local_profile.get("levels") or {}
+    corr_map = corrections if isinstance(corrections, Mapping) else {}
 
     levels: dict[str, NormalizedLevel] = {}
+    excluded_keys: set[str] = set()
+    normal_corrections: dict[str, int] = {}
+    solo_levels: set[str] = set()
     for original_key, rec in raw_levels.items():
         parsed = parse_original_key(original_key)
         if parsed is None or not isinstance(rec, Mapping):
             continue
         namespace, level_id = parsed
+        corr = corr_map.get(original_key)
+        raw_completed = bool(rec.get("completed"))
+        raw_normal = _extract_int_field(
+            rec.get("normal_percent"), minimum=0, maximum=100
+        )
+        is_completed, is_excluded, effective_normal, is_solo = (
+            read_model.local_correction_effect(raw_completed, raw_normal, corr)
+        )
+        if is_excluded:
+            excluded_keys.add(original_key)
+        if isinstance(corr, Mapping):
+            cn = corr.get("normal")
+            if type(cn) is int and 0 <= cn <= 99:
+                normal_corrections[original_key] = cn
+        if is_solo:
+            solo_levels.add(original_key)
         normalized_sources: dict[str, NormalizedSource] = {}
         for source_key, row in (rec.get("sources") or {}).items():
             if not isinstance(row, Mapping):
@@ -1060,7 +1387,7 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
                 source_key=source_key,
                 origin=origin,
                 slot=slot,
-                completed=bool(row.get("completed")),
+                completed=bool(row.get("completed")) and not is_excluded,
                 normal_percent=_extract_int_field(
                     row.get("normal_percent"), minimum=0, maximum=100
                 ),
@@ -1085,13 +1412,11 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
             original_key=original_key,
             namespace=namespace,
             level_id=level_id,
-            completed=bool(rec.get("completed")),
-            excluded=False,
+            completed=is_completed,
+            excluded=is_excluded,
             sources=normalized_sources,
             level_name=read_model.original_name(rec) if namespace == "online" else None,
-            normal_percent=_extract_int_field(
-                rec.get("normal_percent"), minimum=0, maximum=100
-            ),
+            normal_percent=effective_normal,
             practice_percent=_extract_int_field(
                 rec.get("practice_percent"), minimum=0, maximum=100
             ),
@@ -1115,12 +1440,14 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
         stats=stats,
         icons=dict(local_profile.get("icons") or {}),
         levels=levels,
-        excluded=frozenset(),
+        excluded=frozenset(excluded_keys),
         manual_hardest=None,
         unresolved_slots=(),
         account_id=_positive_int(account.get("account_id")),
         player_id=_positive_int(account.get("player_id")),
         imported_at=_non_negative_int(snapshot.get("imported_at")),
+        normal_corrections=normal_corrections,
+        solo_levels=frozenset(solo_levels),
     )
 
 
@@ -1141,6 +1468,13 @@ def _infer_mode_without_length(
     in_platinfo = level_id in catalog.platinfo
 
     in_rated_plat = level_id in catalog.rated_plat
+    recent = catalog.recent_demons.get(level_id)
+    if recent is not None:
+        if (recent.mode == "plat" and in_aredl) or (
+            recent.mode == "classic" and (in_arepl or in_platinfo or in_rated_plat)
+        ):
+            return "unknown", "conflict"
+        return recent.mode, "recent_demons"
     if in_aredl and (in_arepl or in_platinfo or in_rated_plat):
         return "unknown", "conflict"
     if in_aredl:
@@ -1176,6 +1510,9 @@ def _resolve_demon_difficulty(
         if row and row.difficulty in _DEMON_DIFFICULTY_SET:
             return row.difficulty
         return "Extreme" if catalog.classic_rank(level_id) else None
+    recent = catalog.recent_demons.get(level_id)
+    if recent is not None and recent.mode == mode and recent.difficulty in _DEMON_DIFFICULTY_SET:
+        return recent.difficulty
     if mode == "plat" and level_id in catalog.rated_plat:
         return catalog.rated_plat[level_id].difficulty
     gddl_row = catalog.gddl.get(level_id)
@@ -1244,7 +1581,10 @@ def classify_level(
         )
 
     conflicts: list[str] = []
-    if level_id in catalog.rated_plat:
+    recent = catalog.recent_demons.get(level_id)
+    if recent is not None:
+        mode, mode_source = recent.mode, "recent_demons"
+    elif level_id in catalog.rated_plat:
         mode, mode_source = "plat", "rated_plat"
     elif mode_conflict:
         mode, mode_source = "unknown", "conflict"
@@ -1268,8 +1608,14 @@ def classify_level(
     gddl_tier = gddl_tier_bucket(gddl_rating) if gddl_rating is not None else None
 
     # GDDL slots 1..3 refer to official levels, never to online clears.
-    if level_id in catalog.rated_plat or (
-        level_id not in read_model.OFFICIAL and gddl_row and gddl_row.difficulty in _DEMON_DIFFICULTY_SET
+    if (
+        recent is not None
+        or level_id in catalog.rated_plat
+        or (
+            level_id not in read_model.OFFICIAL
+            and gddl_row
+            and gddl_row.difficulty in _DEMON_DIFFICULTY_SET
+        )
     ):
         stars, stars_conflict = 10, False
 
@@ -1353,7 +1699,8 @@ def classify_level(
     # charts prove Rated Demon status. TPL alone never proves Rated.
     plat_row = catalog.platinfo.get(level_id)
     confirmed_rated_demon = (
-        gddl_row is not None
+        recent is not None
+        or gddl_row is not None
         or level_id in catalog.aredl_solo
         or level_id in catalog.aredl_two_player
         or level_id in catalog.arepl
@@ -1450,13 +1797,16 @@ def rank_classic_candidates(
     Order:
     1. AREDL MainList selected variant rank ascending.
     2. Extreme Demons without AREDL MainList rank, by GDDL decimal tier desc.
-    3. Other Demons, by GDDL decimal tier desc.
-    Tie-break: original level_id ascending.
+    3. Extreme Demons without GDDL rating, by official difficulty fallback.
+    4. Other Demons with GDDL rating, by GDDL decimal tier desc.
+    5. Other Demons without GDDL rating, by official difficulty Insane..Easy.
+    Tie-break: original level_id ascending. Duo 2P without 2P ratings stay unranked.
     """
     ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     unranked = 0
     for item in classic_demons:
         level_id = item.level_id
+        variant = catalog.variant(level_id, "classic") if item.namespace == "online" else None
         solo = catalog.classic_rank(level_id)
         solo_pos = solo.position if solo and solo.status == "MainList" else None
         tier = item.gddl_rating
@@ -1479,7 +1829,7 @@ def rank_classic_candidates(
                 )
             )
         elif tier is not None:
-            group = 1 if item.demon_difficulty == "Extreme" else 2
+            group = 1 if item.demon_difficulty == "Extreme" else 3
             ranked.append(
                 (
                     (group, -tier, level_id),
@@ -1493,6 +1843,28 @@ def rank_classic_candidates(
                         "demon_difficulty": item.demon_difficulty,
                         "is_approximate_order": False,
                         "sort_basis": f"gddl_tier:{tier:.4f}",
+                    },
+                )
+            )
+        elif variant != "2P" and item.demon_difficulty in _OFFICIAL_DEMON_RANK:
+            # Never fabricate a GDDL Rating/Tier; place Extreme fallback right
+            # after GDDL-rated Extremes and Insane..Easy after GDDL-rated clears.
+            unranked += 1
+            diff = item.demon_difficulty
+            group = 2 if diff == "Extreme" else 4
+            ranked.append(
+                (
+                    (group, _OFFICIAL_DEMON_RANK[diff], level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "official_difficulty",
+                        "rank_value": None,
+                        "rank_display": f"{diff} Demon",
+                        "gddl_tier": None,
+                        "demon_difficulty": diff,
+                        "is_approximate_order": True,
+                        "sort_basis": f"official_difficulty:{diff.lower()}",
                     },
                 )
             )
@@ -1740,6 +2112,7 @@ def _manual_hardest_entry(
                 sort_basis="manual_hardest_unrated",
                 catalog=catalog,
             )
+        variant = catalog.variant(level_id, "classic") if level.namespace == "online" else None
         solo = catalog.classic_rank(level_id)
         solo_pos = solo.position if solo and solo.status == "MainList" else None
         tier = classified.gddl_rating
@@ -1747,6 +2120,8 @@ def _manual_hardest_entry(
             source, val, label = "aredl", solo_pos, f"AREDL #{solo_pos}"
         elif tier is not None:
             source, val, label = "gddl", tier, f"GDDL T{tier:.2f}"
+        elif variant != "2P" and classified.demon_difficulty:
+            source, val, label = "official_difficulty", None, f"{classified.demon_difficulty} Demon"
         else:
             source, val, label = "manual_unranked", None, None
         return _build_top_entry(
@@ -1761,7 +2136,7 @@ def _manual_hardest_entry(
             rank_display=label,
             gddl_tier=tier,
             demon_difficulty=classified.demon_difficulty,
-            is_approximate_order=False,
+            is_approximate_order=source == "official_difficulty",
             sort_basis="manual_hardest",
             catalog=catalog,
         )
@@ -2170,7 +2545,21 @@ def build_profile_model(
     )
     classified_levels: dict[str, ClassifiedLevel] = {}
     for original_key, level in account.levels.items():
-        classified_levels[original_key] = classify_record(level, catalog)
+        if level.completed and not level.excluded:
+            classified_levels[original_key] = classify_record(level, catalog)
+
+    if isinstance(activity_view, Mapping):
+        for list_key in ("wins", "activity"):
+            items = activity_view.get(list_key)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, Mapping):
+                        ns = item.get("namespace")
+                        lid = _positive_int(item.get("id"))
+                        if ns in ("online", "official") and lid is not None:
+                            okey = f"{ns}:{lid}"
+                            if okey not in classified_levels and okey in account.levels:
+                                classified_levels[okey] = classify_record(account.levels[okey], catalog)
 
     demon_counts = {
         "classic": dict.fromkeys(DEMON_DIFFICULTIES, 0),

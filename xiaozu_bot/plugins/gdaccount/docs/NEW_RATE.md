@@ -1,6 +1,6 @@
 # GDAccount 与 gdlevelsearch 近期评级及 Collection 方案
 
-实施方案。A1–A5 已在 Bot 本地实现，B1、B2 同批交付。gdlevelsearch 维护共享索引，GDAccount 只读消费。只跟踪 Demon，不做 Classic 全量扫描，不依赖 Mod 或 Import 升级。Plat 全量每周一次已确定，随 B1 调整调度。其他刷新频率和保留时间为建议值。
+实施方案。A1–A5、B1、B2 均已于 2026-12-30 部署到 Mac Bot。gdlevelsearch 维护共享索引，GDAccount 只读消费。只跟踪 Demon，不做 Classic 全量扫描，不依赖 Mod 或 Import 升级。Plat 全量每周一次、Awarded 增量每小时 `:15`（常规 3 页重叠页）已定稿并落地。
 
 ## A1–A5
 

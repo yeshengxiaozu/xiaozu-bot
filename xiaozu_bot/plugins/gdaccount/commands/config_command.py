@@ -38,7 +38,7 @@ HELP_TEXT = (
     "• *gdconfig hardest <关卡ID或关卡名> — 手动指定对应模式的 Hardest\n"
     "• *gdconfig hardest classic auto — 恢复 Classic 自动选择\n"
     "• *gdconfig hardest plat auto — 恢复 Plat 自动选择\n"
-    "• *gdconfig level <关卡> — 查询本人同步档案\n"
+    "• *gdconfig level <关卡> — 查询当前档案关卡状态\n"
     "• *gdconfig normal <0-99|clear> <关卡> — 修正普通 PB\n"
     "• *gdconfig completed <exclude|restore> <关卡> — 取消或恢复通关\n"
     "• *gdconfig 2p solo <关卡> — 声明单人通关双人关\n"
@@ -178,7 +178,10 @@ def _load_active_bundle(
             if not local:
                 return None
             bundle = profile_source.FetchedProfileBundle(
-                account=profile_model.normalize_local_profile(local),
+                account=profile_model.normalize_local_profile(
+                    local,
+                    corrections=config_store.prefs_store.get_local_corrections(owner),
+                ),
                 activity_view=None,
                 activity_degraded_reason=None,
             )
@@ -561,9 +564,9 @@ def _confirm_hardest_sync(
 def _find_levels(owner, query):
     with remote._locks[hash(owner) % len(remote._locks)]:
         meta = _active_selection_meta(owner)
-        if not meta or not meta[0]:
+        if not meta:
             raise remote.ServiceError(
-                "档案修正仅支持本人当前同步档案，请先配对或切换档案。"
+                "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入存档。"
             )
         profile, pref, version, bundle = _load_active_bundle(owner)
     catalog = profile_model.load_local_catalog(include_level_cache=True)
@@ -684,6 +687,17 @@ def _edit_sync(session, chosen, catalog=None):
     owner, profile = session.owner, session.profile_id
     level = {"namespace": chosen.namespace, "id": chosen.level_id}
     title = f"{session.username} · {chosen.display_name} ({chosen.original_key})"
+
+    def _fetch_detail():
+        if profile is None:
+            return profile_source.fetch_local_level_detail(owner, level)
+        return profile_source.fetch_level_detail(owner, profile, level)
+
+    def _submit(patch):
+        if profile is None:
+            return profile_source.submit_local_level_correction(owner, level, patch)
+        return profile_source.submit_level_correction(owner, profile, level, patch)
+
     with remote._locks[hash(owner) % len(remote._locks)]:
         if not _selection_unchanged(owner, profile, session.selection_version):
             return "档案已切换，操作已失效。"
@@ -693,7 +707,7 @@ def _edit_sync(session, chosen, catalog=None):
         session.two_player = chosen.namespace == "online" and bool(
             catalog.variant(chosen.level_id, chosen.mode)
         )
-        view = profile_source.fetch_level_detail(owner, profile, level)
+        view = _fetch_detail()
         summary = f"{title}\n{_summary(view, session.two_player)}"
         if session.action == "level":
             actions = []
@@ -728,14 +742,14 @@ def _edit_sync(session, chosen, catalog=None):
         ):
             return "操作已失效。"
         try:
-            profile_source.submit_level_correction(owner, profile, level, patch)
+            _submit(patch)
             if not _selection_unchanged(owner, profile, session.selection_version):
                 return "提交后档案已切换，请切回原档案核实。"
             # Invalidate renders prepared before the correction.
             session.selection_version = remote.bump_selection_version(owner)
         except profile_source.CorrectionConflictError as exc:
             try:
-                current = profile_source.fetch_level_detail(owner, profile, level)
+                current = _fetch_detail()
                 detail = _summary(current, session.two_player)
             except (profile_source.ServiceAuthError, remote.Missing):
                 raise
@@ -770,7 +784,7 @@ def _edit_sync(session, chosen, catalog=None):
                 description += "（手选 Hardest 清理失败，请核对）"
         undo = _undo(commands)
         try:
-            view = profile_source.fetch_level_detail(owner, profile, level)
+            view = _fetch_detail()
             if not _selection_unchanged(owner, profile, session.selection_version):
                 return "提交后档案已切换，请切回原档案核实。"
             return f"已保存 · {title}\n{description}\n{_summary(view, session.two_player)}{undo}"

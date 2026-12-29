@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from threading import RLock
+from typing import Any
 
 from xiaozu_bot.utils.plugin_state import PluginState
 
@@ -21,6 +22,29 @@ def _validate_hardest_value(value: object) -> None:
         return
     if not isinstance(value, str) or profile_model.parse_original_key(value) is None:
         raise ValueError("Invalid hardest level key")
+
+
+def _validate_corrections(value: object) -> None:
+    if value is None:
+        return
+    if type(value) is not dict:
+        raise ValueError("Invalid corrections map")
+    for orig_key, item in value.items():
+        if (
+            not isinstance(orig_key, str)
+            or profile_model.parse_original_key(orig_key) is None
+        ):
+            raise ValueError("Invalid correction level key")
+        if type(item) is not dict:
+            raise ValueError("Invalid correction entry")
+        if "excluded" in item and type(item["excluded"]) is not bool:
+            raise ValueError("Invalid correction excluded flag")
+        if "solo" in item and type(item["solo"]) is not bool:
+            raise ValueError("Invalid correction solo flag")
+        if "normal" in item:
+            normal = item["normal"]
+            if normal is not None and (type(normal) is not int or not (0 <= normal <= 99)):
+                raise ValueError("Invalid correction normal percent")
 
 
 class ProfilePrefs(PluginState):
@@ -39,6 +63,7 @@ class ProfilePrefs(PluginState):
                 raise ValueError("Invalid display mode")
             _validate_hardest_value(entry.get("classic_hardest"))
             _validate_hardest_value(entry.get("plat_hardest"))
+            _validate_corrections(entry.get("corrections"))
 
 
 def prefs_path(folder: Path) -> Path:
@@ -110,6 +135,31 @@ def _is_default(prefs: profile_model.DisplayPreferences) -> bool:
     )
 
 
+def _extract_corrections(entry: object) -> dict[str, dict[str, Any]]:
+    if not isinstance(entry, Mapping):
+        return {}
+    raw = entry.get("corrections")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for orig_key, item in raw.items():
+        if (
+            not isinstance(orig_key, str)
+            or profile_model.parse_original_key(orig_key) is None
+            or not isinstance(item, Mapping)
+        ):
+            continue
+        excluded = bool(item.get("excluded"))
+        solo = bool(item.get("solo"))
+        normal = item.get("normal")
+        if type(normal) is not int or not (0 <= normal <= 99):
+            normal = None
+        if not excluded and normal is None and not solo:
+            continue
+        out[orig_key] = {"excluded": excluded, "normal": normal, "solo": solo}
+    return out
+
+
 class PreferenceStore:
     """Thread-safe wrapper around ProfilePrefs PluginState."""
 
@@ -123,12 +173,64 @@ class PreferenceStore:
         with self.lock:
             return _entry_to_prefs(self.state.lookup(key))
 
-    def _write(self, key: str, prefs: profile_model.DisplayPreferences) -> None:
-        if _is_default(prefs):
+    def get_corrections(self, key: str | None) -> dict[str, dict[str, Any]]:
+        if not key or self.state.read_only:
+            return {}
+        with self.lock:
+            return _extract_corrections(self.state.lookup(key))
+
+    def get_local_corrections(self, owner: str) -> dict[str, dict[str, Any]]:
+        return self.get_corrections(profile_key(owner, None))
+
+    def _write(
+        self,
+        key: str,
+        prefs: profile_model.DisplayPreferences,
+        corrections: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        kept = (
+            _extract_corrections(self.state.lookup(key))
+            if corrections is None
+            else corrections
+        )
+        if _is_default(prefs) and not kept:
             with self.state.change() as draft:
                 draft["prefs"].pop(key, None)
         else:
-            self.state.put(key, _prefs_to_entry(prefs))
+            entry: dict[str, Any] = _prefs_to_entry(prefs)
+            if kept:
+                entry["corrections"] = kept
+            self.state.put(key, entry)
+
+    def set_level_correction(
+        self,
+        key: str,
+        original_key: str,
+        *,
+        excluded: bool,
+        normal: int | None,
+        solo: bool,
+    ) -> dict[str, dict[str, Any]]:
+        if profile_model.parse_original_key(original_key) is None:
+            raise ValueError(f"Invalid original key: {original_key}")
+        if normal is not None and (type(normal) is not int or not (0 <= normal <= 99)):
+            raise ValueError(f"Invalid normal percent: {normal}")
+        with self.lock:
+            if self.state.read_only:
+                raise remote.ServiceError(STORE_UNAVAILABLE)
+            raw_entry = self.state.lookup(key)
+            current = _entry_to_prefs(raw_entry)
+            updated = _extract_corrections(raw_entry)
+            if not excluded and normal is None and not solo:
+                updated.pop(original_key, None)
+            else:
+                updated[original_key] = {
+                    "excluded": bool(excluded),
+                    "normal": normal,
+                    "solo": bool(solo),
+                }
+            self._write(key, current, corrections=updated)
+            return {k: dict(v) for k, v in updated.items()}
 
     def set_mode(self, key: str, mode: str) -> profile_model.DisplayPreferences:
         normalized = mode.strip().casefold()

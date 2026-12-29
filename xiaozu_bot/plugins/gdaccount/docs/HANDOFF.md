@@ -2,7 +2,67 @@
 
 [命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
 
-## 当前状态
+## 2026-12-30 · v1.1.0 上线
+
+Server v0.12.0（7617ab5）、Mac Bot、Mod v1.1.0（ac51c29）已依次上线。下方 12 月 29 日的部署状态仅作历史记录。
+
+- 档案关名可用于手选 Hardest。本地导入档支持关卡修正，主页、进度与 B50 共用修正结果。已修复免空格 @ 查询并保留仅内存设备的兼容处理。
+- [近期 Demon](NEW_RATE.md) 首次回填 30 页，300 关中 46 关为 Plat。每小时第 15 分钟增量刷新，重叠回扫计入 10 页上限，未追平时续扫。空响应或限流保留旧快照。Plat 全量每周刷新，Demon 总数仍每日更新。
+- 本地 Server 91 项、Bot 2312 项通过。Mac 隔离测试 766 项通过，跨仓用例在本地验证。QQ 已就绪，桥接健康。Server 迁移前后 8 张表行数一致，公网账号和游客同步验证通过。Mod 快速解析已修复重复通关标记。
+- Windows 同输入五轮中位数，Bot 读取两万条普通关名从 856.2 ms 降至 735.9 ms，转义密集时可能变慢。Server 五千条首次全量查询从 162.9 ms 降至 78.6 ms。缓存命中另计，见[性能对照](file:///D:/Code/gdaccount-server/docs/VERIFY-1.1.md)。
+- Mac 从 3f3b00a 和两处热修按白名单更新 34 个文件。备份在 ~/bot-backups/gdaccount-110-20261230-022128/。后续同步先比对线上工作树，保留运行数据。
+- Plat 中间 PB 留待上线后观察。只统计 Plat 上升到 1–99% 的事件，初查未见样本，不能据此判断采集失败。
+
+## 2026-12-29 本地交接
+
+Bot 本地 `main` 到 `ec494b1`，领先 `origin/main` 三个提交。**暂不推送、不部署**。Mod `8a028e0`、Server `3b0261b` 已分别本地提交。三仓联调完成，正式发布顺序为 Server → Bot → Mod。
+
+| Bot 提交 | 已完成 |
+| --- | --- |
+| `0a8c538` | [v1.1.0 档案关名](V1.1.0.md)。同步和导入支持按档案名手选 Hardest，保留 ID 手选、Boomlings 补名及模式校验 |
+| `08377b5` | 近期评级方案 A1–A3。官方封面直传主线编号，避免把 Stereo Madness 映射到 Clubstep。缺图回退实际难度脸，gdsearch 分开处理奖励和难度 |
+| `ec494b1` | A4–A5。当前评级优先，已核实的历史降魔按原关去重，保留 Demon 并增加个人分母，不重复计入非魔 Split |
+
+全量 2303 项通过，8 条警告，Ruff 通过。Stereo Madness 真实封面和 Easy 回退脸均已验证。复测前在仓库根目录设置 PowerShell 环境变量 `$env:GD_TEST_SERVER_ROOT='D:\Code\gdaccount-server'`，再运行 `.venv/Scripts/python -m pytest tests -q` 和 `.venv/Scripts/python -m ruff check .`。
+
+### B1 / B2 与近期热修状态（本地已完成，暂未推送/全量部署）
+
+- **B1 近期 Rated Demon 增量 + Plat 周更**：
+  - 实测 Boomlings `type=11&diff=-2`（不传 `demonFilter` / `len`）可单流合并 Classic + Plat 与全部五档 Demon（`total=10703`，15 页 150/150 去重，`len=5` 总数 1018 与全量一致，`Retail Rush 154515655`、`SkyBridge 153345398`、`An Evening Hike 106675199` 均落在前 6 页）。
+  - 新增 `gdlevelsearch/api/recent_demons.py` 与 `updater/jobs/recent_demons.py`（每小时 `:15` 独立增量刷新，常规回扫 3 页重叠页、突发上限 10 页支持 `caught_up`/`resume_page` 续扫、首次回填 30 页、遇限流/403 立即停止并保留旧快照，30 天滚动观察期且下游接替后才退出）；同步接入 `PUBLISHED_FILES`、`runner.JOBS`/`OUTPUTS` 与 `reload_all()`。
+  - `updater/jobs/rated_plat.py` 新增 `fetched_at` 与 7 天到期检查 `is_due()`；`runner.run_all_async(force_weekly=False)` 在未到期时将 `rated_plat` 记入 `deferred`（不报警、保留旧快照），首次建库、满 7 天或手动 `*gdsearch_update`（`force_weekly=True`）时执行；`demon_totals` 维持每日。
+- **B2 Classic 官方 Demon 兜底排行**：
+  - `profile_model.py` 接入 `recent_demons`（A5 优先级：`CORRECTIONS → recent_demons → rated_plat → gddl → 存档`），并按确认口径在 `rank_classic_candidates` 补齐无 GDDL Rating 的官方 Demon 兜底：AREDL → 有 GDDL 的 Extreme → **无 GDDL 的 Extreme（`Extreme Demon`）** → 有 GDDL 的非 Extreme → **无 GDDL 的非 Extreme（Insane→Easy）**；保留 2P、特殊关与手选规则，不伪造 GDDL Rating/Tier，缺 Tier 不进 Tier Split。
+- **`*gdprofile@某人` 免空格匹配修复**（仅本地已修，未单独热补 Mac）：
+  - `gdaccount/__init__.py` 为 `gdprofile` 增加 `_gdprofile_boundary` 规则，允许 `*gdprofile` 后紧跟 `mention_user` / `at` 触发，同时仍拒绝 `*gdprofileextra` / `*gdprofiles`。
+- **本地导入档支持 `*gdconfig` 关卡修正**（仅本地已完成，未热补 Mac）：
+  - `storage/config_store.py` 在 `ProfilePrefs` 的 `local:<owner>` 条目内扩展持久化 `corrections`（含 `excluded` / `normal` / `solo` 校验，随 `clear_local` 清理、同账号重导保留、换账号重导清空）。
+  - `models/read_model.py`（`local_correction_effect` / `status` / `exclusions` / `local_completed`）、`models/profile_model.py`（`normalize_local_profile`）、`services/profile_source.py`（`fetch_local_level_detail` / `submit_local_level_correction`）、`commands/config_command.py`、`commands/profile_command.py`、`commands/b50.py` 与 `storage/state.py` 全部接入，与同步档保持一致语义（含排除自动清手选 Hardest、`2p solo/duo` 联动 B50 与搜关进度）。
+  - `tests/test_gdconfig.py` 新增 `test_local_import_corrections_full_flow`，`test_gdconfig.py` + `test_gdaccount.py` + `test_gdprofile_model.py` 159 passed，改动文件 `ruff check` 通过。
+- **Mod `v1.0.1` 紧急修复包已发布至 `gdaccount-server`**（兼容当前未升级的 Server `v0.11.0`）：
+  - 修复 `projection.hpp` / `probe.cpp`（2.2091 主线与 2.2081 兼容分支同步）：将 `GLM_01 / GLM_03 / GLM_10 / GLM_16` 中 `id <= 0` 或 `GLM_10` 缺失 `k1` 的脏占位行改为按行跳过（对齐 Bot `save.py`，不再抛 `missing original ID` 锁死磁盘和内存双通道）。
+  - 核实 `v1.0.1` 全部新 wire 字段（`platformerPBEventsV1`、`levelNamesV1`）均严格按服务端 `capabilities` 协商开关，与线上 `v0.11.0` 完全兼容；包含大存档上限调高（64 位 128 MiB / 32 位 64 MiB）。
+  - 五平台合包（`windows` / `android64` / `android32` / `macos` / `ios`）已通过 `release.py build/pack/check/publish` 发布至 `gdaccount-server` 并完成公网 `/v1/mod/latest/download` 校验（`size=4839426`，`sha256=87b8245091a3fead780302bad65f6217` `bf25d4921b2b64e09487b284ea0dc0ad`）。
+- **尚未完成的后续项**：见 [NEW_RATE.md](NEW_RATE.md) 历史成绩与 Collection 细则及本页下方未解决统计边界；发布顺序仍为 Server → Bot → Mod。
+
+### 尚未解决的统计边界
+
+12 月 27 日 InideuX 的 Classic Easy 超额 2839/2836 来自在线 user 字段 55。该接口没有逐关明细。Mac 旧导入档中 7739 个有效在线通关均缺星级，Luster 虽已通关，无法据此证明通关时为 Demon。现实现要求至少一个已通关入口保留 10⭐，否则按当前评级处理。在线聚合仍用显示分母保护，不要据差额倒推 ID 或修改玩家档案。详见 [PROFILE.md](PROFILE.md)。
+
+## 2026-12-29 20:04–20:10 紧急热修（仅内存同步选档 & Mod 大存档上限）
+
+排查 GD 2.2081 兼容版真机同步（`EpicMonster418`）时发现两层叠加问题（2.2091 正式版用户同样命中）：一是大存档（`> 32 MiB`）在 Mod 端 `probe.cpp` 触发 `Disk: disk size [D01]` 后持续回退为 `source="memory"` 快照，`diskKnown` 保持 `0`；二是 Bot 的 `services/remote.py::ready()` 此前硬要求 `diskKnown=True`，导致仅内存同步设备既不会在配对后自动选档，也被 `*gdprofiles` / `*gduse` 锁死为「等待首次同步」（服务端 `/v1/bot/summary`、`/v1/bot/query` 及主页模型均完整支持 `disk=None`）。
+
+- **Bot 热修（本地工作树 + Mac 生产已直补）**：
+  - `xiaozu_bot/plugins/gdaccount/services/remote.py`：`ready(device)` 放宽为认可任意已确认上传（`diskKnown`、`hasSnapshot` 或 `seq > 0`），`diskKnown` 仅继续约束 7 日活动基线；`*gdprofiles` 对 `diskKnown=False` 的可用设备标注 `（仅内存同步）` 而不阻断选档。
+  - `tests/test_gdaccount.py`：调整未同步用例为 `seq=0`，新增 `test_memory_only_device_selectable_and_auto_selected`；本地 `.venv` 与 Mac 生产均已通过 `pytest tests/test_gdaccount.py -q`（62 passed），本地 `ruff check` 通过。
+  - Mac 生产机备份位于 `~/bot-backups/gdaccount-ready-fix-20261229/`（含原 `remote.py`、`test_gdaccount.py`、`selection-remote.json.bak`）。注意 Mac 工作树在基线 `3f3b00a` 上有这 2 个文件的未提交热修补丁，下次全量发布执行 `git pull --ff-only` 前需先比对或清理。
+- **Mac 生产选档补录**：停用 `com.xiaozu.bot` 后，为 6 名已有完整快照且未手动 `*gduse 0` 的用户原子补写入 `selection-remote.json`（`10 → 16` 条：`EpicMonster418`、`ss787850`、`gdiamondgaming`、`apinkmonstergd`、`WHTblaster`、`SpaceBin4`；未动无快照的 `InideuX`/`tigeo`/`stallia`），重启服务后 `20:09:35` 确认 QQ `EventType.READY`。
+- **Mod 大存档上限调整（仅本地编译打包，未自动发线上更新）**：
+  - 2.2081（`D:\Code\gdaccount-mod\build-2208`）与 2.2091 主线（`D:\Code\gdaccount-mod`）的 `src/probe.cpp` 和 `src/save_hook.cpp` 同步调高 `maxFile`（64 位 `128 MiB` / 32 位 `64 MiB`）与 `maxXML`（64 位 `512 MiB` / 32 位 `128 MiB`，主线 `codec()` 初始预分配封顶 `64 MiB` 按需倍增）。
+  - 2.2081 三端（Win64 / ARM64 / ARM32）已重编并重打合包至 `D:\Code\gdaccount-mod\build-2208\out\gd-2.2081\yeshengxiaozu.gdaccount.geode`；2.2091 主线 Windows 已重编至 `D:\Code\gdaccount-mod\build\yeshengxiaozu.gdaccount.geode`。
+
+## 上次生产部署
 
 本地已联调，尚未上线，见 [v1.1.0 跨仓交接](V1.1.0.md) 和 [Bot 分工](TODO.md)。Bot 当前功能基线 `3f3b00a` 已推送并部署，按 ID 手选 Hardest 已能保存名称和模式，旧记录已补全。Mac 该次 GDAccount 备份为 `~/bot-backups/hardest-20261229-175756`，上一次工作树整理备份为 `~/bot-backups/main-sync-20261229-174352`。
 

@@ -52,6 +52,25 @@ def packed():
     return raw.translate(save.XOR)
 
 
+def test_import_fast_and_streaming_agree(monkeypatch):
+    raw = packed()
+    xml = gzip.decompress(base64.urlsafe_b64decode(raw.translate(save.XOR)))
+    xml = xml.replace(b"<k>GLM_03</k><d>", (
+        b"<k>GLM_03</k><d><k>999</k><d><k>k1</k><i>999</i>"
+        b"<k>k2</k><s>A &amp; B</s><k>k18</k><i>5000000000</i>"
+        b"<k>k19</k><i>100</i></d>"
+    ))
+    raw = base64.urlsafe_b64encode(gzip.compress(xml)).rstrip(b"=").translate(save.XOR)
+    assert save._decompress_bounded(raw) == xml
+    assert save._try_fast_parse_xml(xml) is not None
+    fast = save.parse(raw)
+    monkeypatch.setattr(save, "_FAST_MAX_RAW", 0)
+    slow = save.parse(raw)
+    for result in (fast, slow):
+        del result["snapshot"]["imported_at"]
+    assert fast == slow
+
+
 def test_sources(tmp_path):
     p = save.parse(packed())
     assert "ignored_test_value" not in str(p)
@@ -1067,7 +1086,7 @@ def test_first_snapshot_and_write_failure(service, monkeypatch):
                     {
                         "id": "new",
                         "platform": "windows",
-                        "seq": 1,
+                        "seq": 0,
                         "diskKnown": False,
                         "revoked": False,
                     },
@@ -1094,6 +1113,79 @@ def test_first_snapshot_and_write_failure(service, monkeypatch):
     assert remote.run(owner, remote.choose, "2") == remote.UNAVAILABLE
     assert remote.selected.lookup(owner) == "b" * 32
     assert len(service.requests) == 1
+
+
+def test_memory_only_device_selectable_and_auto_selected(service):
+    owner = "QQ:bot:memonly"
+    profile = "c" * 32
+    device = {
+        "id": "memdev",
+        "platform": "windows",
+        "seq": 1,
+        "diskKnown": False,
+        "revoked": False,
+    }
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": profile,
+                "username": "MemUser",
+                "active": "memdev",
+                "displayDevice": None,
+                "devices": [device],
+            }
+        ],
+    )
+    service.post("/v1/bot/activate", json={"ok": True})
+
+    # Memory-only upload (seq > 0, diskKnown = False) must trigger auto-selection.
+    session = remote.Session(
+        switching="pair-mem",
+        expires=remote.time.monotonic() + 60,
+        previous_devices=frozenset(),
+    )
+    remote._sessions[owner] = session
+    assert remote.run(owner, remote.select_claimed, "pair-mem") is True
+    assert remote.selected.lookup(owner) == profile
+
+    # Listing marks memory-only status without blocking *gduse selection.
+    remote.run(owner, remote.choose, "0")
+    listing = remote.run(owner, remote.profiles, "")
+    assert "MemUser · 综合档案（仅内存同步）" in listing
+    assert "MemUser · windows #1 · 同步序号 1（仅内存同步）" in listing
+    assert "等待首次同步" not in listing
+    assert "已选用同步档案" in remote.run(owner, remote.choose, "1")
+    assert remote.selected.lookup(owner) == profile
+
+
+@pytest.mark.asyncio
+async def test_gdprofile_accepts_glued_mention_and_rejects_glued_text():
+    from nonebot.adapters.qq import Message, MessageSegment
+    from nonebot.rule import TrieRule
+
+    async def matched(msg: Message) -> bool:
+        bot, ev = event("")
+        ev.content = ""
+        ev.get_message = lambda: msg
+        data: dict = {}
+        TrieRule.get_value(bot, ev, data)
+        return await ga.gdprofile.check_rule(bot, ev, data)
+
+    assert await matched(Message([MessageSegment.text("*gdprofile")])) is True
+    assert await matched(Message([MessageSegment.text("*gdprofile foo")])) is True
+    assert (
+        await matched(
+            Message([
+                MessageSegment.text("*gdprofile"),
+                MessageSegment.mention_user("6AEB51A91795B14C952188F2B6599C93"),
+                MessageSegment.text(" "),
+            ])
+        )
+        is True
+    )
+    assert await matched(Message([MessageSegment.text("*gdprofileextra")])) is False
+    assert await matched(Message([MessageSegment.text("*gdprofiles")])) is False
 
 
 def test_activate_failed_keeps_old_selection(service):

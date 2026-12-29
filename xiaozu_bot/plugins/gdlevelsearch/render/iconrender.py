@@ -164,17 +164,54 @@ def crop_frame(atlas, frame):
     return img
 
 
-def _read_archive() -> dict[str, bytes]:
-    """Decompress the icon atlas zip into memory (1207 plists + 1207 atlases)."""
-    with zipfile.ZipFile(ICONS_ZIP) as zf:
-        return {name: zf.read(name) for name in zf.namelist()}
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
 
 
-_archive: dict[str, bytes] | None = None
+class _LazyZipArchive(Mapping[str, bytes]):
+    """Read icon atlas zip entries on demand with a bounded LRU cache."""
+
+    def __init__(self, path, *, max_cached: int = 256) -> None:
+        self._zf = zipfile.ZipFile(path)
+        self._names = frozenset(self._zf.namelist())
+        self._cache: OrderedDict[str, bytes] = OrderedDict()
+        self._max_cached = max(16, max_cached)
+        self._lock = threading.Lock()
+
+    def __getitem__(self, key: str) -> bytes:
+        if key not in self._names:
+            raise KeyError(key)
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
+            data = self._zf.read(key)
+            self._cache[key] = data
+            while len(self._cache) > self._max_cached:
+                self._cache.popitem(last=False)
+            return data
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._names)
+
+    def __len__(self) -> int:
+        return len(self._names)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._names
+
+
+def _read_archive() -> Mapping[str, bytes]:
+    """Open the icon atlas zip directory lazily without eagerly inflating all 2,414 entries."""
+    return _LazyZipArchive(ICONS_ZIP)
+
+
+_archive: Mapping[str, bytes] | None = None
 _archive_lock = threading.Lock()
 
 
-def _get_archive() -> dict[str, bytes]:
+def _get_archive() -> Mapping[str, bytes]:
     """Lazily load the icon archive on first render instead of bot startup."""
     global _archive
     if _archive is None:

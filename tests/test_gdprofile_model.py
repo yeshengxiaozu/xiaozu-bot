@@ -3139,3 +3139,120 @@ async def test_main_level_cover_is_not_gddl_slot(monkeypatch):
     assert entry.face_index == 2
     images = await b50.covers([entry, SimpleNamespace(namespace="online", level_id=1)])
     assert images == {("official", 1): b"1", 1: b"14"}
+
+
+def test_b1_recent_demons_precedence_and_b2_classic_fallback():
+    from xiaozu_bot.plugins.gdlevelsearch.api.recent_demons import RecentDemon
+
+    ts = "2026-12-29T12:00:00Z"
+    recent = {
+        # Plat Easy overriding stale GDDL Medium (An Evening Hike).
+        106675199: RecentDemon("An Evening Hike", "plat", 10, 11, "Easy", ts, ts),
+        # Classic Easy missing from GDDL (Retail Rush, SkyBridge).
+        154515655: RecentDemon("Retail Rush", "classic", 10, 11, "Easy", ts, ts),
+        153345398: RecentDemon("SkyBridge", "classic", 10, 11, "Easy", ts, ts),
+        # Classic Extreme missing from GDDL (must insert right after GDDL Extremes, before GDDL non-Extremes).
+        155000001: RecentDemon("Brand New Extreme", "classic", 10, 15, "Extreme", ts, ts),
+        # Classic Insane missing from GDDL (must go after GDDL-rated non-Extremes, above Easy fallback).
+        155000002: RecentDemon("Brand New Insane", "classic", 10, 14, "Insane", ts, ts),
+        # Classic level present in BOTH recent_demons and GDDL (dedup: counted once).
+        155000003: RecentDemon("Already Rated", "classic", 10, 12, "Medium", ts, ts),
+    }
+    catalog = pm.CatalogSnapshot(
+        recent_demons=recent,
+        aredl_solo={1001: pm.AredlEntry(1001, "MainListEx", 10, "MainList")},
+        gddl={
+            1001: pm.GddlEntry(1001, "MainListEx", "Extreme", 34.0),
+            1002: pm.GddlEntry(1002, "GddlEx", "Extreme", 25.0),
+            1003: pm.GddlEntry(1003, "GddlInsane", "Insane", 17.5),
+            106675199: pm.GddlEntry(106675199, "An Evening Hike", "Medium", None),
+            155000003: pm.GddlEntry(155000003, "Already Rated", "Medium", 7.2),
+        },
+        gddl_two_player_ids=frozenset({155000009}),
+    )
+
+    # 1) Full ordering test: AREDL -> GDDL Extreme -> Official Extreme fallback -> GDDL non-Extreme -> Official Insane/Easy.
+    levels = [
+        _make_level(1001, stars=10, length=3),
+        _make_level(1002, stars=10, length=3),
+        _make_level(155000001, stars=None, length=None),  # no save stars/len; classified via recent_demons
+        _make_level(1003, stars=10, length=3),
+        _make_level(155000003, stars=10, length=3),
+        _make_level(155000002, stars=10, length=3),
+        _make_level(154515655, stars=None, length=None),
+        _make_level(153345398, stars=10, length=3),
+        _make_level(106675199, stars=None, length=None),
+        _make_level(155000009, stars=10, length=3),  # 2P Classic without 2P GDDL rating -> stays out of official fallback
+    ]
+    model = pm.build_profile_model(_make_account(levels), catalog)
+
+    # An Evening Hike classified as Plat Easy (overrides stale GDDL Medium) and counted once.
+    assert model.demon_split.plat.counts["Easy"] == 1
+    assert model.demon_split.plat.counts["Medium"] == 0
+    assert model.demon_split.plat.all == 1
+
+    # Classic Top 5 order: AREDL #10 -> GDDL Extreme T25 -> Official Extreme Demon -> GDDL T17.5 -> GDDL T7.2.
+    assert [e.level_id for e in model.top.classic.entries] == [
+        1001, 1002, 155000001, 1003, 155000003,
+    ]
+    ext_fb = model.top.classic.entries[2]
+    assert ext_fb.rank_source == "official_difficulty"
+    assert ext_fb.rank_display == "Extreme Demon"
+    assert ext_fb.gddl_tier is None
+    assert ext_fb.is_approximate_order is True
+
+    # Classic Split includes all 8 Solo Classic Demons (+ 1 unclassified 2P = 9 total, no double count on 155000003).
+    assert model.demon_split.classic.counts == {
+        "Easy": 2,
+        "Medium": 1,
+        "Hard": 0,
+        "Insane": 2,
+        "Extreme": 3,
+    }
+    assert model.demon_split.classic.all == 9
+    # Only the 4 levels with real GDDL Rating enter GDDL Tier Split (no fake Tiers!).
+    assert model.gddl_tier_split.tiered_total == 4
+
+    # 2) Player with ONLY non-GDDL official Classic Demons -> ranked Extreme -> Insane -> Easy (ID tie-break).
+    only_fb = pm.build_profile_model(
+        _make_account([
+            _make_level(154515655, stars=None, length=None),
+            _make_level(153345398, stars=None, length=None),
+            _make_level(155000002, stars=10, length=3),
+            _make_level(155000009, stars=10, length=3),
+        ]),
+        catalog,
+    )
+    assert [e.level_id for e in only_fb.top.classic.entries] == [155000002, 153345398, 154515655]
+    assert [e.rank_display for e in only_fb.top.classic.entries] == [
+        "Insane Demon", "Easy Demon", "Easy Demon",
+    ]
+    assert only_fb.gddl_tier_split.tiered_total == 0
+
+    # 3) Manual Hardest on an unrated-by-GDDL Classic Demon shows official difficulty label.
+    pinned = pm.build_profile_model(
+        _make_account([_make_level(154515655, stars=None, length=None)]),
+        catalog,
+        preferences=pm.DisplayPreferences(classic_hardest="online:154515655"),
+    )
+    assert pinned.top.classic.hardest.rank_source == "official_difficulty"
+    assert pinned.top.classic.hardest.rank_display == "Easy Demon"
+    assert pinned.top.classic.hardest.gddl_tier is None
+
+
+def test_b1_plat_easy_full_278_id_fixture():
+    """Offline regression fixture mirroring NEW_RATE.md B1.5 (278 Plat Easy IDs)."""
+    from xiaozu_bot.plugins.gdlevelsearch.api.rated_plat import RatedPlat
+
+    rows = {100000 + i: RatedPlat(f"PlatEasy{i}", "Easy") for i in range(278)}
+    catalog = pm.CatalogSnapshot(
+        rated_plat=rows,
+        gddl={1: pm.GddlEntry(1, "Stub", "Easy", 1.0)},
+    )
+    denom = pm.DemonDenominators(plat={"Easy": 278, "Medium": 183, "Hard": 168, "Insane": 177, "Extreme": 212})
+    account = _make_account([_make_level(lid, stars=None, length=None) for lid in rows])
+    model = pm.build_profile_model(account, catalog, denominators=denom)
+    assert model.demon_split.plat.counts["Easy"] == 278
+    assert model.demon_split.plat.all == 278
+    easy_item = next(it for it in model.collection.items if it.mode == "plat" and it.difficulty == "Easy")
+    assert (easy_item.completed, easy_item.denominator) == (278, 278)

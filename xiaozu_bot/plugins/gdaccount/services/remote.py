@@ -122,18 +122,48 @@ class Missing(ServiceError):
     pass
 
 
+_REAL_HTTPX_CLIENT = httpx.Client
+_http_client_lock = threading.Lock()
+_http_client: httpx.Client | None = None
+
+
+def _shared_http_client() -> httpx.Client:
+    global _http_client
+    client = _http_client
+    if client is None or client.is_closed:
+        with _http_client_lock:
+            client = _http_client
+            if client is None or client.is_closed:
+                client = _REAL_HTTPX_CLIENT(
+                    timeout=10.0,
+                    trust_env=False,
+                    follow_redirects=False,
+                    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                )
+                _http_client = client
+    return client
+
+
 def request(owner, action, **fields):
     url = os.getenv("GD_PROFILE_URL", "").rstrip("/")
     token = os.getenv("GD_BOT_TOKEN", "")
     if url not in (LOCAL_URL, TUNNEL_URL) or len(token) < 32 or not token.isascii():
         raise ServiceError("同步服务尚未配置。")
     user = hashlib.sha256(owner.encode()).hexdigest()
-    with httpx.Client(timeout=3, trust_env=False, follow_redirects=False) as client:
-        response = client.post(
+    if httpx.Client is _REAL_HTTPX_CLIENT:
+        response = _shared_http_client().post(
             f"{url}/v1/bot/{action}",
             headers={"Authorization": "Bearer " + token},
             json={"user": user, **fields},
+            timeout=3,
         )
+    else:
+        with httpx.Client(timeout=3, trust_env=False, follow_redirects=False) as client:
+            response = client.post(
+                f"{url}/v1/bot/{action}",
+                headers={"Authorization": "Bearer " + token},
+                json={"user": user, **fields},
+            )
     if response.status_code == 404:
         raise Missing("记录不存在或已过期。请重新配对或查看 *gdprofiles。")
     if response.status_code != 200:
@@ -323,8 +353,13 @@ def decide_pair(owner, session, pairing, arg):
 
 
 def ready(device):
-    # Older servers only expose seq. An unclaimed token has no accepted uploads.
-    return bool(device.get("diskKnown", device.get("seq", 0) > 0))
+    # Any accepted upload (disk/memory snapshot or progress batch) is queryable;
+    # diskKnown only gates 7-day activity baselines.
+    return bool(
+        device.get("diskKnown")
+        or device.get("hasSnapshot")
+        or device.get("seq", 0) > 0
+    )
 
 
 def select_claimed(owner, session, pairing):
@@ -448,9 +483,12 @@ def profiles(owner, session, arg):
             lines.append(f"{len(choices)}. {label}")
         if linked and "displayDevice" in row:
             synced = any(ready(d) for d in linked)
+            disk_synced = any(d.get("diskKnown", True) for d in linked if ready(d))
             label = f"{row['username']} · 综合档案"
             if not synced:
                 label += "（等待首次同步）"
+            elif not disk_synced:
+                label += "（仅内存同步）"
             if display is None and current == row["id"]:
                 label += " ✓"
             choices.append((row["id"], "merged", label, synced))
@@ -460,6 +498,8 @@ def profiles(owner, session, arg):
             label = f"{row['username']} · {device['platform']} #{number} · 同步序号 {device['seq']}"
             if not ready(device):
                 label += "（等待首次同步）"
+            elif not device.get("diskKnown", True):
+                label += "（仅内存同步）"
             if active and current == row["id"]:
                 label += " ✓"
             choices.append((row["id"], device["id"], label, ready(device)))

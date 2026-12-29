@@ -78,7 +78,7 @@ async def _handle(event: Event):
 
     await update_cmd.send("开始手动更新...")
     try:
-        result = await run_all_async()
+        result = await run_all_async(force_weekly=True)
     except Exception:
         logger.exception("[gdsearch_update] 手动更新失败")
         # A crash after publishing still leaves fresh files on disk.

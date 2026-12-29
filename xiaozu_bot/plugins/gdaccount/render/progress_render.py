@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw, ImageOps
 
-from ...gdlevelsearch.render import iconrender
 from ...gdlevelsearch.render.theme import DEMON_DIFFICULTY
 from ..models import read_model
 from . import profile_render as pr
@@ -75,12 +74,7 @@ def _text(
             text = text[:-1]
         text += "..."
     if outline:
-        r2 = outline * outline
-        for dx in range(-outline, outline + 1):
-            for dy in range(-outline, outline + 1):
-                if dx * dx + dy * dy <= r2:
-                    draw.text((x + dx, y + dy), text, fill=INK, anchor=anchor, font=font)
-        draw.text((x, y), text, fill=color, anchor=anchor, font=font)
+        pr._draw_outlined_text(draw, x, y, text, font, color, anchor, outline)
     elif bold and not use_disp:
         draw.text(
             (x, y),
@@ -158,16 +152,18 @@ def _draw_player_cube(
     cube_id = norm.get("cube")
     if isinstance(cube_id, int) and cube_id > 0:
         try:
-            src = iconrender.get_icon_from_cols(
+            img = pr._vehicle_icon(
                 "player",
                 cube_id,
                 norm.get("color1"),
                 norm.get("color2"),
                 norm.get("glow"),
                 norm.get("glowColor"),
+                size,
+                size,
             )
-            if src is not None and src.getbbox():
-                pr._paste(canvas, src.crop(src.getbbox()), cx, cy, size, size)
+            if img is not None:
+                pr._paste_cached(canvas, img, cx, cy)
                 return
         except (KeyError, ValueError, TypeError, OSError, RuntimeError):
             pass

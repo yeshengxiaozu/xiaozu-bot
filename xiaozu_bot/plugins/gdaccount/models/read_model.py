@@ -9,20 +9,42 @@ SOURCE = re.compile(
 )
 
 
+_VALID_ORIGINS = frozenset({"normal", "gauntlet", "daily", "weekly", "event"})
+_TIMELY_ORIGINS = frozenset({"daily", "weekly", "event"})
+
+
 def clean_level_name(value):
     if not isinstance(value, str) or len(value) > 128:
         return None
+    if value.isascii():
+        if not value.isprintable():
+            return None
+        return value.strip() or None
     if not value.isprintable() or "\ufffd" in value or len(value.encode()) > 128:
         return None
     return value.strip() or None
 
 
 def original_name(record):
-    sources = record.get("sources") or {}
-    for source in sorted(sources, key=lambda key: (key != "normal", key)):
-        name = clean_level_name(sources[source].get("levelName"))
-        if name:
-            return name
+    sources = record.get("sources")
+    if sources:
+        if len(sources) == 1:
+            row = next(iter(sources.values()))
+            name = clean_level_name(row.get("levelName"))
+            if name:
+                return name
+        else:
+            normal = sources.get("normal")
+            if normal is not None:
+                name = clean_level_name(normal.get("levelName"))
+                if name:
+                    return name
+            for source in sorted(sources):
+                if source == "normal":
+                    continue
+                name = clean_level_name(sources[source].get("levelName"))
+                if name:
+                    return name
     return clean_level_name(record.get("levelName"))
 
 
@@ -89,47 +111,107 @@ def _status(completed, percent):
     return percent if percent is not None and 0 <= percent < 100 else None
 
 
-def status(profile, level_id):
+def local_correction_effect(raw_completed, raw_normal, correction):
+    """Apply a local level correction with the same precedence as the sync server."""
+    if not isinstance(correction, Mapping):
+        return bool(raw_completed), False, raw_normal, False
+    excluded = bool(correction.get("excluded"))
+    completed = bool(raw_completed) and not excluded
+    corr_normal = correction.get("normal")
+    if type(corr_normal) is not int or not (0 <= corr_normal <= 99):
+        corr_normal = None
+    if not completed and corr_normal is not None:
+        effective_normal = corr_normal
+    elif excluded and raw_normal == 100:
+        effective_normal = None
+    else:
+        effective_normal = raw_normal
+    solo = bool(correction.get("solo")) and completed
+    return completed, excluded, effective_normal, solo
+
+
+def status(profile, level_id, *, corrections=None):
     if not profile or level_id <= 0:
         return None
-    item = profile["levels"].get(level_key(level_id))
+    key = level_key(level_id)
+    item = profile["levels"].get(key)
     if not item:
         return None
-    return _status(item["completed"], item["normal_percent"])
+    corr = corrections.get(key) if isinstance(corrections, Mapping) else None
+    completed, _, effective_normal, _ = local_correction_effect(
+        item["completed"], item["normal_percent"], corr
+    )
+    return _status(completed, effective_normal)
 
 
-def exclusions(profile):
+def exclusions(profile, *, corrections=None):
     if not profile:
         return None
+    blocked = (
+        {k for k, v in corrections.items() if isinstance(v, Mapping) and v.get("excluded")}
+        if isinstance(corrections, Mapping)
+        else set()
+    )
     result = {
         i
         for i, n in OFFICIAL.items()
-        if profile["levels"].get(f"official:{n}", {}).get("completed")
+        if f"official:{n}" not in blocked
+        and profile["levels"].get(f"official:{n}", {}).get("completed")
     }
     for name, item in profile["levels"].items():
-        if name.startswith("online:") and item["completed"]:
+        if name.startswith("online:") and item["completed"] and name not in blocked:
             level = int(name.split(":")[1])
             if level > 3:
                 result.add(level)
     return frozenset(result)
 
 
+def local_completed(profile, *, corrections=None):
+    ids = exclusions(profile, corrections=corrections)
+    if ids is None:
+        return None, frozenset()
+    if not isinstance(corrections, Mapping):
+        return ids, frozenset()
+    keys = {level_key(i) for i in ids}
+    solo = frozenset(
+        k
+        for k in keys
+        if isinstance(corrections.get(k), Mapping) and corrections[k].get("solo")
+    )
+    return ids, solo
+
+
 def _source(key):
-    match = SOURCE.fullmatch(key)
-    if not match:
+    if not isinstance(key, str):
+        raise ValueError("Invalid service level")  # noqa: TRY004 - protocol validation error
+    parts = key.split(":")
+    if len(parts) != 4:
         raise ValueError("Invalid service level")
-    namespace, level, origin, slot = match.groups()
-    timely = origin in {"daily", "weekly", "event"}
-    if (namespace == "official" and origin != "normal") or timely != (int(slot) > 0):
+    namespace, level, origin, slot = parts
+    if (
+        (namespace not in {"online", "official"})
+        or origin not in _VALID_ORIGINS
+        or not level
+        or level[0] == "0"
+        or not (level.isascii() and level.isdigit())
+        or not slot
+        or not (slot.isascii() and slot.isdigit())
+    ):
+        raise ValueError("Invalid service level")
+    timely = origin in _TIMELY_ORIGINS
+    slot_pos = slot != "0" and int(slot) > 0
+    if (namespace == "official" and origin != "normal") or timely != slot_pos:
         raise ValueError("Invalid service source")
     return f"{namespace}:{level}", f"{origin}:{slot}" if timely else origin
 
 
 def _peak(sources, field):
-    return max(
-        (row[field] for row in sources.values() if row.get(field) is not None),
-        default=None,
-    )
+    best = None
+    for row in sources.values():
+        val = row.get(field)
+        if val is not None and (best is None or val > best):
+            best = val
+    return best
 
 
 def from_query(view, expected_profile):
@@ -140,46 +222,69 @@ def from_query(view, expected_profile):
     live = current.get("levels", {})
     history = view["history"]
     disk = (view["disk"] or {}).get("levels", {})
-    completed = set(view["completed"]) - set(view["excluded"])
+    excluded_raw = view["excluded"]
+    excluded = set(excluded_raw)
+    completed = set(view["completed"]) - excluded
     levels = {}
-    for key in live.keys() | history.keys() | disk.keys():
+    empty = {}
+    all_keys = live.keys() | history.keys() | disk.keys()
+    for key in all_keys:
         original, source = _source(key)
-        row = live.get(key, {})
-        best = history.get(key, {})
-        rec = levels.setdefault(
-            original, {"sources": {}, "completed": original in completed}
-        )
+        row = live.get(key, empty)
+        best = history.get(key, empty)
+        disk_row = disk.get(key)
+        rec = levels.get(original)
+        if rec is None:
+            is_comp = original in completed
+            rec = {"sources": {}, "completed": is_comp}
+            levels[original] = rec
+        else:
+            is_comp = rec["completed"]
+        bn = best.get("normal")
+        bp = best.get("practice")
+        lname = clean_level_name(best.get("levelName"))
+        if lname is None and row:
+            lname = clean_level_name(row.get("levelName"))
+        if lname is None and disk_row:
+            lname = clean_level_name(disk_row.get("levelName"))
         rec["sources"][source] = {
-            "normal_percent": best.get("normal") if best.get("normal") is not None else row.get("normal"),
-            "practice_percent": best.get("practice") if best.get("practice") is not None else row.get("practice"),
+            "normal_percent": bn if bn is not None else row.get("normal"),
+            "practice_percent": bp if bp is not None else row.get("practice"),
             "attempts": row.get("attempts"),
             "k88": row.get("k88"),
-            "completed": rec["completed"] and bool(best.get("won")),
-            "levelName": (
-                clean_level_name(best.get("levelName"))
-                or clean_level_name(row.get("levelName"))
-                or clean_level_name((disk.get(key) or {}).get("levelName"))
-            ),
+            "completed": is_comp and bool(best.get("won")),
+            "levelName": lname,
             "history": best,
-            "disk": disk.get(key),
+            "disk": disk_row,
         }
-    corrections = view.get("corrections", {})
-    excluded = set(view["excluded"])
+    corrections = view.get("corrections", empty)
     for key, rec in levels.items():
         sources = rec["sources"]
         rec["levelName"] = original_name(rec) if key.startswith("online:") else None
-        rec["normal_percent"] = sources.get("normal", {}).get("normal_percent")
-        rec["practice_percent"] = _peak(sources, "practice_percent")
-        correction = corrections.get(key, {})
-        if not rec["completed"] and correction.get("normal") is not None:
-            rec["normal_percent"] = correction["normal"]
-        elif key in excluded and rec["normal_percent"] == 100:
-            rec["normal_percent"] = None
-        if correction.get("practice") is not None:
-            rec["practice_percent"] = correction["practice"]
-        rec["completed_sources"] = sorted(
-            {k.split(":")[0] for k, row in sources.items() if row["completed"]}
-        )
+        normal_src = sources.get("normal")
+        npct = normal_src["normal_percent"] if normal_src is not None else None
+        ppct = _peak(sources, "practice_percent")
+        correction = corrections.get(key)
+        if correction:
+            cn = correction.get("normal")
+            if not rec["completed"] and cn is not None:
+                npct = cn
+            elif key in excluded and npct == 100:
+                npct = None
+            cp = correction.get("practice")
+            if cp is not None:
+                ppct = cp
+        elif key in excluded and npct == 100:
+            npct = None
+        rec["normal_percent"] = npct
+        rec["practice_percent"] = ppct
+        if len(sources) == 1:
+            k0, r0 = next(iter(sources.items()))
+            rec["completed_sources"] = [k0.split(":", 1)[0]] if r0["completed"] else []
+        else:
+            rec["completed_sources"] = sorted(
+                {k.split(":", 1)[0] for k, row in sources.items() if row["completed"]}
+            )
     return {
         "profile": expected_profile,
         "username": view["username"],
@@ -187,8 +292,8 @@ def from_query(view, expected_profile):
         "stats": display.get("stats", {}),
         "icons": normalize_icons(display.get("icons", {})),
         "unresolved_slots": current.get("unresolvedSlots", []),
-        "excluded": view["excluded"],
-        "solo_levels": frozenset(k for k in completed if corrections.get(k, {}).get("solo")),
+        "excluded": excluded_raw,
+        "solo_levels": frozenset(k for k in completed if corrections.get(k, empty).get("solo")),
         "manual_hardest": view.get("manualHardest"),
     }
 

@@ -81,6 +81,109 @@ def submit_level_correction(owner, profile, level, patch):
     remote._evict_profile_cache(owner, profile)
 
 
+def fetch_local_level_detail(owner: str, level: Mapping[str, Any]) -> dict[str, Any]:
+    """Read raw + corrected state for one level in the caller's local import."""
+    if store.profiles.read_only:
+        raise remote.ServiceError("导入档暂不可用，请稍后再试。")
+    local = store.profiles.lookup(owner)
+    if not local:
+        raise remote.Missing("本地导入档不存在或已清除。")
+    from ..storage import config_store
+
+    key = f"{level['namespace']}:{level['id']}"
+    rec = (local.get("levels") or {}).get(key) or {}
+    sources = rec.get("sources") if isinstance(rec.get("sources"), Mapping) else None
+    raw_normal_val = (
+        sources["normal"].get("normal_percent")
+        if sources is not None and isinstance(sources.get("normal"), Mapping)
+        else rec.get("normal_percent")
+    )
+    raw_normal = profile_model._extract_int_field(raw_normal_val, minimum=0, maximum=100)
+    raw_practice = profile_model._extract_int_field(
+        rec.get("practice_percent"), minimum=0, maximum=100
+    )
+    raw_completed = bool(rec.get("completed"))
+    corr = config_store.prefs_store.get_local_corrections(owner).get(key) or {}
+    corr_normal = corr.get("normal")
+    if type(corr_normal) is not int or not (0 <= corr_normal <= 99):
+        corr_normal = None
+    corr_solo = bool(corr.get("solo"))
+    completed, excluded, effective_normal, _ = read_model.local_correction_effect(
+        raw_completed, raw_normal, corr
+    )
+    return {
+        "schemaVersion": 1,
+        "profile": None,
+        "level": {"namespace": level["namespace"], "id": level["id"]},
+        "raw": {
+            "normal": raw_normal,
+            "practice": raw_practice,
+            "completed": raw_completed,
+        },
+        "correction": {"normal": corr_normal, "practice": None, "solo": corr_solo},
+        "excluded": excluded,
+        "normal": effective_normal,
+        "completed": completed,
+    }
+
+
+def submit_local_level_correction(
+    owner: str, level: Mapping[str, Any], patch: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Validate and persist a level correction on a local import (server-equivalent rules)."""
+    if not patch or set(patch) - {"normal", "excluded", "solo"}:
+        raise CorrectionValidationError("修正内容无效。")
+    from ..storage import config_store
+
+    key = f"{level['namespace']}:{level['id']}"
+    if profile_model.parse_original_key(key) is None:
+        raise CorrectionValidationError("修正参数不合法，请检查关卡和百分比。")
+    state = fetch_local_level_detail(owner, level)
+    raw = state["raw"]
+    patch_excluded = patch.get("excluded") if "excluded" in patch else None
+    excluded = state["excluded"] if patch_excluded is None else bool(patch_excluded)
+    updated = dict(state["correction"])
+    if patch_excluded is not None and not raw["completed"] and not state["excluded"]:
+        raise CorrectionConflictError("not_completed", "没有有效通关证据。")
+    if excluded:
+        updated["solo"] = False
+    elif raw["completed"] and (patch_excluded is False or patch.get("solo") is True):
+        updated["normal"] = None
+
+    if "normal" in patch:
+        value = patch["normal"]
+        if value is not None:
+            if type(value) is not int or not (0 <= value <= 99):
+                raise CorrectionValidationError("修正参数不合法，请检查关卡和百分比。")
+            restoring = patch_excluded is False and not (
+                bool(patch["solo"]) if patch.get("solo") is not None else updated["solo"]
+            )
+            if raw["completed"] and not excluded and not restoring:
+                raise CorrectionConflictError(
+                    "exclude_first", "该关卡已通关，下调普通 PB 需要同时取消通关。"
+                )
+            if raw["normal"] is None:
+                raise CorrectionConflictError("normal_unknown", "原始普通 PB 未知。")
+            if value >= raw["normal"]:
+                raise CorrectionConflictError("normal_not_lower", "修正值必须低于原始普通 PB。")
+        updated["normal"] = value
+
+    if "solo" in patch and patch["solo"] is not None:
+        solo_val = bool(patch["solo"])
+        if solo_val and (excluded or not raw["completed"]):
+            raise CorrectionConflictError("not_completed", "没有有效通关证据。")
+        updated["solo"] = solo_val
+
+    config_store.prefs_store.set_level_correction(
+        config_store.profile_key(owner, None),
+        key,
+        excluded=excluded,
+        normal=updated["normal"],
+        solo=updated["solo"],
+    )
+    return {"ok": True}
+
+
 class FullRefreshRequiredError(remote.ServiceError):
     """Raised when /v1/bot/changes requires a full /v1/bot/query (HTTP 409)."""
 
@@ -115,17 +218,28 @@ def service_request(
     if url not in (remote.LOCAL_URL, remote.TUNNEL_URL) or len(token) < 32 or not token.isascii():
         raise remote.ServiceError("同步服务尚未配置。")
     user = hashlib.sha256(owner.encode()).hexdigest()
-    with httpx.Client(
-        timeout=timeout, trust_env=False, follow_redirects=False
-    ) as client:
-        response = client.post(
+    if httpx.Client is remote._REAL_HTTPX_CLIENT:
+        response = remote._shared_http_client().post(
             f"{url}/v1/bot/{action}",
             headers={
                 "Authorization": "Bearer " + token,
                 "Accept-Encoding": "gzip",
             },
             json={"user": user, **fields},
+            timeout=timeout,
         )
+    else:
+        with httpx.Client(
+            timeout=timeout, trust_env=False, follow_redirects=False
+        ) as client:
+            response = client.post(
+                f"{url}/v1/bot/{action}",
+                headers={
+                    "Authorization": "Bearer " + token,
+                    "Accept-Encoding": "gzip",
+                },
+                json={"user": user, **fields},
+            )
     if response.status_code == 200:
         payload = response.json()
         if not isinstance(payload, dict):
@@ -158,6 +272,9 @@ def service_request(
     raise remote.ServiceError(remote.UNAVAILABLE)
 
 
+_COMPACT_JSON = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False)
+
+
 class QueryViewCache:
     """Bounded RAM LRU + optional gzip disk cache isolated by (env, owner, profile)."""
 
@@ -171,7 +288,10 @@ class QueryViewCache:
         self._max_entries = max(1, max_entries)
         self._persist_dir = Path(persist_dir) if persist_dir is not None else None
         self._max_disk_entries = max(1, max_disk_entries)
-        self._entries: OrderedDict[tuple[str, str, str], dict[str, Any]] = OrderedDict()
+        # Stores immutable (raw_view, normalized_account_or_None) pairs.
+        self._entries: OrderedDict[
+            tuple[str, str, str], tuple[dict[str, Any], profile_model.NormalizedAccountInput | None]
+        ] = OrderedDict()
         self._lock = threading.Lock()
         # Striped per-key locks serialize concurrent fetch->merge->put for the same profile.
         self._generations = {}
@@ -223,13 +343,13 @@ class QueryViewCache:
         tmp_path: Path | None = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            encoded = json.dumps(snapshot, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            encoded = _COMPACT_JSON.encode(snapshot).encode("utf-8")
             fd, raw_tmp = tempfile.mkstemp(dir=path.parent, prefix=".qcache-", suffix=".tmp")
             tmp_path = Path(raw_tmp)
             try:
                 with (
                     os.fdopen(fd, "wb") as raw_fh,
-                    gzip.GzipFile(fileobj=raw_fh, mode="wb", compresslevel=6) as gz,
+                    gzip.GzipFile(fileobj=raw_fh, mode="wb", compresslevel=1) as gz,
                 ):
                     gz.write(encoded)
                 try:
@@ -262,9 +382,14 @@ class QueryViewCache:
         except OSError:
             return
 
-    def _put_memory(self, key: tuple[str, str, str], snapshot: dict[str, Any]) -> None:
+    def _put_memory(
+        self,
+        key: tuple[str, str, str],
+        snapshot: dict[str, Any],
+        account: profile_model.NormalizedAccountInput | None = None,
+    ) -> None:
         with self._lock:
-            self._entries[key] = snapshot
+            self._entries[key] = (snapshot, account)
             self._entries.move_to_end(key)
             while len(self._entries) > self._max_entries:
                 self._entries.popitem(last=False)
@@ -272,24 +397,26 @@ class QueryViewCache:
     def get(self, env_url: str, owner: str, profile_id: str) -> dict[str, Any] | None:
         key = (env_url, owner, profile_id)
         with self.lock_for(*key):
-            return self._get_locked(key)
+            entry = self._get_entry_locked(key)
+            return copy.deepcopy(entry[0]) if entry is not None else None
 
-    def _get_locked(self, key):
+    def _get_entry_locked(
+        self, key: tuple[str, str, str]
+    ) -> tuple[dict[str, Any], profile_model.NormalizedAccountInput | None] | None:
         env_url, owner, profile_id = key
         with self._lock:
             value = self._entries.get(key)
             if value is not None:
                 self._entries.move_to_end(key)
-                # Stored snapshots are replaced, never mutated.
-                return copy.deepcopy(value)
+                return value
         path = self._disk_path(env_url, owner, profile_id)
         if path is None:
             return None
         loaded = self._read_disk(path, profile_id)
         if loaded is None:
             return None
-        self._put_memory(key, loaded)
-        return copy.deepcopy(loaded)
+        self._put_memory(key, loaded, None)
+        return (loaded, None)
 
     def generation(self, env_url, owner, profile_id):
         with self.lock_for(env_url, owner, profile_id):
@@ -301,9 +428,24 @@ class QueryViewCache:
             if generation is not None and generation != self.generation(*key):
                 return
             snapshot = copy.deepcopy(dict(view))
-            self._put_memory(key, snapshot)
+            self._put_memory(key, snapshot, None)
             if isinstance(snapshot.get("cursor"), str) and snapshot["cursor"]:
                 self._write_disk(*key, snapshot)
+
+    def _put_immutable_locked(
+        self,
+        key: tuple[str, str, str],
+        snapshot: dict[str, Any],
+        account: profile_model.NormalizedAccountInput,
+        *,
+        generation: int | None,
+        write_disk: bool,
+    ) -> None:
+        if generation is not None and generation != self.generation(*key):
+            return
+        self._put_memory(key, snapshot, account)
+        if write_disk and isinstance(snapshot.get("cursor"), str) and snapshot["cursor"]:
+            self._write_disk(*key, snapshot)
 
     def evict(self, env_url: str, owner: str, profile_id: str) -> None:
         key = (env_url, owner, profile_id)
@@ -387,13 +529,18 @@ def fetch_service_profile(
     """
     req = service_request if requester is None else requester
     env = _current_env_url() if env_url is None else env_url
-    key_lock = cache.lock_for(env, owner, profile_id) if cache is not None else nullcontext()
+    key_tuple = (env, owner, profile_id)
+    key_lock = cache.lock_for(*key_tuple) if cache is not None else nullcontext()
     with key_lock:
-        generation = cache.generation(env, owner, profile_id) if cache else None
-        cached = cache.get(env, owner, profile_id) if cache is not None else None
+        generation = cache.generation(*key_tuple) if cache else None
+        cached_entry = cache._get_entry_locked(key_tuple) if cache is not None else None
+        cached = cached_entry[0] if cached_entry is not None else None
+        cached_account = cached_entry[1] if cached_entry is not None else None
         used_changes = False
         refreshed_after_409 = False
         raw_view: dict[str, Any] | None = None
+        account: profile_model.NormalizedAccountInput | None = None
+        cursor_changed = True
 
         if cached is not None and isinstance(cached.get("cursor"), str) and cached["cursor"]:
             try:
@@ -407,40 +554,55 @@ def fetch_service_profile(
                 )
                 raw_view = read_model.apply_changes(cached, patch)
                 used_changes = True
+                if raw_view is cached and patch.get("cursor") == cached["cursor"]:
+                    cursor_changed = False
+                    if cached_account is not None:
+                        account = cached_account
+                elif cached_account is not None:
+                    account = profile_model.patch_service_account(
+                        cached_account, cached, raw_view, patch, profile_id
+                    )
             except FullRefreshRequiredError:
                 if cache is not None:
-                    cache.evict(env, owner, profile_id)
+                    cache.evict(*key_tuple)
                 refreshed_after_409 = True
             except ValueError:
                 # Cursor mismatch or active device change: drop cache and reload full view.
                 if cache is not None:
-                    cache.evict(env, owner, profile_id)
+                    cache.evict(*key_tuple)
                 refreshed_after_409 = True
             except (ServiceAuthError, remote.Missing):
                 if cache is not None:
-                    cache.evict(env, owner, profile_id)
+                    cache.evict(*key_tuple)
                 raise
 
         if raw_view is None:
-            generation = cache.generation(env, owner, profile_id) if cache else None
+            generation = cache.generation(*key_tuple) if cache else None
             try:
                 raw_view = _call_with_503_retry(
                     req, owner, "query", timeout=QUERY_TIMEOUT, profile=profile_id
                 )
             except (ServiceAuthError, remote.Missing):
                 if cache is not None:
-                    cache.evict(env, owner, profile_id)
+                    cache.evict(*key_tuple)
                 raise
 
-        try:
-            account = profile_model.normalize_service_query(raw_view, profile_id)
-        except (KeyError, ValueError, TypeError):
-            if cache is not None:
-                cache.evict(env, owner, profile_id)
-            raise
+        if account is None:
+            try:
+                account = profile_model.normalize_service_query(raw_view, profile_id)
+            except (KeyError, ValueError, TypeError):
+                if cache is not None:
+                    cache.evict(*key_tuple)
+                raise
 
-        if cache is not None:
-            cache.put(env, owner, profile_id, raw_view, generation=generation)
+        if cache is not None and (cursor_changed or cached_account is None):
+            cache._put_immutable_locked(
+                key_tuple,
+                raw_view,
+                account,
+                generation=generation,
+                write_disk=cursor_changed,
+            )
 
         activity_view: dict[str, Any] | None = None
         activity_degraded_reason: str | None = None
@@ -467,7 +629,13 @@ def fetch_service_profile(
                     account = profile_model.normalize_service_query(fresh, profile_id)
                     raw_view = fresh
                     if cache is not None:
-                        cache.put(env, owner, profile_id, fresh, generation=generation)
+                        cache._put_immutable_locked(
+                            key_tuple,
+                            fresh,
+                            account,
+                            generation=generation,
+                            write_disk=True,
+                        )
                     used_changes = False
                     if fresh.get("cursor") == cursor:
                         activity_view = raw_activity
@@ -476,7 +644,7 @@ def fetch_service_profile(
             except (ServiceAuthError, remote.Missing):
                 # Per ACTIVITY_API.md: never serve stale cached profile on 401/404.
                 if cache is not None:
-                    cache.evict(env, owner, profile_id)
+                    cache.evict(*key_tuple)
                 raise
             except ServiceBusyError:
                 activity_view = None
@@ -546,8 +714,13 @@ def load_profile_bundle(
             local = None if store.profiles.read_only else store.profiles.lookup(owner)
             if not local:
                 return None
+            from ..storage import config_store
+
             return FetchedProfileBundle(
-                account=profile_model.normalize_local_profile(local),
+                account=profile_model.normalize_local_profile(
+                    local,
+                    corrections=config_store.prefs_store.get_local_corrections(owner),
+                ),
                 activity_view=None,
                 activity_degraded_reason=None,
             )

@@ -277,7 +277,12 @@ def _fetch_remote_summary(item: tuple[str, str]):
 def _load_candidate(candidate: _Candidate):
     if candidate.kind == "local":
         bundle = profile_source.FetchedProfileBundle(
-            account=profile_model.normalize_local_profile(candidate.local_profile),
+            account=profile_model.normalize_local_profile(
+                candidate.local_profile,
+                corrections=config_store.prefs_store.get_local_corrections(
+                    candidate.owner
+                ),
+            ),
             activity_view=None,
             activity_degraded_reason=None,
         )
