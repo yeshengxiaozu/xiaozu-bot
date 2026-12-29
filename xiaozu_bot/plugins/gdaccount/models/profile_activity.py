@@ -401,6 +401,8 @@ def compute_focus(
     account: NormalizedAccountInput,
     classified_levels: Mapping[str, ClassifiedLevel],
     catalog: CatalogSnapshot,
+    *,
+    max_cards: int = FOCUS_MAX_CARDS,
 ) -> Last7DaysSection:
     if not gate.eligible:
         status = "truncated" if gate.status == "truncated" else "hidden_gate"
@@ -603,10 +605,14 @@ def compute_focus(
         # raw activity normal.best (such as an excluded 100%).
         normal_row = next((r for r in group if r.get("source") == "normal"), None)
         raw_pb: int | None = None
+        raw_before: int | None = None
         pb_raised: bool | None = None
         if normal_row is not None and isinstance(normal_row.get("normal"), Mapping):
             raw_pb = _extract_int_field(
                 normal_row["normal"].get("best"), minimum=0, maximum=100
+            )
+            raw_before = _extract_int_field(
+                normal_row["normal"].get("before"), minimum=0, maximum=100
             )
             raw_raised = normal_row["normal"].get("raised")
             pb_raised = raw_raised if isinstance(raw_raised, bool) else None
@@ -615,6 +621,7 @@ def compute_focus(
         is_excluded = original_key in account.excluded or (
             account_level is not None and account_level.excluded
         )
+        pb_before = raw_before
         if account_level is not None and (
             is_excluded
             or "normal" in account_level.sources
@@ -623,9 +630,11 @@ def compute_focus(
             normal_pb = account_level.normal_percent
             if raw_pb is not None and normal_pb != raw_pb:
                 pb_raised = None
+                pb_before = None
         elif is_excluded and raw_pb == 100:
             normal_pb = None
             pb_raised = None
+            pb_before = None
         else:
             normal_pb = raw_pb
 
@@ -658,11 +667,12 @@ def compute_focus(
                 show_pb_bar=show_pb_bar,
                 pb_raised=pb_raised,
                 multi_source_not_summed=multi_source,
+                pb_before=pb_before if pb_raised is True else None,
             )
         )
 
     candidates.sort(key=lambda c: (-c.attempts_delta, c.level_id))
-    selected_cards = tuple(candidates[:FOCUS_MAX_CARDS])
+    selected_cards = tuple(candidates[: max(1, max_cards)])
 
     if not selected_cards:
         return Last7DaysSection(

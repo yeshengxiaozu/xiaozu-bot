@@ -1,12 +1,12 @@
 # GD 个人档案 · Bot 维护交接
 
-[命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
+[命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
 
 ## 当前状态
 
 2026-12-29，Server v0.11.0 和 Mac 正式 Bot 已部署，Mod v1.0.0 已发布。Bot 本地提交 `a39742d`，未推送。生产机另有独立修改，维护时逐文件比对和备份，保留主题、渲染、环境配置及玩家档案。
 
-静态主页已启用。七日活动、`*gdprogress` 和 k146 自动归日暂缓。关卡 71681909 的历史评级差异及活动展示案例见[主页维护记录](PROFILE.md)。
+静态主页与 `*gdprogress` 二合一（单关进度卡 + 7 日进度周报）已实现；主页七日活动默认开关仍暂缓，`k146` 自动归日因无法做到完全可靠无限期搁置。关卡 71681909 的历史评级差异及活动口径定案见[主页维护记录](PROFILE.md)。
 
 ## 2026-12-29 插件目录重构（本地已完成，待测试号验活与生产部署）
 
@@ -14,9 +14,9 @@
 
 | 目录 | 模块 |
 | --- | --- |
-| commands/ | `__init__`、`profile_command`、`config_command`、`b50`、`pairing` |
-| models/ | `__init__`、`profile_model`、`profile_activity`、`plat_ranking`、`read_model` |
-| render/ | `__init__`、`profile_render`、`b50_render` |
+| commands/ | `__init__`、`profile_command`、`progress_command`、`config_command`、`b50`、`pairing` |
+| models/ | `__init__`、`profile_model`、`profile_activity`、`plat_ranking`、`progress_model`、`read_model` |
+| render/ | `__init__`、`profile_render`、`progress_render`、`b50_render` |
 | services/ | `__init__`、`remote`、`network`、`profile_source`、`save` |
 | storage/ | `__init__`、`state`、`config_store` |
 

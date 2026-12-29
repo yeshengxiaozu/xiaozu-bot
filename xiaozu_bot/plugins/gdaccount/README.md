@@ -1,6 +1,6 @@
 # GD 个人档案
 
-[配置与修正](docs/PROFILE_SETTINGS.md) · [Bot 维护交接](docs/HANDOFF.md) · [主页数据与展示规则](docs/PROFILE.md)
+[配置与修正](docs/PROFILE_SETTINGS.md) · [Bot 维护交接](docs/HANDOFF.md) · [主页数据与展示规则](docs/PROFILE.md) · [进度卡与周报](docs/PROGRESS.md)
 
 ## 个人主页（试用）
 
@@ -9,6 +9,10 @@
 私聊 `*gdconfig` 可查看 Hardest 和生效中的关卡调整，`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](docs/PROFILE_SETTINGS.md) 和 [部署记录](docs/HANDOFF.md)。
 
 Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_IDS 白名单。默认 Duo，可声明 Solo。按对应版本计算 Top 与难度，缺数据时不借另一侧排名。
+
+## 进度卡片与周报（`*gdprogress`）
+
+私聊或群聊发送 `*gdprogress <关卡名或ID>` 生成本人当前档案的单关进度卡（本地导入档与同步档均可用），展示 Normal PB（遵循 `*gdconfig` 有效修正；Plat 仅在非 0 非 100 时画进度条，不展示 Practice PB）、总 Attempts、`k88` 破纪录阶梯折线图以及多来源明细（只有 Normal 时自动折叠）；重名或模糊命中时 60 秒内回复序号选择。无参数发送 `*gdprogress` 生成同步档满 8 天基线后的近 7 日进度周报（7 日宏观增量、严格 `play_report` 近期通关清单、Top 4 攻坚与破 PB 突破）。发送 `*gdprogress help` 查看用法。
 
 ## Demon B50
 

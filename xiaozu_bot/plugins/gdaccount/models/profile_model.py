@@ -432,6 +432,37 @@ class DemonDenominators:
 # ---------------------------------------------------------------------------
 
 
+def _parse_progress_deltas(raw: Any) -> tuple[int, ...] | None:
+    """Parse GD k88 new-best progress deltas from list/tuple or comma string."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or len(text) > 512:
+            return None
+        parts = text.rstrip(",").split(",")
+        parsed: list[int] = []
+        for part in parts:
+            token = part.strip()
+            if not (token.isascii() and token.isdigit() and len(token) <= 3):
+                return None
+            num = int(token)
+            if 0 <= num <= 100:
+                parsed.append(num)
+            else:
+                return None
+        return tuple(parsed) if parsed else None
+    if isinstance(raw, (list, tuple)):
+        parsed = []
+        for item in raw:
+            num = _extract_int_field(item, minimum=0, maximum=100)
+            if num is None:
+                return None
+            parsed.append(num)
+        return tuple(parsed) if parsed else None
+    return None
+
+
 @dataclass(frozen=True)
 class NormalizedSource:
     source_key: str  # "normal", "gauntlet", "daily:123", "weekly:100001", "event:200001"
@@ -444,6 +475,7 @@ class NormalizedSource:
     stars: int | None
     length: int | None
     demon_difficulty: str | None = None
+    progress_deltas: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -718,6 +750,7 @@ class FocusLevelCard:
     show_pb_bar: bool
     pb_raised: bool | None
     multi_source_not_summed: bool = False
+    pb_before: int | None = None
 
 
 @dataclass(frozen=True)
@@ -887,6 +920,14 @@ def normalize_service_query(
                 ),
                 None,
             )
+            progress_deltas = next(
+                (
+                    val
+                    for raw_val in (row.get("k88"), live.get("k88"), disk.get("k88"))
+                    if (val := _parse_progress_deltas(raw_val)) is not None
+                ),
+                None,
+            )
             normalized_sources[source_key] = NormalizedSource(
                 source_key=source_key,
                 origin=origin,
@@ -902,6 +943,7 @@ def normalize_service_query(
                 stars=stars,
                 length=length,
                 demon_difficulty=demon_diff,
+                progress_deltas=progress_deltas,
             )
 
         stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
@@ -1000,6 +1042,9 @@ def normalize_local_profile(local_profile: Mapping[str, Any]) -> NormalizedAccou
                 stars=stars,
                 length=length,
                 demon_difficulty=demon_diff,
+                progress_deltas=_parse_progress_deltas(
+                    row.get("progress_deltas") or row.get("k88")
+                ),
             )
 
         stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (

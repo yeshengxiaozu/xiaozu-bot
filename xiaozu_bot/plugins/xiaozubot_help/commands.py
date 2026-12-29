@@ -93,6 +93,17 @@ COMMANDS: dict[str, Cmd] = {
     "gdimport": Cmd("*gdimport", "私聊导入 GD 存档", "QQ 好友私聊，阅读说明并同意后再发送 Windows 存档。", "gd"),
     "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看当前档案统计。本地档另有导入时间及公开对账结果。", "gd"),
     "gdb50": Cmd("*gdb50", "Demon 娱乐成绩单", "按 AREDL 名次和 GDDL Tier 取本人通关的旧版 35 关和 2.2 起 15 关。版本按 ID 估算，群内可见昵称和成绩。", "gd"),
+    "gdprogress": Cmd(
+        usage="*gdprogress [关卡名或ID]",
+        summary="查看单关进度卡或近 7 日进度周报",
+        category="gd",
+        detail=(
+            "二合一进度查询（私聊或群聊，作用于本人当前档案）：\n"
+            "*gdprogress <关卡名或ID> — 生成单关进度卡（Normal PB、总次数、k88 破纪录曲线与多来源明细，本地档与同步档均可用）\n"
+            "*gdprogress — 生成本人近 7 日进度周报（7 日增量、近期通关、Top 4 攻坚与破 PB 突破，同步档满 8 天基线后开放）"
+        ),
+        examples=("*gdprogress Bloodbath", "*gdprogress 10565740", "*gdprogress"),
+    ),
     "gdconfig": Cmd(
         usage="*gdconfig [mode|hardest|level|normal|completed|2p|help]",
         summary="设置个人主页展示偏好",

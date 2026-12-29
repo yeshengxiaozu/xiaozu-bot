@@ -26,7 +26,7 @@ from xiaozu_bot.utils.qq_ingress import (
     take_upload,
 )
 
-from .commands import config_command, pairing
+from .commands import config_command, pairing, progress_command
 from .services import network, remote
 from .storage.state import store
 
@@ -38,7 +38,7 @@ class Config(BaseModel):
 __plugin_meta__ = PluginMetadata(
     name="GD 个人档案",
     description="私聊管理个人存档",
-    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50 / *gdprofile / *gdconfig",
+    usage="*gdlink（别名 *gdbind、*gdpair） / *gdprofiles / *gduse / *gdunlink / *gdimport / *gdaccinfo / *gdlogout / *gdb50 / *gdprofile / *gdprogress / *gdconfig",
     config=Config,
 )
 
@@ -46,6 +46,7 @@ gdpair = on_command(
     "gdlink", aliases={"gdbind", "gdpair"}, force_whitespace=True, block=True
 )
 gdprofile = on_command("gdprofile", force_whitespace=True, block=True)
+gdprogress = on_command("gdprogress", force_whitespace=True, block=True)
 gdconfig = on_command("gdconfig", force_whitespace=True, block=True)
 gdprofiles = on_command("gdprofiles", force_whitespace=True, block=True)
 gduse = on_command("gduse", force_whitespace=True, block=True)
@@ -287,6 +288,49 @@ async def handle_gdprofile(bot: Bot, event: Event, arg: Message = CommandArg()):
     )
     if isinstance(result, str):
         await gdprofile.finish(result)
+        return
+    await send_image(bot, event, result)
+
+
+def _progress_picker_key(bot: Bot, event: Event) -> tuple[str, str]:
+    try:
+        scope = event.get_session_id()
+    except Exception:
+        scope = event.get_user_id()
+    return (owner(bot, event), scope)
+
+
+@gdprogress.handle()
+async def handle_gdprogress(bot: Bot, event: Event, arg: Message = CommandArg()):
+    result = await progress_command.handle_command(
+        _progress_picker_key(bot, event),
+        owner(bot, event),
+        arg.extract_plain_text(),
+    )
+    if isinstance(result, str):
+        await gdprogress.finish(result)
+        return
+    await send_image(bot, event, result)
+
+
+async def is_progress_reply(bot: Bot, event: Event) -> bool:
+    return progress_command.matches_reply(
+        _progress_picker_key(bot, event), event.get_plaintext()
+    )
+
+
+progress_reply = on_message(rule=is_progress_reply, priority=1, block=False)
+
+
+@progress_reply.handle()
+async def handle_progress_reply(bot: Bot, event: Event):
+    result = await progress_command.handle_reply(
+        _progress_picker_key(bot, event), event.get_plaintext()
+    )
+    if result is None:
+        return
+    if isinstance(result, str):
+        await progress_reply.finish(result)
         return
     await send_image(bot, event, result)
 
