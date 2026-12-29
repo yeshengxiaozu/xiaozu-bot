@@ -142,6 +142,7 @@ class PlatData:
         self.derived_entries: list[PlatInfo] = []
         self.by_id: dict[str, PlatInfo] = {}
         self.by_name: dict[str, PlatInfo] = {}
+        self.challenges_by_id: dict[str, list[PlatInfo]] = {}
         self.load()
 
     def load(self) -> list[PlatInfo]:
@@ -151,11 +152,17 @@ class PlatData:
 
         self.by_id = {}
         self.by_name = {}
+        self.challenges_by_id = {}
 
-        # 只需要遍历一次，同时构建两个索引
+        # Index normal main entries by ID while preserving challenge/variant
+        # entries in a separate ID index so they never masquerade as normal clears.
         for entry in self.entries:
-            if entry.is_main and entry.id and entry.id not in self.by_id:
-                self.by_id[entry.id] = entry
+            if entry.id:
+                if entry.is_main:
+                    if entry.id not in self.by_id:
+                        self.by_id[entry.id] = entry
+                else:
+                    self.challenges_by_id.setdefault(entry.id, []).append(entry)
 
             if entry.name:
                 key = entry.name.strip().lower()
@@ -191,6 +198,9 @@ class PlatData:
     def getlevelbyid(self, level_id: str) -> PlatInfo | None:
         return self.by_id.get(str(level_id).strip())
 
+    def getchallengesbyid(self, level_id: str) -> list[PlatInfo]:
+        return list(self.challenges_by_id.get(str(level_id).strip(), ()))
+
     def getlevelbyname(self, name: str) -> PlatInfo | None:
         if not name:
             return None
@@ -203,12 +213,13 @@ platdata_main_entries: list[PlatInfo] = platdata.main_entries
 platdata_derived_entries: list[PlatInfo] = platdata.derived_entries
 platdata_by_id: dict[str, PlatInfo] = platdata.by_id
 platdata_by_name: dict[str, PlatInfo] = platdata.by_name
+platdata_challenges_by_id: dict[str, list[PlatInfo]] = platdata.challenges_by_id
 
 
 def fetch(cache_file: str | Path | None = None) -> list[PlatInfo]:
     """Reload plat data from JSON and return PlatInfo entries."""
     global platdata, platdata_entries, platdata_main_entries, platdata_derived_entries
-    global platdata_by_id, platdata_by_name
+    global platdata_by_id, platdata_by_name, platdata_challenges_by_id
 
     platdata = PlatData(cache_file=cache_file) if cache_file else PlatData()
     platdata_entries = platdata.entries
@@ -216,6 +227,7 @@ def fetch(cache_file: str | Path | None = None) -> list[PlatInfo]:
     platdata_derived_entries = platdata.derived_entries
     platdata_by_id = platdata.by_id
     platdata_by_name = platdata.by_name
+    platdata_challenges_by_id = platdata.challenges_by_id
     return platdata_entries
 
 
@@ -248,6 +260,13 @@ class Platapi:
         if _plat_id(level_id) is None:
             return None
         return platdata.getlevelbyid(str(level_id).strip())
+
+    @staticmethod
+    def getchallengesbyid(level_id: str | int | None) -> list[PlatInfo]:
+        """Get challenge/variant PlatInfo entries linked to a level id."""
+        if _plat_id(level_id) is None:
+            return []
+        return platdata.getchallengesbyid(str(level_id).strip())
 
     @staticmethod
     def getlevelbyname(name: str) -> PlatInfo | None:

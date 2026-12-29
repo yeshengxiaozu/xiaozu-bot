@@ -1533,11 +1533,26 @@ class TestProcessDerivedLevels:
         assert result["Null (Coin)"].id == "7"
         assert result["Null"].derived_levels == ["Null (Coin)"]
 
-    def test_找不到主词条就当普通词条(self) -> None:
-        merged = {"Orphan (Coin)": platbatch.PlatLevel(name="Orphan (Coin)", id="9")}
+    def test_找不到主词条的挑战保留挑战身份_作者括号保持主词条(self) -> None:
+        merged = {
+            "Orphan (Coin)": platbatch.PlatLevel(name="Orphan (Coin)", id="9"),
+            "jeans (Seerys)": platbatch.PlatLevel(name="jeans (Seerys)", id="131293951"),
+            "3 Deathless Pillars": platbatch.PlatLevel(
+                name="3 Deathless Pillars", id="114662399", tags=["Deathless"]
+            ),
+            "ECSTASIS": platbatch.PlatLevel(name="ECSTASIS", id="108103482"),
+            "ECSTASIS (Unnerfed)": platbatch.PlatLevel(
+                name="ECSTASIS (Unnerfed)", id="111340700"
+            ),
+        }
         result = platbatch.process_derived_levels(merged)
-        assert result["Orphan (Coin)"].derived_from is None
+        assert result["Orphan (Coin)"].derived_from == "Orphan"
         assert result["Orphan (Coin)"].id == "9"
+        assert result["jeans (Seerys)"].derived_from is None
+        assert result["jeans (Seerys)"].id == "131293951"
+        assert result["3 Deathless Pillars"].derived_from is None
+        assert result["ECSTASIS (Unnerfed)"].derived_from is None
+        assert result["ECSTASIS (Unnerfed)"].id == "111340700"
 
     def test_主词条没有_id_时不覆盖附属词条已有的_id(self) -> None:
         merged = {
@@ -1663,6 +1678,101 @@ class TestBatchProcess:
         platbatch.batch_process()
         payload = _read_json(data_dirs.staging / "plat_combined.json")
         assert payload["levels"] == []
+
+    def test_四关回归_挑战隔离_pemon补全_输入顺序无关与确定性(
+        self, data_dirs: SimpleNamespace
+    ) -> None:
+        """Section 2.3 & 8: normal vs challenge separation, Pemon-only preservation, order invariance."""
+        _write_json(
+            data_dirs.data / "gddl_levels.json",
+            {
+                "levels": [
+                    {"id": 100890827, "name": "Third Axis"},
+                    {"id": 106440422, "name": "Mountain Roof"},
+                    {"id": 130436879, "name": "Zafield"},
+                ]
+            },
+        )
+        _write_json(data_dirs.staging / "tpl.json", {})
+        _write_json(
+            data_dirs.staging / "pemonlist.json",
+            {
+                "98222333": {"id": 98222333, "name": "Maethrillian", "position": 517, "creator": "Destriv"},
+                "100890827": {"id": 100890827, "name": "Third Axis", "position": 516, "creator": "funwolf7"},
+                "555001": {"id": 555001, "name": "10 Rooms For Fun", "position": 480, "creator": "MakerA"},
+                "555002": {"id": 555002, "name": "SameTitle", "position": 490, "creator": "PemonAuthor"},
+            },
+        )
+        entries_order_a = [
+            {"name": "Maethrillian (Deathless)", "id": "98222333", "tier": "2 - EASY"},
+            {"name": "Mountain Roof (Deathless)", "id": "106440422", "tier": "1 - BEGINNER"},
+            {"name": "Third Axis (Coin)", "id": 'See "Third Axis"', "tier": "7 - DIFFICULT"},
+            {"name": "Zafield (Deathless)", "id": "130436879", "tier": "1 - BEGINNER"},
+            {"name": "jeans (Seerys)", "id": "131293951", "tier": "4 - INTERMEDIATE"},
+            {"name": "SameTitle", "id": "555099", "tier": "3 - MODERATE"},
+            {"name": "Null (Coin)", "id": "123", "tier": "8 - FORMIDABLE"},
+            {"name": "Null (Deathless)", "id": "123", "tier": "9 - CRUEL"},
+            {"name": "Null", "id": "123", "tier": "6 - CHALLENGING"},
+            {"name": "Null", "id": "", "tier": "1 - BEGINNER"},
+            {"name": "Ghost (Deathless)", "id": 'See "Ghost"', "tier": "5 - TOUGH"},
+        ]
+
+        _write_json(data_dirs.staging / "platdiff.json", {"entries": entries_order_a})
+        platbatch.batch_process()
+        payload_a = _read_json(data_dirs.staging / "plat_combined.json")
+
+        # Reversed input order must yield the exact same normalized rows & summary.
+        _write_json(
+            data_dirs.staging / "platdiff.json",
+            {"entries": list(reversed(entries_order_a))},
+        )
+        platbatch.batch_process()
+        payload_b = _read_json(data_dirs.staging / "plat_combined.json")
+
+        assert payload_a["levels"] == payload_b["levels"]
+        assert payload_a["summary"] == payload_b["summary"]
+        assert payload_a["summary"]["unresolved_challenges"] == ["Ghost (Deathless)"]
+
+        by_name = {row["name"]: row for row in payload_a["levels"]}
+        # 1) Maethrillian: normal Pemon #517 (no tier), Deathless challenge keeps Tier 2 without Pemon.
+        assert by_name["Maethrillian"]["id"] == "98222333"
+        assert by_name["Maethrillian"]["pemonlist"] == "517"
+        assert by_name["Maethrillian"]["tier"] is None
+        assert by_name["Maethrillian"]["derived_from"] is None
+        assert by_name["Maethrillian (Deathless)"]["derived_from"] == "Maethrillian"
+        assert by_name["Maethrillian (Deathless)"]["tier"] == "2 - EASY"
+        assert by_name["Maethrillian (Deathless)"]["pemonlist"] is None
+
+        # 2) Third Axis: normal Pemon #516 (no tier), Coin challenge resolves ID without stealing Pemon.
+        assert by_name["Third Axis"]["id"] == "100890827"
+        assert by_name["Third Axis"]["pemonlist"] == "516"
+        assert by_name["Third Axis"]["tier"] is None
+        assert by_name["Third Axis"]["derived_from"] is None
+        assert by_name["Third Axis (Coin)"]["id"] == "100890827"
+        assert by_name["Third Axis (Coin)"]["derived_from"] == "Third Axis"
+        assert by_name["Third Axis (Coin)"]["tier"] == "7 - DIFFICULT"
+        assert by_name["Third Axis (Coin)"]["pemonlist"] is None
+
+        # 3 & 4) Mountain Roof & Zafield: only Deathless challenges exist, never main entries.
+        assert "Mountain Roof" not in by_name
+        assert by_name["Mountain Roof (Deathless)"]["derived_from"] == "Mountain Roof"
+        assert "Zafield" not in by_name
+        assert by_name["Zafield (Deathless)"]["derived_from"] == "Zafield"
+
+        # Pemon-only normal level preserved without tier; same-name different-ID kept both.
+        assert by_name["10 Rooms For Fun"]["id"] == "555001"
+        assert by_name["10 Rooms For Fun"]["pemonlist"] == "480"
+        assert by_name["10 Rooms For Fun"]["tier"] is None
+        assert by_name["SameTitle"]["id"] == "555099"
+        assert by_name["SameTitle (PemonAuthor)"]["id"] == "555002"
+
+        # Author disambiguation stays main; same-ID normal + multiple challenges all survive.
+        assert by_name["jeans (Seerys)"]["derived_from"] is None
+        assert by_name["Null"]["id"] == "123"
+        assert by_name["Null"]["tier"] == "6 - CHALLENGING"
+        assert set(by_name["Null"]["derived_levels"]) == {"Null (Coin)", "Null (Deathless)"}
+        assert by_name["Null (Coin)"]["derived_from"] == "Null"
+        assert by_name["Null (Deathless)"]["derived_from"] == "Null"
 
 
 # ==========================================================================

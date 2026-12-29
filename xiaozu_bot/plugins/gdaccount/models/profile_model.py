@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
-from . import read_model
+from . import plat_ranking, read_model
 
 DEMON_DIFFICULTIES: tuple[str, ...] = (
     "Easy",
@@ -106,8 +106,6 @@ _PLAT_TIER_NUM_RE = re.compile(r"^\s*([1-9][0-9]*)\b")
 PROVISIONAL_RANKING_POLICIES: tuple[str, ...] = (
     "two_player_defaults_to_duo_until_solo_declared",
     "classic_top_unlisted_extreme_uses_gddl_tier_then_level_id",
-    "plat_top_priority_arepl_then_pemonlist_then_platinfo_tier",
-    "plat_top_same_platinfo_tier_tiebreak_uses_level_id_pending_policy",
 )
 
 
@@ -224,6 +222,17 @@ class CatalogSnapshot:
 
     gddl_two_player: Mapping[int, GddlEntry] = field(default_factory=dict)
     solo_levels: frozenset[str] = frozenset()
+    plat_ranking_index: plat_ranking.PlatRankingIndex | None = None
+
+    def get_plat_ranking(self) -> plat_ranking.PlatRankingIndex:
+        if self.plat_ranking_index is not None:
+            return self.plat_ranking_index
+        return plat_ranking.build_plat_ranking_index(
+            arepl=self.arepl,
+            platinfo=self.platinfo,
+            plat_two_player_ids=self.plat_two_player_ids,
+            parse_tier_fn=parse_plat_tier_number,
+        )
 
     def variant(self, level_id, mode):
         if mode not in ("classic", "plat") or not self.has_two_player(level_id, mode):
@@ -374,6 +383,13 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         name = cached.get("level_name")
         return name.strip() if isinstance(name, str) and name.strip() else None
 
+    ranking_index = plat_ranking.build_cached_local_ranking_index(
+        arepl=arepl,
+        platinfo=plat_rows,
+        plat_two_player_ids=PLAT_TWO_PLAYER_IDS,
+        parse_tier_fn=parse_plat_tier_number,
+    )
+
     return CatalogSnapshot(
         gddl=gddl_rows,
         aredl_solo=aredl_solo,
@@ -385,6 +401,7 @@ def load_local_catalog(*, include_level_cache: bool = False) -> CatalogSnapshot:
         gddl_two_player=duo_rows,
         gddl_fetched_at=gddl_stamp,
         extra_name_lookup=_disk_name if include_level_cache else None,
+        plat_ranking_index=ranking_index,
     )
 
 
@@ -513,13 +530,15 @@ class TopEntry:
     mode: str  # "classic" | "plat"
     is_manual: bool
     is_unrated: bool
-    rank_source: str  # "aredl" | "gddl" | "arepl" | "pemonlist" | "platinfo_tier" | "tpl" | "manual_unranked"
+    rank_source: str  # "aredl" | "gddl" | "arepl" | "pemonlist" | "platinfo_tier" | "official_difficulty" | "two_player_unranked" | "plat_unranked" | "tpl" | "manual_unranked"
     rank_value: float | None
     rank_display: str | None
     gddl_tier: float | None = None
     demon_difficulty: str | None = None
     is_approximate_order: bool = False
     sort_basis: str = ""
+    internal_position: float | None = None
+    play_mode: str | None = None
 
 
 @dataclass(frozen=True)
@@ -593,7 +612,7 @@ class DemonSplitSection:
     weekly: EntryCountItem
     gauntlet: EntryCountItem
     event: EntryCountItem
-    delta_status: str  # "shown" | "confirmed_zero" | "hidden_gate" | "unavailable"
+    delta_status: str  # "shown" | "partial_confirmed" | "confirmed_zero" | "insufficient_evidence" | "hidden_gate" | "unavailable"
     delta_visible: bool
     delta_reason: str | None = None
 
@@ -618,7 +637,7 @@ class NonDemonSplitSection:
     daily: EntryCountItem
     gauntlet: EntryCountItem
     event: EntryCountItem
-    delta_status: str  # "shown" | "below_threshold" | "confirmed_zero" | "hidden_gate" | "unavailable"
+    delta_status: str  # "shown" | "partial_confirmed" | "below_threshold" | "confirmed_zero" | "insufficient_evidence" | "hidden_gate" | "unavailable"
     delta_visible: bool
     delta_total: int | None
     delta_threshold: int = NON_DEMON_DELTA_MIN_TOTAL
@@ -704,7 +723,7 @@ class FocusLevelCard:
 @dataclass(frozen=True)
 class Last7DaysSection:
     visible: bool
-    status: str  # "shown" | "confirmed_empty" | "hidden_gate" | "truncated" | "unavailable"
+    status: str  # "shown" | "confirmed_empty" | "insufficient_evidence" | "hidden_gate" | "truncated" | "unavailable"
     hidden_reason: str | None
     coverage_mode: str  # "complete" | "partial" | "unavailable"
     share_available: bool
@@ -1280,6 +1299,7 @@ def _build_top_entry(
     is_approximate_order: bool,
     sort_basis: str,
     catalog: CatalogSnapshot,
+    internal_position: float | None = None,
 ) -> TopEntry:
     name = catalog.lookup_name(namespace, level_id)
     variant = catalog.variant(level_id, mode) if namespace == "online" else None
@@ -1302,6 +1322,8 @@ def _build_top_entry(
         demon_difficulty=demon_difficulty,
         is_approximate_order=is_approximate_order,
         sort_basis=sort_basis,
+        internal_position=internal_position,
+        play_mode=variant,
     )
 
 
@@ -1368,25 +1390,37 @@ def rank_classic_candidates(
 def rank_plat_candidates(
     plat_demons: list[ClassifiedLevel], catalog: CatalogSnapshot
 ) -> tuple[list[tuple[tuple[Any, ...], dict[str, Any]]], int]:
-    """Rank Platformer Rated Demon candidates (provisional policy).
+    """Rank Platformer Rated Demon candidates on a unified full-catalog axis.
 
-    Order:
-    1. AREPL MainList rank ascending.
-    2. Pemonlist rank ascending.
-    3. Platinfo numeric tier descending (approximate; tie-break by level_id
-       ascending without fabricating an exact list rank).
+    Every confirmed Rated Plat Demon enters the candidate pool. Source priority
+    selects which evidence a level uses (AREPL MainList -> Pemonlist -> genuine
+    Platinfo Tier -> official Demon difficulty -> unordered tail) rather than
+    acting as a hard global bucket key.
     """
+    ranking = catalog.get_plat_ranking()
     ranked: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     unranked = 0
+
     for item in plat_demons:
         level_id = item.level_id
+        variant = catalog.variant(level_id, "plat") if item.namespace == "online" else None
         arepl, plat = catalog.plat_rank(level_id)
         arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
+        pemon_pos = plat.pemonlist if plat is not None else None
+        tier_label = plat.tier if plat is not None else None
+        tier_num = parse_plat_tier_number(tier_label)
 
         if arepl_pos is not None:
+            internal_pos = ranking.merged_positions.get(level_id, float(arepl_pos))
+            sort_key: tuple[Any, ...] = (
+                0,
+                internal_pos,
+                plat_ranking.EVIDENCE_PRIORITY_LIST,
+                level_id,
+            )
             ranked.append(
                 (
-                    (0, arepl_pos, level_id),
+                    sort_key,
                     {
                         "namespace": item.namespace,
                         "level_id": level_id,
@@ -1397,45 +1431,148 @@ def rank_plat_candidates(
                         "demon_difficulty": item.demon_difficulty,
                         "is_approximate_order": False,
                         "sort_basis": f"arepl_rank:{arepl_pos}",
+                        "internal_position": internal_pos,
                     },
                 )
             )
-        elif plat is not None and plat.pemonlist is not None:
+        elif pemon_pos is not None and level_id in ranking.merged_positions:
+            internal_pos = ranking.merged_positions[level_id]
+            sort_key = (
+                0,
+                internal_pos,
+                plat_ranking.EVIDENCE_PRIORITY_LIST,
+                level_id,
+            )
             ranked.append(
                 (
-                    (1, plat.pemonlist, level_id),
+                    sort_key,
                     {
                         "namespace": item.namespace,
                         "level_id": level_id,
                         "rank_source": "pemonlist",
-                        "rank_value": plat.pemonlist,
-                        "rank_display": f"Pemon #{plat.pemonlist}",
+                        "rank_value": pemon_pos,
+                        "rank_display": f"Pemon #{pemon_pos}",
                         "gddl_tier": None,
                         "demon_difficulty": item.demon_difficulty,
                         "is_approximate_order": False,
-                        "sort_basis": f"pemonlist_rank:{plat.pemonlist}",
+                        "sort_basis": f"pemonlist_rank:{pemon_pos}",
+                        "internal_position": internal_pos,
                     },
                 )
             )
-        elif plat is not None and (tier_num := parse_plat_tier_number(plat.tier)) is not None:
+        elif tier_num is not None:
+            internal_pos_opt = ranking.map_tier(float(tier_num))
+            if internal_pos_opt is not None:
+                sort_key = (
+                    0,
+                    internal_pos_opt,
+                    plat_ranking.EVIDENCE_PRIORITY_TIER,
+                    level_id,
+                )
+            else:
+                # Cold-start degradation without calibration samples: order by tier descending.
+                sort_key = (
+                    1,
+                    -float(tier_num),
+                    plat_ranking.EVIDENCE_PRIORITY_TIER,
+                    level_id,
+                )
             ranked.append(
                 (
-                    (2, -tier_num, level_id),
+                    sort_key,
                     {
                         "namespace": item.namespace,
                         "level_id": level_id,
                         "rank_source": "platinfo_tier",
                         "rank_value": tier_num,
-                        "rank_display": plat.tier,
+                        "rank_display": tier_label,
                         "gddl_tier": None,
                         "demon_difficulty": item.demon_difficulty,
                         "is_approximate_order": True,
                         "sort_basis": f"platinfo_tier:{tier_num}",
+                        "internal_position": internal_pos_opt,
+                    },
+                )
+            )
+        elif variant == "2P":
+            # Duo 2P without Duo-specific data stays in the unordered tail and
+            # never borrows Solo rankings or Solo official difficulty.
+            unranked += 1
+            ranked.append(
+                (
+                    (2, 0, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "two_player_unranked",
+                        "rank_value": None,
+                        "rank_display": None,
+                        "gddl_tier": None,
+                        "demon_difficulty": item.demon_difficulty,
+                        "is_approximate_order": True,
+                        "sort_basis": "two_player_unranked",
+                        "internal_position": None,
+                    },
+                )
+            )
+        elif item.demon_difficulty in plat_ranking.OFFICIAL_PLAT_REF_TIERS:
+            unranked += 1
+            diff = item.demon_difficulty
+            internal_pos_opt = ranking.map_official_difficulty(diff)
+            if internal_pos_opt is not None:
+                sort_key = (
+                    0,
+                    internal_pos_opt,
+                    plat_ranking.EVIDENCE_PRIORITY_OFFICIAL,
+                    level_id,
+                )
+            else:
+                ref_tier = plat_ranking.OFFICIAL_PLAT_REF_TIERS[diff]
+                sort_key = (
+                    1,
+                    -ref_tier,
+                    plat_ranking.EVIDENCE_PRIORITY_OFFICIAL,
+                    level_id,
+                )
+            ranked.append(
+                (
+                    sort_key,
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "official_difficulty",
+                        "rank_value": None,
+                        "rank_display": f"{diff} Demon",
+                        "gddl_tier": None,
+                        "demon_difficulty": diff,
+                        "is_approximate_order": True,
+                        "sort_basis": f"official_difficulty:{diff.lower()}",
+                        "internal_position": internal_pos_opt,
                     },
                 )
             )
         else:
+            # Unknown official difficulty without community data: never guess Easy;
+            # place deterministically in the unordered tail after known difficulties.
             unranked += 1
+            ranked.append(
+                (
+                    (2, 1, level_id),
+                    {
+                        "namespace": item.namespace,
+                        "level_id": level_id,
+                        "rank_source": "plat_unranked",
+                        "rank_value": None,
+                        "rank_display": None,
+                        "gddl_tier": None,
+                        "demon_difficulty": None,
+                        "is_approximate_order": True,
+                        "sort_basis": "plat_unranked",
+                        "internal_position": None,
+                    },
+                )
+            )
+
     ranked.sort(key=lambda pair: pair[0])
     return ranked, unranked
 
@@ -1514,7 +1651,9 @@ def _manual_hardest_entry(
             catalog=catalog,
         )
 
-    # Plat manual hardest: allow TPL rank display even for Unrated levels.
+    # Plat manual hardest: allow TPL rank display even for Unrated levels, and
+    # fall back to official Demon difficulty (never fake Tier) when unranked.
+    variant = catalog.variant(level_id, "plat") if level.namespace == "online" else None
     arepl, plat = catalog.plat_rank(level_id)
     arepl_pos = arepl.position if arepl and arepl.status == "MainList" else None
     if not is_unrated and arepl_pos is not None:
@@ -1529,6 +1668,10 @@ def _manual_hardest_entry(
         source = "platinfo_tier"
         val = parse_plat_tier_number(plat.tier)
         label = f"{plat.tier} · Unrated" if is_unrated else plat.tier
+    elif not is_unrated and variant != "2P" and classified.demon_difficulty:
+        source = "official_difficulty"
+        val = None
+        label = f"{classified.demon_difficulty} Demon"
     else:
         source = "manual_unranked"
         val = None
@@ -1546,7 +1689,7 @@ def _manual_hardest_entry(
         rank_display=label,
         gddl_tier=None,
         demon_difficulty=None if is_unrated else classified.demon_difficulty,
-        is_approximate_order=source == "platinfo_tier",
+        is_approximate_order=source in ("platinfo_tier", "official_difficulty"),
         sort_basis="manual_hardest_unrated" if is_unrated else "manual_hardest",
         catalog=catalog,
     )
@@ -1588,6 +1731,7 @@ def _assemble_mode_top(
                 is_approximate_order=meta["is_approximate_order"],
                 sort_basis=meta["sort_basis"],
                 catalog=catalog,
+                internal_position=meta.get("internal_position"),
             )
         )
     return tuple(entries), manual_entry is not None
@@ -2106,13 +2250,19 @@ def build_profile_model(
     )
 
     # Activity depends on the static classification types above.
-    from .profile_activity import compute_focus, compute_wins, evaluate_history_gate
+    from .profile_activity import (
+        compute_focus,
+        compute_wins,
+        coverage_evidence_gaps,
+        evaluate_history_gate,
+    )
 
     gate = evaluate_history_gate(
         source_kind=account.source_kind,
         activity_view=activity_view,
         activity_degraded_reason=activity_degraded_reason,
     )
+    activity_gaps = coverage_evidence_gaps(activity_view) if gate.eligible else ()
     (
         demon_deltas,
         demon_unclassified_deltas,
@@ -2149,16 +2299,28 @@ def build_profile_model(
             sum(demon_deltas["plat"].values()) + demon_unclassified_deltas["plat"]
         )
         total_demon_delta = c_demon_delta_all + p_demon_delta_all
-        demon_delta_visible = total_demon_delta > 0
-        demon_delta_status = "shown" if demon_delta_visible else "confirmed_zero"
-        demon_delta_reason = None if demon_delta_visible else "confirmed_zero"
+        if total_demon_delta > 0:
+            demon_delta_visible = True
+            demon_delta_status = "partial_confirmed" if activity_gaps else "shown"
+            demon_delta_reason = activity_gaps[0] if activity_gaps else None
+        elif activity_gaps or ignored_non_strict_wins > 0:
+            demon_delta_visible = False
+            demon_delta_status = "insufficient_evidence"
+            demon_delta_reason = (
+                activity_gaps[0] if activity_gaps else "non_strict_wins_only"
+            )
+        else:
+            demon_delta_visible = False
+            demon_delta_status = "confirmed_zero"
+            demon_delta_reason = "confirmed_zero"
     else:
         c_demon_delta_all = None
         p_demon_delta_all = None
         demon_delta_visible = False
         demon_delta_status = (
             "hidden_gate"
-            if gate.status in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps")
+            if gate.status
+            in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps", "clock_skew")
             else "unavailable"
         )
         demon_delta_reason = wins_reason or gate.reason
@@ -2221,12 +2383,18 @@ def build_profile_model(
         total_nd_delta = c_nd_delta_all + p_nd_delta_all
         if total_nd_delta > NON_DEMON_DELTA_MIN_TOTAL:
             nd_delta_visible = True
-            nd_delta_status = "shown"
-            nd_delta_reason = None
+            nd_delta_status = "partial_confirmed" if activity_gaps else "shown"
+            nd_delta_reason = activity_gaps[0] if activity_gaps else None
         elif total_nd_delta > 0:
             nd_delta_visible = False
             nd_delta_status = "below_threshold"
             nd_delta_reason = "below_threshold"
+        elif activity_gaps or ignored_non_strict_wins > 0:
+            nd_delta_visible = False
+            nd_delta_status = "insufficient_evidence"
+            nd_delta_reason = (
+                activity_gaps[0] if activity_gaps else "non_strict_wins_only"
+            )
         else:
             nd_delta_visible = False
             nd_delta_status = "confirmed_zero"
@@ -2238,7 +2406,8 @@ def build_profile_model(
         nd_delta_visible = False
         nd_delta_status = (
             "hidden_gate"
-            if gate.status in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps")
+            if gate.status
+            in ("warming_up_8d", "awaiting_first_baseline", "missing_timestamps", "clock_skew")
             else "unavailable"
         )
         nd_delta_reason = wins_reason or gate.reason

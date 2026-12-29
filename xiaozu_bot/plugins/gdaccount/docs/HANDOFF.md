@@ -1,6 +1,6 @@
 # GD 个人档案 · Bot 维护交接
 
-[命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
+[命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
 
 ## 当前状态
 
@@ -15,7 +15,7 @@
 | 目录 | 模块 |
 | --- | --- |
 | commands/ | `__init__`、`profile_command`、`config_command`、`b50`、`pairing` |
-| models/ | `__init__`、`profile_model`、`profile_activity`、`read_model` |
+| models/ | `__init__`、`profile_model`、`profile_activity`、`plat_ranking`、`read_model` |
 | render/ | `__init__`、`profile_render`、`b50_render` |
 | services/ | `__init__`、`remote`、`network`、`profile_source`、`save` |
 | storage/ | `__init__`、`state`、`config_store` |

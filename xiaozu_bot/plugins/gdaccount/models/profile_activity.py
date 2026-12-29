@@ -348,6 +348,26 @@ def compute_wins(
     return demon_deltas, demon_unclassified_deltas, non_demon_deltas, ignored_non_strict, None
 
 
+def coverage_evidence_gaps(activity_view: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Return sorted window-level coverage gap reasons when observation is incomplete."""
+    if not isinstance(activity_view, Mapping):
+        return ("activity_unavailable",)
+    cov = activity_view.get("coverage")
+    if not isinstance(cov, Mapping):
+        return ("coverage_unavailable",)
+    gaps: list[str] = []
+    raw_flags = cov.get("flags")
+    if isinstance(raw_flags, (list, tuple, set)):
+        gaps.extend(flag.strip() for flag in raw_flags if isinstance(flag, str) and flag.strip())
+    state = cov.get("state")
+    if isinstance(state, str) and state != "observed" and not gaps:
+        gaps.append(f"coverage_{state}")
+    omitted = _non_negative_int(cov.get("omittedRows")) or 0
+    if omitted > 0:
+        gaps.append("omitted_rows")
+    return tuple(sorted(set(gaps)))
+
+
 def _extract_reliable_attempt_delta(
     item: Mapping[str, Any],
 ) -> tuple[int | None, tuple[str, ...], str | None]:
@@ -411,6 +431,7 @@ def compute_focus(
 
     cov = activity_view.get("coverage")
     cov_flags = set(cov.get("flags") or ()) if isinstance(cov, Mapping) else set()
+    gaps = coverage_evidence_gaps(activity_view)
     ac = activity_view.get("attemptCoverage")
     raw_items = activity_view.get("activity")
 
@@ -447,20 +468,25 @@ def compute_focus(
     # Complete coverage guarantees exact denominator and share computation.
     is_complete = (
         complete_flag
-        and not cov_flags
+        and not gaps
         and unknown_keys == 0
         and overlap_keys == 0
         and subtotal is not None
         and subtotal > 0
     )
 
-    if comparable_keys <= 0 or (is_complete and (subtotal is None or subtotal <= 0)):
+    if comparable_keys <= 0 or subtotal is None or subtotal <= 0:
+        empty_status = (
+            "confirmed_empty"
+            if not gaps and complete_flag and overlap_keys == 0 and unknown_keys == 0
+            else "insufficient_evidence"
+        )
         return Last7DaysSection(
             visible=False,
-            status="confirmed_empty" if not cov_flags and overlap_keys == 0 and unknown_keys == 0 else "unavailable",
+            status=empty_status,
             hidden_reason="no_comparable_attempts",
             coverage_mode="complete" if is_complete else "partial",
-            share_available=is_complete,
+            share_available=False,
             comparable_subtotal=subtotal,
             cards=(),
             layout="hidden",
@@ -479,12 +505,10 @@ def compute_focus(
             continue
         grouped.setdefault((namespace, level_id), []).append(item)
 
-    rejected_overlap = 0
-    rejected_unreliable = 0
-    rejected_ambiguous = 0
-    below_threshold = 0
-    candidates: list[FocusLevelCard] = []
-
+    level_groups: list[
+        tuple[str, int, list[Mapping[str, Any]], list[Mapping[str, Any]]]
+    ] = []
+    any_multi_source = False
     for (namespace, level_id), group in grouped.items():
         # Filter to rows that actually contain attempt evidence.
         attempt_rows = [
@@ -494,37 +518,69 @@ def compute_focus(
         ]
         if not attempt_rows:
             continue
+        if len(attempt_rows) > 1:
+            any_multi_source = True
+        level_groups.append((namespace, level_id, group, attempt_rows))
 
+    # Disable exact share whenever any original level spans multiple attempt
+    # sources because server comparableSubtotal sums sources while we do not.
+    share_available = is_complete and not any_multi_source
+
+    rejected_overlap = 0
+    rejected_unreliable = 0
+    rejected_ambiguous = 0
+    below_threshold = 0
+    candidates: list[FocusLevelCard] = []
+
+    for namespace, level_id, group, attempt_rows in level_groups:
         multi_source = len(attempt_rows) > 1
         if multi_source:
-            # Never sum across sources. Per ACTIVITY_API.md, only take an
-            # unambiguous single normal row when present; otherwise skip.
-            normal_rows = [row for row in attempt_rows if row.get("source") == "normal"]
-            if len(normal_rows) != 1:
-                rejected_ambiguous += 1
+            # Never sum across sources; take the largest reliable single-source
+            # delta as a lower bound (prefer normal on ties).
+            reliable_rows: list[tuple[int, tuple[str, ...], Mapping[str, Any]]] = []
+            saw_overlap = False
+            for row in attempt_rows:
+                row_delta, row_flags, row_reject = _extract_reliable_attempt_delta(row)
+                if row_delta is not None:
+                    reliable_rows.append((row_delta, row_flags, row))
+                elif row_reject == "overlap":
+                    saw_overlap = True
+            if not reliable_rows:
+                if saw_overlap:
+                    rejected_overlap += 1
+                else:
+                    rejected_unreliable += 1
                 continue
-            chosen = normal_rows[0]
+            reliable_rows.sort(
+                key=lambda item: (
+                    -item[0],
+                    0 if item[2].get("source") == "normal" else 1,
+                    str(item[2].get("source") or ""),
+                    item[2].get("slot") if isinstance(item[2].get("slot"), int) else -1,
+                )
+            )
+            delta, attempt_flags, chosen = reliable_rows[0]
         else:
             chosen = attempt_rows[0]
-
-        delta, attempt_flags, reject = _extract_reliable_attempt_delta(chosen)
-        if delta is None:
-            if reject == "overlap":
-                rejected_overlap += 1
-            elif reject == "unreliable":
-                rejected_unreliable += 1
-            continue
+            delta, attempt_flags, reject = _extract_reliable_attempt_delta(chosen)
+            if delta is None:
+                if reject == "overlap":
+                    rejected_overlap += 1
+                elif reject == "unreliable":
+                    rejected_unreliable += 1
+                continue
 
         if delta < FOCUS_MIN_ATTEMPTS:
             below_threshold += 1
             continue
 
-        share: float | None = None
-        if is_complete and subtotal is not None and subtotal > 0:
-            if 100 * delta < FOCUS_MIN_SHARE_PCT * subtotal:
-                below_threshold += 1
-                continue
-            share = delta / subtotal
+        # Always enforce the 20% internal filter against confirmed subtotal so
+        # partial coverage or lower-bound deltas never loosen admission.
+        if 100 * delta < FOCUS_MIN_SHARE_PCT * subtotal:
+            below_threshold += 1
+            continue
+
+        share: float | None = (delta / subtotal) if share_available else None
 
         original_key = f"{namespace}:{level_id}"
         classified = classified_levels.get(original_key)
@@ -543,21 +599,45 @@ def compute_focus(
             )
             mode = classified.mode
 
-        # Normal PB comes from normal source only; hide PB bar for Plat without valid PB.
+        # Resolve effective Normal PB so excluded or corrected levels never leak
+        # raw activity normal.best (such as an excluded 100%).
         normal_row = next((r for r in group if r.get("source") == "normal"), None)
-        normal_pb: int | None = None
+        raw_pb: int | None = None
         pb_raised: bool | None = None
         if normal_row is not None and isinstance(normal_row.get("normal"), Mapping):
-            normal_pb = _extract_int_field(
+            raw_pb = _extract_int_field(
                 normal_row["normal"].get("best"), minimum=0, maximum=100
             )
             raw_raised = normal_row["normal"].get("raised")
             pb_raised = raw_raised if isinstance(raw_raised, bool) else None
-        if normal_pb is None and original_key in account.levels:
-            normal_pb = account.levels[original_key].normal_percent
 
-        show_pb_bar = normal_pb is not None and mode != "plat"
-        is_lower_bound = bool(set(attempt_flags) & _ALLOWED_LOWER_BOUND_FLAGS)
+        account_level = account.levels.get(original_key)
+        is_excluded = original_key in account.excluded or (
+            account_level is not None and account_level.excluded
+        )
+        if account_level is not None and (
+            is_excluded
+            or "normal" in account_level.sources
+            or account_level.normal_percent is not None
+        ):
+            normal_pb = account_level.normal_percent
+            if raw_pb is not None and normal_pb != raw_pb:
+                pb_raised = None
+        elif is_excluded and raw_pb == 100:
+            normal_pb = None
+            pb_raised = None
+        else:
+            normal_pb = raw_pb
+
+        # Plat shows PB bar only for non-0, non-100 progress (e.g. autoscrollers);
+        # 0 and 100 revert to original Plat semantics (no percentage bar).
+        if mode == "plat":
+            show_pb_bar = normal_pb is not None and 1 <= normal_pb <= 99
+        else:
+            show_pb_bar = normal_pb is not None
+        is_lower_bound = multi_source or bool(
+            set(attempt_flags) & _ALLOWED_LOWER_BOUND_FLAGS
+        )
         name = catalog.lookup_name(namespace, level_id)
 
         candidates.append(
@@ -587,10 +667,10 @@ def compute_focus(
     if not selected_cards:
         return Last7DaysSection(
             visible=False,
-            status="confirmed_empty" if is_complete else "unavailable",
+            status="confirmed_empty" if is_complete else "insufficient_evidence",
             hidden_reason="no_focus_levels",
             coverage_mode=coverage_mode,
-            share_available=is_complete,
+            share_available=share_available,
             comparable_subtotal=subtotal,
             cards=(),
             layout="hidden",
@@ -606,7 +686,7 @@ def compute_focus(
         status="shown",
         hidden_reason=None,
         coverage_mode=coverage_mode,
-        share_available=is_complete,
+        share_available=share_available,
         comparable_subtotal=subtotal,
         cards=selected_cards,
         layout=layout,

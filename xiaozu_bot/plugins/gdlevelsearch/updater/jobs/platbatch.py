@@ -43,6 +43,76 @@ ID_FIX = {
 # platdiff 用 id 列当指针：写成 See "Third Axis" 时指向主词条。
 _SEE_ID_PATTERN = re.compile(r'^\s*See\s+"(?P<name>.+?)"\s*$', re.IGNORECASE)
 
+# Explicit challenge and play-mode suffixes that never represent a normal Solo
+# clear of the base level. Author disambiguation brackets (e.g. "(Seerys)") and
+# distinct level versions (e.g. "(Unnerfed)", "(Nerfed)") are intentionally
+# excluded so they stay independent main entries.
+_CHALLENGE_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "deathless",
+        "coin",
+        "coins",
+        "all coins",
+        "1 coin",
+        "2 coins",
+        "3 coins",
+        "deathless coin",
+        "deathless coins",
+        "coin deathless",
+        "coins deathless",
+        "all coins deathless",
+        "deathless all coins",
+        "no checkpoints",
+        "no checkpoint",
+        "no cp",
+        "pacifist",
+        "hitless",
+        "itemless",
+        "low percent",
+    }
+)
+_MODE_VARIANT_SUFFIXES: frozenset[str] = frozenset({"2p", "duo", "solo"})
+_VARIANT_SUFFIXES: frozenset[str] = _CHALLENGE_SUFFIXES | _MODE_VARIANT_SUFFIXES
+
+
+def _normalize_suffix(suffix: str | None) -> str:
+    if not suffix:
+        return ""
+    cleaned = re.sub(r"[+/&,-]+", " ", suffix.lower())
+    return " ".join(cleaned.split())
+
+
+def is_challenge_or_mode_suffix(suffix: str | None) -> bool:
+    """Return True when a parenthesized suffix denotes a challenge or mode variant."""
+    norm = _normalize_suffix(suffix)
+    if not norm:
+        return False
+    if norm in _VARIANT_SUFFIXES:
+        return True
+    tokens = norm.split()
+    return len(tokens) >= 2 and all(
+        tok in {"deathless", "coin", "coins", "all", "no", "checkpoint", "checkpoints", "cp", "2p", "duo", "solo"}
+        for tok in tokens
+    )
+
+
+def _see_target_name(raw_id: Any) -> str | None:
+    if raw_id is None:
+        return None
+    match = _SEE_ID_PATTERN.match(str(raw_id))
+    return match.group("name").strip() if match else None
+
+
+def _variant_base_name(name: str, raw_id: Any = None) -> str | None:
+    """Return the base level name if this row is a challenge/mode variant."""
+    see_target = _see_target_name(raw_id)
+    if see_target:
+        return see_target
+    base_name, suffix = extract_base_name(name)
+    if suffix and is_challenge_or_mode_suffix(suffix):
+        return base_name
+    return None
+
 
 def _id_number(value: object) -> int | None:
     """Parse a usable level id, or None for placeholders and tombstones.
@@ -142,7 +212,11 @@ def _build_plat_level(
     tpl_by_id: dict[str, dict],
     pemon_by_id: dict[str, dict],
 ) -> tuple[PlatLevel, bool, bool] | None:
-    """从单条 platdiff 记录构建 PlatLevel 并按 ID 挂接 TPL / Pemon 排名。"""
+    """从单条 platdiff 记录构建 PlatLevel 并按 ID 挂接 TPL / Pemon 排名。
+
+    Challenge and mode-variant rows keep their derived identity immediately and
+    never claim normal Solo Pemonlist / TPL rankings.
+    """
     name = str(item.get("name", "")).strip()
     if not name:
         return None
@@ -151,6 +225,7 @@ def _build_plat_level(
     # arrive as "", "   " or None. Normalizing all of them to None keeps
     # id-less variants from colliding on the "" key.
     level_id = _normalize_id(item.get("id"))
+    variant_base = _variant_base_name(name, level_id)
     level = PlatLevel(
         name=name,
         id=level_id,
@@ -159,11 +234,12 @@ def _build_plat_level(
         tags=_normalize_tags(item.get("tags")),
         enjoyment=item.get("enjoyment"),
         video=item.get("video"),
+        derived_from=variant_base,
     )
 
     tpl_matched = False
     pemon_matched = False
-    if level_id is not None:
+    if variant_base is None and level_id is not None:
         tpl_item = tpl_by_id.get(level_id)
         if tpl_item is not None:
             if tpl_item.get("position") is not None:
@@ -179,15 +255,17 @@ def _build_plat_level(
     return level, tpl_matched, pemon_matched
 
 
-def _store_no_id_level(merged_by_id: dict[str, PlatLevel], level: PlatLevel) -> None:
-    """把无 ID 词条写入临时槽位，避免多个无 ID 词条互相覆盖。"""
-    base_key = f"__no_id__:{level.name}"
+def _store_unique_slot(
+    bucket: dict[str, PlatLevel], prefix: str, label: str, level: PlatLevel
+) -> None:
+    """Store a level under a collision-free internal key."""
+    base_key = f"{prefix}:{label}"
     key = base_key
     suffix = 2
-    while key in merged_by_id:
+    while key in bucket:
         key = f"{base_key}:{suffix}"
         suffix += 1
-    merged_by_id[key] = level
+    bucket[key] = level
 
 
 def _dedupe_by_name(levels: Iterable[PlatLevel]) -> dict[str, PlatLevel]:
@@ -224,12 +302,66 @@ def extract_base_name(name: str) -> tuple[str, str | None]:
     return name, None
 
 
+def _synthesize_pemonlist_entries(
+    merged: dict[str, PlatLevel],
+    pemon_by_id: dict[str, dict],
+    tpl_by_id: dict[str, dict],
+) -> int:
+    """Preserve normal Pemonlist levels absent from platdiff (tier stays None)."""
+    normal_ids = {
+        _normalize_id(level.id)
+        for level in merged.values()
+        if level.derived_from is None and _id_number(level.id) is not None
+    }
+    added = 0
+    for level_id, pemon_item in pemon_by_id.items():
+        if _id_number(level_id) is None or level_id in normal_ids:
+            continue
+        pos = pemon_item.get("position")
+        name = str(pemon_item.get("name") or "").strip()
+        if pos is None or not name:
+            continue
+        tpl_item = tpl_by_id.get(level_id)
+        tpl_pos = (
+            str(tpl_item["position"])
+            if tpl_item is not None and tpl_item.get("position") is not None
+            else None
+        )
+        creator = pemon_item.get("creator")
+        creator_str = str(creator).strip() if creator is not None and str(creator).strip() else None
+
+        # Avoid clobbering an unrelated level that shares the same title under a different ID.
+        key = name
+        existing = merged.get(key)
+        if existing is not None and _normalize_id(existing.id) != level_id:
+            if creator_str and f"{name} ({creator_str})" not in merged:
+                key = f"{name} ({creator_str})"
+            else:
+                key = f"{name} [#{level_id}]"
+
+        merged[key] = PlatLevel(
+            name=key,
+            id=level_id,
+            tier=None,
+            tpl=tpl_pos,
+            pemonlist=str(pos),
+            creator=creator_str,
+            tags=[],
+            enjoyment=None,
+            video=None,
+            derived_from=None,
+        )
+        normal_ids.add(level_id)
+        added += 1
+    return added
+
+
 def merge_plat_data() -> dict[str, PlatLevel]:
     """合并来自 TPL、Pemon List、platdiff 的数据。
 
-    platdiff 是最终关卡全集；TPL / Pemon List 通过 level ID 为其补充榜单排名。
-    platdiff 中没有 id 的派生词条（如 "Null (Deathless)"）也会保留，后续由
-    process_derived_levels() 从主词条继承 ID。
+    platdiff 提供常规与挑战/变体分档；普通条目与挑战条目按身份分离合并，
+    不让挑战条目覆盖同 ID 普通条目或抢占普通 Pemonlist/TPL 排名；
+    原始 Pemonlist 中不在 platdiff 的普通关卡也作为无 Tier 主条目保留。
     """
     logger.info("[PLATBATCH] loading tpl, pemonlist and platdiff...")
     tpl_raw = _load_json_source("tpl.json", {})
@@ -244,7 +376,7 @@ def merge_plat_data() -> dict[str, PlatLevel]:
     tpl_by_id = _index_by_id(tpl_raw, "TPL")
     pemon_by_id = _index_by_id(pemonlist_raw, "Pemon")
 
-    merged_by_id: dict[str, PlatLevel] = {}
+    merged_slots: dict[str, PlatLevel] = {}
     tpl_matched = 0
     pemon_matched = 0
     no_id_count = 0
@@ -259,20 +391,28 @@ def merge_plat_data() -> dict[str, PlatLevel]:
         tpl_matched += int(matched_tpl)
         pemon_matched += int(matched_pemon)
 
-        if level.id is not None:
-            merged_by_id[level.id] = level
+        if level.derived_from is not None:
+            # Keep challenge/variant entries separate so same-ID variants never
+            # overwrite the normal level or each other regardless of row order.
+            _store_unique_slot(merged_slots, "__variant__", level.name.lower(), level)
+        elif level.id is not None:
+            merged_slots[f"__normal__:{level.id}"] = level
         else:
             no_id_count += 1
-            _store_no_id_level(merged_by_id, level)
+            _store_unique_slot(merged_slots, "__no_id__", level.name, level)
 
-    logger.info(f"[PLATBATCH] platdiff levels: {len(merged_by_id)}")
+    merged = _dedupe_by_name(merged_slots.values())
+    pemon_only_added = _synthesize_pemonlist_entries(merged, pemon_by_id, tpl_by_id)
+
+    logger.info(f"[PLATBATCH] platdiff levels: {len(merged_slots)}")
     logger.info(
         f"[PLATBATCH] TPL matched: {tpl_matched}, "
         f"Pemon matched: {pemon_matched}, "
+        f"Pemon-only normal added: {pemon_only_added}, "
         f"no-id entries: {no_id_count}"
     )
 
-    return _dedupe_by_name(merged_by_id.values())
+    return merged
 
 
 def load_level_name_index() -> dict[str, str]:
@@ -328,16 +468,26 @@ def resolve_see_id_references(
     if name_index is None:
         name_index = load_level_name_index()
 
+    lower_lookup: dict[str, PlatLevel] = {}
+    for entry in merged.values():
+        if entry.derived_from is None and _id_number(entry.id) is not None:
+            lower_lookup.setdefault(entry.name.strip().lower(), entry)
+
     resolved = 0
     for level in pending:
         match = _SEE_ID_PATTERN.match(str(level.id))
         if match is None:  # pragma: no cover - guarded by the list above
             continue
         base_name = match.group("name").strip()
-        base = merged.get(base_name)
+        if level.derived_from is None:
+            level.derived_from = base_name
+        base = merged.get(base_name) or lower_lookup.get(base_name.lower())
         base_number = _id_number(base.id) if base is not None else None
         if base_number is not None:
             level.id = str(base_number)
+            level.derived_from = base.name
+            if level.name not in base.derived_levels:
+                base.derived_levels.append(level.name)
             resolved += 1
             continue
         found = name_index.get(base_name.lower())
@@ -357,25 +507,63 @@ def resolve_see_id_references(
 
 
 def process_derived_levels(merged: dict[str, PlatLevel]) -> dict[str, PlatLevel]:
-    """
-    处理附属词条：
-    1. 识别形如 "Null (Deathless)" 的词条
-    2. 找到对应的主词条 "Null"
-    3. 从主词条复制 id 到附属词条
-    4. 在主词条中添加对附属词条的引用
-    """
-    for name in list(merged.keys()):
-        base_name, suffix = extract_base_name(name)
-        if not (suffix and base_name in merged):
-            continue
+    """Link challenge/mode variants to their base levels while preserving
+    challenge identity even when no normal base entry exists in the chart.
 
-        base_level = merged[base_name]
+    Distinct level uploads such as "(Unnerfed)" or author disambiguation
+    brackets such as "(Seerys)" keep their own IDs and main-entry status.
+    """
+    normal_by_lower: dict[str, PlatLevel] = {}
+    normal_by_id: dict[str, PlatLevel] = {}
+    for level in merged.values():
+        if level.derived_from is None:
+            normal_by_lower.setdefault(level.name.strip().lower(), level)
+            if _id_number(level.id) is not None:
+                normal_by_id.setdefault(str(level.id).strip(), level)
+
+    for name in list(merged.keys()):
         derived_level = merged[name]
-        derived_level.derived_from = base_name
-        if base_level.id:
-            derived_level.id = base_level.id
-        if name not in base_level.derived_levels:
-            base_level.derived_levels.append(name)
+        base_name, suffix = extract_base_name(name)
+        see_target = _see_target_name(derived_level.id)
+        is_variant = (
+            derived_level.derived_from is not None
+            or see_target is not None
+            or (suffix is not None and is_challenge_or_mode_suffix(suffix))
+        )
+
+        if not is_variant:
+            # Legacy rows without an ID still inherit from a matching base name.
+            if not (suffix and _id_number(derived_level.id) is None and base_name in merged):
+                continue
+            target_name = base_name
+        else:
+            target_name = derived_level.derived_from or see_target or base_name
+
+        base_level = (
+            merged.get(target_name)
+            or normal_by_lower.get(target_name.strip().lower())
+            or (
+                normal_by_id.get(str(derived_level.id).strip())
+                if _id_number(derived_level.id) is not None
+                else None
+            )
+        )
+        if base_level is derived_level:
+            base_level = None
+
+        derived_level.derived_from = base_level.name if base_level is not None else target_name
+
+        # Never clobber an explicit distinct numeric ID on the variant; only
+        # inherit when missing or a See pointer.
+        if base_level is not None:
+            if _id_number(derived_level.id) is None and base_level.id:
+                derived_level.id = base_level.id
+            if name not in base_level.derived_levels:
+                base_level.derived_levels.append(name)
+
+    for level in merged.values():
+        if len(level.derived_levels) > 1:
+            level.derived_levels.sort()
 
     return merged
 
@@ -420,18 +608,46 @@ def batch_process() -> dict[str, PlatLevel]:
     merged = process_derived_levels(merged)
     resolved = resolve_see_id_references(merged)
 
-    derived_count = sum(1 for level in merged.values() if level.derived_from)
-    base_count = sum(1 for level in merged.values() if level.derived_levels)
-    logger.info(f"[PLATBATCH] linked {derived_count} levels to {base_count} base levels")
-    logger.info(f"[PLATBATCH] resolved {resolved} See-pointer ids")
-
     for level in merged.values():
         clean_level_data(level)
 
+    # Re-link after See-pointer / ID_FIX resolution so variants whose IDs were
+    # resolved via GDDL still attach to any matching normal entry by ID.
+    merged = process_derived_levels(merged)
+
+    unresolved_challenges = sorted(
+        name
+        for name, level in merged.items()
+        if level.derived_from is not None and _id_number(level.id) is None
+    )
     merged = _filter_publishable(merged)
+
+    derived_count = sum(1 for level in merged.values() if level.derived_from)
+    base_count = sum(1 for level in merged.values() if level.derived_levels)
+    main_count = sum(1 for level in merged.values() if level.derived_from is None)
+    pemon_no_tier = sum(
+        1
+        for level in merged.values()
+        if level.derived_from is None and level.pemonlist is not None and not level.tier
+    )
+    logger.info(f"[PLATBATCH] linked {derived_count} levels to {base_count} base levels")
+    logger.info(f"[PLATBATCH] resolved {resolved} See-pointer ids")
+    if unresolved_challenges:
+        logger.warning(
+            f"[PLATBATCH] unresolved challenge entries ({len(unresolved_challenges)}): "
+            f"{unresolved_challenges[:10]}"
+        )
 
     output_data = {
         "timestamp": time.time(),
+        "summary": {
+            "total": len(merged),
+            "main": main_count,
+            "derived": derived_count,
+            "pemon_without_tier": pemon_no_tier,
+            "see_resolved": resolved,
+            "unresolved_challenges": unresolved_challenges,
+        },
         "levels": [
             level.to_dict()
             for level in sorted(merged.values(), key=lambda x: x.name)

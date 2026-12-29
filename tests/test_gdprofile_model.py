@@ -497,6 +497,377 @@ def test_top_ranking_manual_hardest_and_unrated_tpl():
     assert m2.demon_split.plat.all == 4  # Unrated 24 excluded from Rated count!
 
 
+def test_plat_ranking_really_fun_sorting_and_manual_exclusion_recompute():
+    """Section 8 original issue: unranked official Hard Demon becomes auto Hardest,
+    beats Tier 1 Easy, shows 'Hard Demon' (no fake Tier 3), and recomputes across
+    manual pin / restore / exclude / unexclude."""
+    rfs_id = 138530778
+    tier1_easy_id = 900001
+    anchor_t1 = 900011
+    anchor_t3 = 900013
+    anchor_t6 = 900016
+
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            rfs_id: pm.GddlEntry(rfs_id, "Really Fun Sorting", "Hard", None),
+            tier1_easy_id: pm.GddlEntry(tier1_easy_id, "Tier1Easy", "Easy", None),
+            anchor_t1: pm.GddlEntry(anchor_t1, "AnchorT1", "Easy", None),
+            anchor_t3: pm.GddlEntry(anchor_t3, "AnchorT3", "Hard", None),
+            anchor_t6: pm.GddlEntry(anchor_t6, "AnchorT6", "Extreme", None),
+        },
+        arepl={
+            anchor_t6: pm.AredlEntry(anchor_t6, "AnchorT6", position=1, status="MainList"),
+        },
+        platinfo={
+            anchor_t6: pm.PlatCatalogEntry(anchor_t6, "AnchorT6", "6 - CHALLENGING", pemonlist=1),
+            anchor_t3: pm.PlatCatalogEntry(anchor_t3, "AnchorT3", "3 - MODERATE", pemonlist=20),
+            anchor_t1: pm.PlatCatalogEntry(anchor_t1, "AnchorT1", "1 - BEGINNER", pemonlist=50),
+            tier1_easy_id: pm.PlatCatalogEntry(tier1_easy_id, "Tier1Easy", "1 - BEGINNER"),
+        },
+    )
+
+    # 1) Only cleared Really Fun Sorting -> auto Plat Hardest with "Hard Demon".
+    only_rfs = _make_account([_make_level(rfs_id, stars=10, length=5)])
+    m_solo = pm.build_profile_model(only_rfs, catalog)
+    assert m_solo.top.plat.visible is True
+    assert m_solo.top.plat.hardest is not None
+    assert m_solo.top.plat.hardest.level_id == rfs_id
+    assert m_solo.top.plat.hardest.rank_source == "official_difficulty"
+    assert m_solo.top.plat.hardest.rank_display == "Hard Demon"
+    assert m_solo.top.plat.hardest.is_approximate_order is True
+
+    # 2) Cleared both Really Fun Sorting (Hard) and Tier 1 Easy -> RFS ranks first.
+    both_acc = _make_account(
+        [
+            _make_level(rfs_id, stars=10, length=5),
+            _make_level(tier1_easy_id, stars=10, length=5),
+        ]
+    )
+    m_both = pm.build_profile_model(both_acc, catalog)
+    assert [e.level_id for e in m_both.top.plat.entries] == [rfs_id, tier1_easy_id]
+    assert m_both.top.plat.entries[0].rank_display == "Hard Demon"
+    assert m_both.top.plat.entries[1].rank_display == "1 - BEGINNER"
+
+    # 3) Pin Tier 1 Easy manually, then restore auto, then exclude/unexclude RFS.
+    m_pinned = pm.build_profile_model(
+        both_acc, catalog, preferences=pm.DisplayPreferences(plat_hardest=f"online:{tier1_easy_id}")
+    )
+    assert [e.level_id for e in m_pinned.top.plat.entries] == [tier1_easy_id, rfs_id]
+    m_pin_rfs = pm.build_profile_model(
+        both_acc, catalog, preferences=pm.DisplayPreferences(plat_hardest=f"online:{rfs_id}")
+    )
+    assert m_pin_rfs.top.plat.hardest is not None
+    assert m_pin_rfs.top.plat.hardest.rank_display == "Hard Demon"
+
+    excluded_rfs = _make_account(
+        [
+            _make_level(rfs_id, stars=10, length=5, excluded=True),
+            _make_level(tier1_easy_id, stars=10, length=5),
+        ],
+        excluded=frozenset({f"online:{rfs_id}"}),
+    )
+    m_excl = pm.build_profile_model(excluded_rfs, catalog)
+    assert [e.level_id for e in m_excl.top.plat.entries] == [tier1_easy_id]
+
+
+def test_plat_ranking_dual_list_merge_order_conflicts_and_degradation():
+    """Section 8 merge order: Nextphase sandwiched between Creepy Needle & Withering Gallery,
+    Robot King inversion resolved by AREPL, A-only ahead of P-only in gaps/head/tail,
+    Legacy ignored, no-overlap fallback, and single-list availability."""
+    from xiaozu_bot.plugins.gdaccount.models import plat_ranking as pr
+
+    # IDs for deterministic merge scenarios:
+    # A (MainList): HeadA(1), RobotKing(2), Mammoth(3), Intersummisse(4),
+    #               CreepyNeedle(5), GapA(6), Withering(7), Walk(8), Deternary(9)
+    # Plus LegacyA(10, status="Legacy") which must be ignored.
+    # P (Pemonlist): HeadP(1), Mammoth(2) [inverted vs A], RobotKing(3), Intersummisse(4),
+    #                CreepyNeedle(5), Nextphase(6), P2(7), Withering(8), Walk(9), PemonTail(10)
+    arepl = {
+        1: pm.AredlEntry(1, "HeadA", 1, "MainList"),
+        2: pm.AredlEntry(2, "RobotKing", 2, "MainList"),
+        3: pm.AredlEntry(3, "Mammoth", 3, "MainList"),
+        4: pm.AredlEntry(4, "Intersummisse", 4, "MainList"),
+        5: pm.AredlEntry(5, "CreepyNeedle", 5, "MainList"),
+        6: pm.AredlEntry(6, "GapA", 6, "MainList"),
+        7: pm.AredlEntry(7, "Withering", 7, "MainList"),
+        8: pm.AredlEntry(8, "Walk", 8, "MainList"),
+        9: pm.AredlEntry(9, "DETERNARY", 9, "MainList"),
+        10: pm.AredlEntry(10, "LegacyOnly", 1, "Legacy"),
+    }
+    platinfo = {
+        11: pm.PlatCatalogEntry(11, "HeadP", "13 - TERRIFYING", pemonlist=1),
+        3: pm.PlatCatalogEntry(3, "Mammoth", "6 - CHALLENGING", pemonlist=2),
+        2: pm.PlatCatalogEntry(2, "RobotKing", "6 - CHALLENGING", pemonlist=3),
+        4: pm.PlatCatalogEntry(4, "Intersummisse", "6 - CHALLENGING", pemonlist=4),
+        5: pm.PlatCatalogEntry(5, "CreepyNeedle", "6 - CHALLENGING", pemonlist=5),
+        12: pm.PlatCatalogEntry(12, "Nextphase", "6 - CHALLENGING", pemonlist=6),
+        13: pm.PlatCatalogEntry(13, "P2", "6 - CHALLENGING", pemonlist=7),
+        7: pm.PlatCatalogEntry(7, "Withering", "6 - CHALLENGING", pemonlist=8),
+        8: pm.PlatCatalogEntry(8, "Walk", "6 - CHALLENGING", pemonlist=9),
+        14: pm.PlatCatalogEntry(14, "PemonTail", "5 - TOUGH", pemonlist=10),
+    }
+
+    idx = pr.build_plat_ranking_index(
+        arepl=arepl,
+        platinfo=platinfo,
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    ordered = [lid for lid, _ in sorted(idx.merged_positions.items(), key=lambda kv: kv[1])]
+    # Head: HeadA before HeadP; RobotKing->Mammoth->Intersummisse follows A;
+    # Gap between CreepyNeedle and Withering: GapA then Nextphase then P2;
+    # Tail after Walk: DETERNARY then PemonTail; LegacyOnly(10) excluded.
+    assert ordered == [1, 11, 2, 3, 4, 5, 6, 12, 13, 7, 8, 9, 14]
+    assert 10 not in idx.merged_positions
+    assert idx.summary.merge_mode == "merged"
+    assert idx.summary.common_count == 6
+    assert idx.summary.inversion_count == 1
+
+    # Single list available: AREPL only and Pemonlist only.
+    idx_a = pr.build_plat_ranking_index(
+        arepl=arepl,
+        platinfo={},
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    assert idx_a.summary.merge_mode == "arepl_only"
+    assert [lid for lid, _ in sorted(idx_a.merged_positions.items(), key=lambda kv: kv[1])] == [
+        1, 2, 3, 4, 5, 6, 7, 8, 9
+    ]
+
+    idx_p = pr.build_plat_ranking_index(
+        arepl={},
+        platinfo=platinfo,
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    assert idx_p.summary.merge_mode == "pemon_only"
+    assert [lid for lid, _ in sorted(idx_p.merged_positions.items(), key=lambda kv: kv[1])] == [
+        11, 3, 2, 4, 5, 12, 13, 7, 8, 14
+    ]
+
+    # Disjoint lists: reuses previous valid merged snapshot when available;
+    # otherwise falls back to A-only with degraded_reason and P-only uses Tier.
+    disjoint_arepl = {101: pm.AredlEntry(101, "A1", 1, "MainList")}
+    disjoint_plat = {202: pm.PlatCatalogEntry(202, "P1", "5 - TOUGH", pemonlist=1)}
+    idx_reuse = pr.build_plat_ranking_index(
+        arepl=disjoint_arepl,
+        platinfo=disjoint_plat,
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+        fallback=idx,
+    )
+    assert idx_reuse.summary.merge_mode == "no_overlap_fallback"
+    assert idx_reuse.merged_positions == idx.merged_positions
+
+    idx_no_fb = pr.build_plat_ranking_index(
+        arepl=disjoint_arepl,
+        platinfo=disjoint_plat,
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    assert idx_no_fb.summary.merge_mode == "no_overlap_arepl_only"
+    assert idx_no_fb.summary.degraded_reason == "no_list_overlap"
+    assert set(idx_no_fb.merged_positions) == {101}
+
+
+def test_plat_ranking_calibration_boundaries_pava_and_player_invariance():
+    """Section 8 estimation boundaries: Tier 4.5 midpoint, official Extreme Tier 6 easy-end,
+    Tier > 13 extrapolation, PAVA inversion fix, missing interior tier interpolation,
+    single-tier, cold-start, tie-breaking, and player-pool invariance."""
+    from xiaozu_bot.plugins.gdaccount.models import plat_ranking as pr
+
+    # Build a synthetic full catalog with sampled tiers 1, 2, 4, 5, 6, 13 (missing tier 3)
+    # and a deliberate small inversion between tier 4 and tier 5 medians to verify PAVA.
+    arepl = {
+        1: pm.AredlEntry(1, "T13_A", 1, "MainList"),
+        2: pm.AredlEntry(2, "T13_B", 2, "MainList"),
+        3: pm.AredlEntry(3, "T6_A", 3, "MainList"),
+        4: pm.AredlEntry(4, "T6_B", 4, "MainList"),
+        5: pm.AredlEntry(5, "T6_C", 5, "MainList"),
+    }
+    platinfo = {
+        1: pm.PlatCatalogEntry(1, "T13_A", "13 - TERRIFYING", pemonlist=1),
+        2: pm.PlatCatalogEntry(2, "T13_B", "13 - TERRIFYING", pemonlist=2),
+        3: pm.PlatCatalogEntry(3, "T6_A", "6 - CHALLENGING", pemonlist=3),
+        4: pm.PlatCatalogEntry(4, "T6_B", "6 - CHALLENGING", pemonlist=4),
+        5: pm.PlatCatalogEntry(5, "T6_C", "6 - CHALLENGING", pemonlist=5),
+        # Pemon-only anchors below AREPL:
+        6: pm.PlatCatalogEntry(6, "T5_A", "5 - TOUGH", pemonlist=6),
+        7: pm.PlatCatalogEntry(7, "T4_A", "4 - INTERMEDIATE", pemonlist=10),
+        8: pm.PlatCatalogEntry(8, "T2_A", "2 - EASY", pemonlist=20),
+        9: pm.PlatCatalogEntry(9, "T1_A", "1 - BEGINNER", pemonlist=30),
+        # Unranked levels with real Tiers (including Tier 14 & Tier 15 and conflicting official diff):
+        50: pm.PlatCatalogEntry(50, "FutureT14", "14 - BEYOND"),
+        51: pm.PlatCatalogEntry(51, "FutureT15", "15 - MYTHIC"),
+        52: pm.PlatCatalogEntry(52, "ConflictRealT6", "6 - CHALLENGING"),
+        53: pm.PlatCatalogEntry(53, "RealT3", "3 - MODERATE"),
+    }
+    gddl = {
+        50: pm.GddlEntry(50, "FutureT14", "Extreme", None),
+        51: pm.GddlEntry(51, "FutureT15", "Extreme", None),
+        52: pm.GddlEntry(52, "ConflictRealT6", "Easy", None),  # official Easy vs real Tier 6!
+        53: pm.GddlEntry(53, "RealT3", "Hard", None),
+        60: pm.GddlEntry(60, "OfficialExtreme", "Extreme", None),
+        61: pm.GddlEntry(61, "OfficialInsane", "Insane", None),
+        62: pm.GddlEntry(62, "OfficialHard", "Hard", None),
+        63: pm.GddlEntry(63, "OfficialUnknown", None, None),
+    }
+    catalog = pm.CatalogSnapshot(gddl=gddl, arepl=arepl, platinfo=platinfo)
+    idx = catalog.get_plat_ranking()
+
+    # Tier 15 < Tier 14 < AREPL #1 (1.0) < Tier 13 median (1.5)
+    pos_15 = idx.map_tier(15.0)
+    pos_14 = idx.map_tier(14.0)
+    assert pos_15 is not None and pos_14 is not None
+    assert pos_15 < pos_14 < 1.0 < idx.tier_positions[13]
+
+    # Missing interior Tier 3 interpolated between Tier 2 and Tier 4; Tier 4.5 midpoint of 4 & 5.
+    pos_3 = idx.map_tier(3.0)
+    pos_45 = idx.map_official_difficulty("Insane")
+    assert pos_3 == pytest.approx((idx.tier_positions[2] + idx.tier_positions[4]) / 2)
+    assert pos_45 == pytest.approx((idx.tier_positions[4] + idx.tier_positions[5]) / 2)
+
+    # Official Extreme sits at Tier 6 easy-end (max sample pos = 5.0), strictly after
+    # real Tier 6 median (4.0) and after real AREPL #5 (pos = 5.0, higher evidence priority).
+    assert idx.official_extreme_pos == 5.0
+    assert idx.map_official_difficulty("Extreme") == 5.0
+
+    # Tie-break & real Tier not clipped by official Easy:
+    # 51 (T15) -> 50 (T14) -> 52 (real T6 @ 4.0 despite official Easy) -> 5 (AREPL #5 @ 5.0) -> 60 (Official Extreme @ 5.0)
+    levels_a = [_make_level(i, stars=10, length=5) for i in (50, 51, 52, 5, 60)]
+    m_a = pm.build_profile_model(_make_account(levels_a), catalog)
+    assert [e.level_id for e in m_a.top.plat.entries] == [51, 50, 52, 5, 60]
+    assert m_a.top.plat.entries[4].rank_display == "Extreme Demon"
+
+    # Real Tier 3 ties Official Hard (ref 3.0) on position -> real Tier wins by evidence priority.
+    levels_tie = [_make_level(i, stars=10, length=5) for i in (53, 62, 61, 63)]
+    m_tie = pm.build_profile_model(_make_account(levels_tie), catalog)
+    assert [e.level_id for e in m_tie.top.plat.entries] == [61, 53, 62, 63]
+    assert m_tie.top.plat.entries[3].rank_source == "plat_unranked"
+    assert m_tie.top.plat.entries[3].rank_display is None
+
+    # Player invariance: adding unrelated clears never changes relative order of 61 vs 53.
+    levels_extra = levels_tie + [_make_level(i, stars=10, length=5) for i in (8, 9)]
+    m_extra = pm.build_profile_model(_make_account(levels_extra), catalog)
+    ids_extra = [e.level_id for e in m_extra.top.plat.entries]
+    assert ids_extra.index(61) < ids_extra.index(53) < ids_extra.index(62)
+
+    # PAVA weighted monotonicity: inverted medians (tier 2 easier pos 5 vs tier 3 harder pos 15)
+    # must collapse to non-increasing positions.
+    pava_arepl = {i: pm.AredlEntry(i, f"L{i}", i, "MainList") for i in range(1, 5)}
+    pava_plat = {
+        1: pm.PlatCatalogEntry(1, "L1", "2 - EASY", pemonlist=1),
+        2: pm.PlatCatalogEntry(2, "L2", "3 - MODERATE", pemonlist=2),
+        3: pm.PlatCatalogEntry(3, "L3", "3 - MODERATE", pemonlist=3),
+        4: pm.PlatCatalogEntry(4, "L4", "3 - MODERATE", pemonlist=4),
+    }
+    pava_idx = pr.build_plat_ranking_index(
+        arepl=pava_arepl,
+        platinfo=pava_plat,
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    assert pava_idx.tier_positions[2] >= pava_idx.tier_positions[3]
+
+    # Single sampled tier & cold-start (no calibration samples).
+    single_idx = pr.build_plat_ranking_index(
+        arepl={1: pm.AredlEntry(1, "S1", 1, "MainList")},
+        platinfo={1: pm.PlatCatalogEntry(1, "S1", "5 - TOUGH", pemonlist=1)},
+        plat_two_player_ids=frozenset(),
+        parse_tier_fn=pm.parse_plat_tier_number,
+    )
+    assert single_idx.map_tier(6.0) < single_idx.map_tier(5.0) < single_idx.map_tier(4.0)
+
+    cold_catalog = pm.CatalogSnapshot(
+        gddl={
+            70: pm.GddlEntry(70, "ColdHard", "Hard", None),
+            71: pm.GddlEntry(71, "ColdEasy", "Easy", None),
+            72: pm.GddlEntry(72, "ColdTier5", "Insane", None),
+        },
+        platinfo={72: pm.PlatCatalogEntry(72, "ColdTier5", "5 - TOUGH")},
+    )
+    m_cold = pm.build_profile_model(
+        _make_account([_make_level(i, stars=10, length=5) for i in (70, 71, 72)]),
+        cold_catalog,
+    )
+    assert [e.level_id for e in m_cold.top.plat.entries] == [72, 70, 71]
+
+
+def test_plat_ranking_four_easy_demons_and_two_player_mode_switching():
+    """Section 2.3 & 8: Four Easy Demon regressions and Duo <-> Solo switching without borrowing."""
+    # Ambidexter (114697399): Duo -> Tier 5, Solo -> AREPL #31.
+    # Ice Climbers (99076862): Duo -> unordered tail "2P", Solo -> AREPL #40.
+    # 4 Easy Demons: Maethrillian (Pemon #517), Third Axis (Pemon #516),
+    # Mountain Roof (official Easy), Zafield (official Easy).
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            114697399: pm.GddlEntry(114697399, "Ambidexter", "Extreme", None),
+            99076862: pm.GddlEntry(99076862, "Ice Climbers", "Extreme", None),
+            98222333: pm.GddlEntry(98222333, "Maethrillian", "Easy", None),
+            100890827: pm.GddlEntry(100890827, "Third Axis", "Easy", None),
+            106440422: pm.GddlEntry(106440422, "Mountain Roof", "Easy", None),
+            130436879: pm.GddlEntry(130436879, "Zafield", "Easy", None),
+            500: pm.GddlEntry(500, "AnchorT6", "Extreme", None),
+            501: pm.GddlEntry(501, "AnchorT5", "Insane", None),
+            502: pm.GddlEntry(502, "AnchorT1", "Easy", None),
+        },
+        arepl={
+            114697399: pm.AredlEntry(114697399, "Ambidexter", 31, "MainList"),
+            99076862: pm.AredlEntry(99076862, "Ice Climbers", 40, "MainList"),
+            500: pm.AredlEntry(500, "AnchorT6", 100, "MainList"),
+        },
+        platinfo={
+            114697399: pm.PlatCatalogEntry(114697399, "Ambidexter", "9 - CRUEL", pemonlist=31),
+            99076862: pm.PlatCatalogEntry(99076862, "Ice Climbers", "8 - FORMIDABLE", pemonlist=40),
+            500: pm.PlatCatalogEntry(500, "AnchorT6", "6 - CHALLENGING", pemonlist=100),
+            501: pm.PlatCatalogEntry(501, "AnchorT5", "5 - TOUGH", pemonlist=250),
+            502: pm.PlatCatalogEntry(502, "AnchorT1", "1 - BEGINNER", pemonlist=500),
+            100890827: pm.PlatCatalogEntry(100890827, "Third Axis", None, pemonlist=516),
+            98222333: pm.PlatCatalogEntry(98222333, "Maethrillian", None, pemonlist=517),
+        },
+    )
+
+    # 1) Four Easy Demons use exact expected sources (never challenge Tiers).
+    four_acc = _make_account(
+        [_make_level(i, stars=10, length=5) for i in (98222333, 100890827, 106440422, 130436879)]
+    )
+    m_four = pm.build_profile_model(four_acc, catalog)
+    by_id = {e.level_id: e for e in m_four.top.plat.entries}
+    assert by_id[100890827].rank_source == "pemonlist"
+    assert by_id[100890827].rank_display == "Pemon #516"
+    assert by_id[98222333].rank_source == "pemonlist"
+    assert by_id[98222333].rank_display == "Pemon #517"
+    assert by_id[106440422].rank_source == "official_difficulty"
+    assert by_id[106440422].rank_display == "Easy Demon"
+    assert by_id[130436879].rank_source == "official_difficulty"
+    assert by_id[130436879].rank_display == "Easy Demon"
+
+    # 2) Default Duo -> Ambidexter uses Duo Tier 5 (behind AnchorT6 AREPL #100),
+    # Ice Climbers enters unordered tail as "2P" (behind official Easy).
+    duo_acc = _make_account(
+        [_make_level(i, stars=10, length=5) for i in (500, 114697399, 106440422, 99076862)]
+    )
+    m_duo = pm.build_profile_model(duo_acc, catalog)
+    assert [e.level_id for e in m_duo.top.plat.entries] == [500, 114697399, 106440422, 99076862]
+    assert m_duo.top.plat.entries[1].rank_display == "2P · 5 - TOUGH"
+    assert m_duo.top.plat.entries[3].rank_display == "2P"
+    assert m_duo.top.plat.entries[3].rank_source == "two_player_unranked"
+
+    # 3) Declare Solo on both -> Ambidexter (#31) and Ice Climbers (#40) jump ahead of AnchorT6 (#100).
+    solo_acc = pm.replace(
+        duo_acc, solo_levels=frozenset({"online:114697399", "online:99076862"})
+    )
+    m_solo = pm.build_profile_model(solo_acc, catalog)
+    assert [e.level_id for e in m_solo.top.plat.entries] == [114697399, 99076862, 500, 106440422]
+    assert m_solo.top.plat.entries[0].rank_display == "Solo · AREPL #31"
+    assert m_solo.top.plat.entries[1].rank_display == "Solo · AREPL #40"
+
+    # 4) Revoking Solo returns to exact Duo result.
+    m_revoked = pm.build_profile_model(duo_acc, catalog)
+    assert [e.level_id for e in m_revoked.top.plat.entries] == [500, 114697399, 106440422, 99076862]
+
+
 # ---------------------------------------------------------------------------
 # 3. GDDL Tier Split & Plan C Log Bar Formula
 # ---------------------------------------------------------------------------
@@ -883,17 +1254,42 @@ def test_7d_attempts_partial_overlap_rollback_bulk_barrier_and_cross_source():
     assert l7.visible is True
     assert l7.coverage_mode == "partial"
     assert l7.share_available is False
-    # Top 2 reliable: 702 (1500 lower_bound) and 701 (900 exact). 703/704/706 rejected; 705 kept at 600 (not 1100).
-    assert [c.level_id for c in l7.cards] == [702, 701]
+    # Under A2+A3: 706 picks max single source (weekly 3000 >= 20% of 8500) as
+    # lower_bound without summing 3000+2000; 702 (1500), 701 (900), 705 (600)
+    # are all < 20% of 8500 so partial coverage does not admit them.
+    assert [c.level_id for c in l7.cards] == [706]
+    assert l7.cards[0].attempts_delta == 3000
+    assert l7.cards[0].source == "weekly"
     assert l7.cards[0].is_lower_bound is True and l7.cards[0].delta_kind == "lower_bound"
+    assert l7.cards[0].multi_source_not_summed is True
     assert l7.cards[0].share is None
-    assert l7.cards[1].is_lower_bound is False and l7.cards[1].delta_kind == "exact"
-    assert l7.cards[1].share is None
     assert l7.rejected_overlap_levels == 1
     assert l7.rejected_unreliable_levels == 1
-    assert l7.rejected_ambiguous_multi_source == 1
+    assert l7.rejected_ambiguous_multi_source == 0
+    assert l7.below_threshold_levels == 3
 
-    # Verify cross-source 705 is NOT summed when it ranks in top 2.
+    # Verify exact (701) and straddles_start lower-bound (702) cards are admitted
+    # under partial coverage once they meet the 20% subtotal floor, with share=None.
+    act_partial_pass = _activity_payload(
+        coverage_flags=["missing_base"],
+        activity=[item for item in act["activity"] if item["id"] in (701, 702)],
+        attempt_coverage={
+            "candidateKeys": 3,
+            "comparableKeys": 2,
+            "unknownKeys": 1,
+            "overlapKeys": 0,
+            "comparableSubtotal": 2400,
+            "complete": False,
+        },
+    )
+    m_partial = pm.build_profile_model(_make_account([]), catalog, activity_view=act_partial_pass)
+    assert [c.level_id for c in m_partial.last_7_days.cards] == [702, 701]
+    assert m_partial.last_7_days.cards[0].is_lower_bound is True
+    assert m_partial.last_7_days.cards[0].share is None
+    assert m_partial.last_7_days.cards[1].is_lower_bound is False
+    assert m_partial.last_7_days.cards[1].share is None
+
+    # Verify cross-source 705 is NOT summed when it ranks in top 2, and marks lower_bound.
     act_705 = _activity_payload(
         coverage_flags=["missing_base"],
         activity=[item for item in act["activity"] if item["id"] == 705],
@@ -909,7 +1305,9 @@ def test_7d_attempts_partial_overlap_rollback_bulk_barrier_and_cross_source():
     m_705 = pm.build_profile_model(_make_account([]), catalog, activity_view=act_705)
     assert len(m_705.last_7_days.cards) == 1
     assert m_705.last_7_days.cards[0].attempts_delta == 600
+    assert m_705.last_7_days.cards[0].is_lower_bound is True
     assert m_705.last_7_days.cards[0].multi_source_not_summed is True
+    assert m_705.last_7_days.share_available is False
 
     # bulk_barrier hides Last 7 Days entirely.
     act_bulk = _activity_payload(
@@ -927,6 +1325,367 @@ def test_7d_attempts_partial_overlap_rollback_bulk_barrier_and_cross_source():
     m_bulk = pm.build_profile_model(_make_account([]), catalog, activity_view=act_bulk)
     assert m_bulk.last_7_days.visible is False
     assert m_bulk.last_7_days.hidden_reason == "bulk_barrier"
+
+
+def test_7d_a1_excluded_focus_keeps_card_and_uses_effective_pb():
+    # A1: Exclusion suppresses 7d win deltas but retains real focus activity
+    # and full denominator, while using effective/corrected PB instead of raw 100%.
+    levels = [
+        _make_level(801, completed=True, excluded=True, stars=10, length=3, normal_percent=None),
+        _make_level(802, completed=True, excluded=True, stars=10, length=3, normal_percent=67),
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            801: pm.GddlEntry(801, "ExcludedRaw100", "Extreme", 25.0),
+            802: pm.GddlEntry(802, "ExcludedCorrected67", "Extreme", 26.0),
+        }
+    )
+    account = _make_account(levels, excluded=frozenset({"online:801", "online:802"}))
+    act = _activity_payload(
+        wins=[
+            {"namespace": "online", "id": 801, "source": "normal", "evidence": "play_report", "stars": 10, "length": 3},
+            {"namespace": "online", "id": 802, "source": "normal", "evidence": "play_report", "stars": 10, "length": 3},
+        ],
+        activity=[
+            {
+                "namespace": "online",
+                "id": 801,
+                "source": "normal",
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 50, "best": 100, "raised": True},
+                "attempts": [{"device": "d1", "insideDelta": 300, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 802,
+                "source": "normal",
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 40, "best": 100, "raised": True},
+                "attempts": [{"device": "d1", "insideDelta": 250, "flags": []}],
+                "flags": [],
+            },
+        ],
+        attempt_coverage={
+            "candidateKeys": 2,
+            "comparableKeys": 2,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 550,
+            "complete": True,
+        },
+    )
+    model = pm.build_profile_model(account, catalog, activity_view=act)
+    assert model.demon_split.delta_visible is False
+    assert [c.level_id for c in model.last_7_days.cards] == [801, 802]
+    assert model.last_7_days.comparable_subtotal == 550
+    c801, c802 = model.last_7_days.cards
+    assert c801.normal_pb is None and c801.show_pb_bar is False and c801.pb_raised is None
+    assert c802.normal_pb == 67 and c802.show_pb_bar is True and c802.pb_raised is None
+
+
+def test_7d_a2_multi_source_picks_max_lower_bound_and_disables_exact_share():
+    # A2 repro: Normal 250 + Daily 1000 on same original level -> pick Daily 1000
+    # as lower_bound, never report misleading 20% share.
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            811: pm.GddlEntry(811, "MultiSourceMain", "Insane", 16.0),
+            812: pm.GddlEntry(812, "SameWeekOther", "Hard", 11.0),
+        }
+    )
+    act = _activity_payload(
+        activity=[
+            {
+                "namespace": "online",
+                "id": 811,
+                "source": "normal",
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 40, "best": 55, "raised": True},
+                "attempts": [{"device": "d1", "insideDelta": 250, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 811,
+                "source": "daily",
+                "slot": 2001,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 1000, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 812,
+                "source": "normal",
+                "stars": 10,
+                "length": 3,
+                "normal": {"before": 10, "best": 30, "raised": True},
+                "attempts": [{"device": "d1", "insideDelta": 400, "flags": []}],
+                "flags": [],
+            },
+        ],
+        attempt_coverage={
+            "candidateKeys": 3,
+            "comparableKeys": 3,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 1650,
+            "complete": True,
+        },
+    )
+    model = pm.build_profile_model(_make_account([]), catalog, activity_view=act)
+    l7 = model.last_7_days
+    assert l7.visible is True
+    assert l7.share_available is False
+    assert [c.level_id for c in l7.cards] == [811, 812]
+    assert l7.cards[0].attempts_delta == 1000
+    assert l7.cards[0].source == "daily"
+    assert l7.cards[0].is_lower_bound is True
+    assert l7.cards[0].multi_source_not_summed is True
+    assert l7.cards[0].share is None
+    assert l7.cards[1].is_lower_bound is False
+    assert l7.cards[1].share is None
+
+    # Exact tie across normal + daily prefers normal while staying lower_bound.
+    act_tie = _activity_payload(
+        activity=[
+            {
+                "namespace": "online",
+                "id": 811,
+                "source": "daily",
+                "slot": 2001,
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 500, "flags": []}],
+                "flags": [],
+            },
+            {
+                "namespace": "online",
+                "id": 811,
+                "source": "normal",
+                "stars": 10,
+                "length": 3,
+                "attempts": [{"device": "d1", "insideDelta": 500, "flags": []}],
+                "flags": [],
+            },
+        ],
+        attempt_coverage={
+            "candidateKeys": 2,
+            "comparableKeys": 2,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 1000,
+            "complete": True,
+        },
+    )
+    m_tie = pm.build_profile_model(_make_account([]), catalog, activity_view=act_tie)
+    assert len(m_tie.last_7_days.cards) == 1
+    assert m_tie.last_7_days.cards[0].source == "normal"
+    assert m_tie.last_7_days.cards[0].is_lower_bound is True
+    assert m_tie.last_7_days.share_available is False
+
+
+def test_7d_a3_partial_coverage_never_loosens_share_filter():
+    # A3 repro: 30 levels x 100 attempts + 1 missing_attempts row must still
+    # produce 0 cards, and lower-bound rows below 20% of subtotal are rejected.
+    dispersed_items = [
+        {
+            "namespace": "online",
+            "id": 8200 + i,
+            "source": "normal",
+            "stars": 10,
+            "length": 3,
+            "attempts": [{"device": "d1", "insideDelta": 100, "flags": []}],
+            "flags": [],
+        }
+        for i in range(30)
+    ]
+    dispersed_items.append(
+        {
+            "namespace": "online",
+            "id": 8299,
+            "source": "normal",
+            "stars": 10,
+            "length": 3,
+            "attempts": [],
+            "flags": ["missing_attempts"],
+        }
+    )
+    dispersed_items.append(
+        {
+            "namespace": "online",
+            "id": 8298,
+            "source": "normal",
+            "stars": 10,
+            "length": 3,
+            "attempts": [{"device": "d1", "insideDelta": 150, "flags": ["straddles_start"]}],
+            "flags": [],
+        }
+    )
+    act = _activity_payload(
+        coverage_flags=["missing_base"],
+        activity=dispersed_items,
+        attempt_coverage={
+            "candidateKeys": 32,
+            "comparableKeys": 31,
+            "unknownKeys": 1,
+            "overlapKeys": 0,
+            "comparableSubtotal": 3150,
+            "complete": False,
+        },
+    )
+    model = pm.build_profile_model(_make_account([]), pm.CatalogSnapshot(), activity_view=act)
+    assert model.last_7_days.visible is False
+    assert model.last_7_days.status == "insufficient_evidence"
+    assert model.last_7_days.below_threshold_levels == 31
+
+
+def test_7d_a4_four_state_coverage_and_no_disk_sample():
+    account, catalog = _make_bulk_demons(5, 0)
+
+    # 8d reached + no_disk_sample + empty wins -> insufficient_evidence (not confirmed_zero).
+    act_no_disk = _activity_payload(
+        coverage_flags=["no_disk_sample"],
+        wins=[],
+        activity=[],
+        attempt_coverage={
+            "candidateKeys": 0,
+            "comparableKeys": 0,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 0,
+            "complete": False,
+        },
+    )
+    m_no_disk = pm.build_profile_model(account, catalog, activity_view=act_no_disk)
+    assert m_no_disk.history_gate.eligible is True
+    assert m_no_disk.demon_split.delta_visible is False
+    assert m_no_disk.demon_split.delta_status == "insufficient_evidence"
+    assert m_no_disk.demon_split.delta_reason == "no_disk_sample"
+    assert m_no_disk.non_demon_split.delta_status == "insufficient_evidence"
+    assert m_no_disk.last_7_days.status == "insufficient_evidence"
+
+    # 8d reached + no_disk_sample + 1 strict play_report win -> partial_confirmed & visible.
+    act_partial_win = _activity_payload(
+        coverage_flags=["no_disk_sample"],
+        wins=[
+            {
+                "namespace": "online",
+                "id": 100001,
+                "source": "normal",
+                "evidence": "play_report",
+                "stars": 10,
+                "length": 3,
+            }
+        ],
+    )
+    m_partial_win = pm.build_profile_model(account, catalog, activity_view=act_partial_win)
+    assert m_partial_win.demon_split.delta_visible is True
+    assert m_partial_win.demon_split.delta_status == "partial_confirmed"
+    assert m_partial_win.demon_split.delta_reason == "no_disk_sample"
+    assert m_partial_win.non_demon_split.delta_status == "insufficient_evidence"
+
+    # 8d reached + clean coverage + only snapshot_only win -> insufficient_evidence.
+    act_non_strict = _activity_payload(
+        wins=[
+            {
+                "namespace": "online",
+                "id": 100001,
+                "source": "normal",
+                "evidence": "snapshot_only",
+                "stars": 10,
+                "length": 3,
+            }
+        ],
+    )
+    m_non_strict = pm.build_profile_model(account, catalog, activity_view=act_non_strict)
+    assert m_non_strict.demon_split.delta_visible is False
+    assert m_non_strict.demon_split.delta_status == "insufficient_evidence"
+    assert m_non_strict.demon_split.delta_reason == "non_strict_wins_only"
+
+    # 8d reached + clean coverage + 0 wins + complete empty attempts -> confirmed_zero / confirmed_empty.
+    act_clean_zero = _activity_payload(
+        wins=[],
+        activity=[],
+        attempt_coverage={
+            "candidateKeys": 0,
+            "comparableKeys": 0,
+            "unknownKeys": 0,
+            "overlapKeys": 0,
+            "comparableSubtotal": 0,
+            "complete": True,
+        },
+    )
+    m_clean = pm.build_profile_model(account, catalog, activity_view=act_clean_zero)
+    assert m_clean.demon_split.delta_status == "confirmed_zero"
+    assert m_clean.non_demon_split.delta_status == "confirmed_zero"
+    assert m_clean.last_7_days.status == "confirmed_empty"
+
+
+def test_7d_a5_plat_pb_bar_only_for_non_zero_non_hundred():
+    # A5: Plat hides PB bar for None/0/100 (100 reverts to original cleared semantics)
+    # and renders PB bar for 1..99 (e.g. autoscrollers); Classic stays unchanged.
+    levels = [
+        _make_level(851, completed=False, stars=10, length=5, normal_percent=0),
+        _make_level(852, completed=False, stars=10, length=5, normal_percent=67),
+        _make_level(853, completed=True, stars=10, length=5, normal_percent=100),
+        _make_level(854, completed=True, stars=10, length=3, normal_percent=100),
+    ]
+    catalog = pm.CatalogSnapshot(
+        gddl={
+            851: pm.GddlEntry(851, "PlatZero", "Extreme", None),
+            852: pm.GddlEntry(852, "PlatAutoscroller", "Extreme", None),
+            853: pm.GddlEntry(853, "PlatCleared", "Extreme", None),
+            854: pm.GddlEntry(854, "ClassicCleared", "Extreme", 25.0),
+        }
+    )
+
+    def _run_pair(lid_a: int, lid_b: int, pb_a: int, pb_b: int, len_a: int, len_b: int):
+        act = _activity_payload(
+            activity=[
+                {
+                    "namespace": "online",
+                    "id": lid_a,
+                    "source": "normal",
+                    "stars": 10,
+                    "length": len_a,
+                    "normal": {"before": 0, "best": pb_a, "raised": pb_a > 0},
+                    "attempts": [{"device": "d1", "insideDelta": 400, "flags": []}],
+                    "flags": [],
+                },
+                {
+                    "namespace": "online",
+                    "id": lid_b,
+                    "source": "normal",
+                    "stars": 10,
+                    "length": len_b,
+                    "normal": {"before": 0, "best": pb_b, "raised": pb_b > 0},
+                    "attempts": [{"device": "d1", "insideDelta": 300, "flags": []}],
+                    "flags": [],
+                },
+            ],
+            attempt_coverage={
+                "candidateKeys": 2,
+                "comparableKeys": 2,
+                "unknownKeys": 0,
+                "overlapKeys": 0,
+                "comparableSubtotal": 700,
+                "complete": True,
+            },
+        )
+        return pm.build_profile_model(_make_account(levels), catalog, activity_view=act).last_7_days.cards
+
+    c_zero, c_mid = _run_pair(851, 852, 0, 67, 5, 5)
+    assert c_zero.level_id == 851 and c_zero.normal_pb == 0 and c_zero.show_pb_bar is False
+    assert c_mid.level_id == 852 and c_mid.normal_pb == 67 and c_mid.show_pb_bar is True
+
+    c_plat_100, c_classic_100 = _run_pair(853, 854, 100, 100, 5, 3)
+    assert c_plat_100.level_id == 853 and c_plat_100.normal_pb == 100 and c_plat_100.show_pb_bar is False
+    assert c_classic_100.level_id == 854 and c_classic_100.normal_pb == 100 and c_classic_100.show_pb_bar is True
 
 
 # ---------------------------------------------------------------------------
@@ -1263,7 +2022,11 @@ def test_plat_two_player_uses_manual_allowlist():
         plat_two_player_ids=frozenset({30}),
     )
     model = pm.build_profile_model(_make_account(levels), catalog)
-    assert [e.level_id for e in model.top.plat.entries] == [31, 32]
+    # 30 (default Duo without Duo data) enters the unordered tail without borrowing Solo rank.
+    assert [e.level_id for e in model.top.plat.entries] == [31, 32, 30]
+    assert model.top.plat.entries[2].rank_source == "two_player_unranked"
+    assert model.top.plat.entries[2].rank_display == "2P"
+    assert model.top.plat.entries[2].rank_value is None
     assert model.top.plat.unranked_demon_count == 1
 
     pinned_31 = pm.build_profile_model(

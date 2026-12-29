@@ -2114,6 +2114,7 @@ def plat_globals(monkeypatch: pytest.MonkeyPatch) -> None:
         "platdata_derived_entries",
         "platdata_by_id",
         "platdata_by_name",
+        "platdata_challenges_by_id",
     ):
         monkeypatch.setattr(platapi, name, getattr(platapi, name))
 
@@ -2304,6 +2305,7 @@ class TestPlatData:
         assert [e.id for e in data.derived_entries] == ["2"]
         assert set(data.by_id) == {"1"}
         assert data.getlevelbyid("2") is None
+        assert [e.name for e in data.getchallengesbyid("2")] == ["Derived"]
         assert data.getlevelbyname("derived").id == "2"
 
     def test_duplicate_id_or_name_first_wins(
@@ -2419,6 +2421,8 @@ class TestPlatapiFacade:
         )
         assert platapi.platdata_by_id is platapi.platdata.by_id
         assert platapi.platdata_by_name is platapi.platdata.by_name
+        assert platapi.platdata_challenges_by_id is platapi.platdata.challenges_by_id
+        assert [e.name for e in Platapi.getchallengesbyid("2")] == ["Main II"]
 
     def test_facade_lookups(
         self,

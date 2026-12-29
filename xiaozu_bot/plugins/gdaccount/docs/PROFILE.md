@@ -17,7 +17,7 @@
 - 综合档宏观累计取逐项最大值，单设备只切统计和外观。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
 - 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。[save.py](../services/save.py) 导入时读取这两项。早期三份试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
 - 2P 与手选规则已由 [配置说明](PROFILE_SETTINGS.md) 更新，默认 Duo，可声明 Solo。
-- 有候选时模式占比达到 20% 或可靠全集完成率达到 50% 可展开，手选保留该侧，合计不足五张用紧凑布局。排名规则见模型的 `rank_classic_candidates`、`rank_plat_candidates`，Plat 混榜和并列仍属暂行口径。
+- 有候选时模式占比达到 20% 或可靠全集完成率达到 50% 可展开，手选保留该侧，合计不足五张用紧凑布局。Classic 排名见 `rank_classic_candidates`；Plat 排名见 [plat_ranking.py](../models/plat_ranking.py) 与 `rank_plat_candidates`：每个有效通关的 Rated Plat Demon 均进入候选池，全目录按 AREPL MainList 内部顺序桶插入 Pemonlist 独有项，两榜均无名次时按加权单调回归映射的真实普通 Platinfo Tier（含缺档线性插值与超 13 档外推）或官方 Demon 难度参考档（Easy=1、Medium=2、Hard=3、Insane=4.5、Extreme=Tier 6 最靠后样本门槛，对外只展示真实来源或官方难度，绝不伪造排名/Tier）统一排序；Duo 2P 缺双人数据与未知官方难度入未定序尾部，不借单人排名。目录层由 [platbatch.py](../../gdlevelsearch/updater/jobs/platbatch.py) 隔离挑战/变体词条并保留无 Tier 的普通 Pemonlist 条目。
 
 ## Collection 与 71681909
 
@@ -38,17 +38,17 @@
 - 同档新增设备、切换综合模式或重绑不重置资格，各设备单独建立 Attempts 基线。只比较同设备、同来源的有效磁盘快照，使用 `insideDelta`。明细保留 14 天、观测头 30 天。不要靠查图频率或 changes 重建历史。首次观测时间不代表真实游玩日期。
 - 当前新增严格采用 `play_report`，不混入 `snapshot_only` 或 `corroborated`。非魔增量合计超过 25 才展开。攻坚暂定每关至少 100 次且占比至少 20%，最多两张，没破 PB 也能出现。重叠、回档、断点或仅内存快照时要保守处理。阈值还缺真实样本校准。
 
-### 开启前须处理的复现案例
+### A1–A5 口径定案（2026-12-29，已落入 `profile_activity.py` / `profile_model.py`）
 
-| 项目 | 观察结果 | 后续验收重点 |
+| 项目 | 复现现象 | 已定口径与实现 |
 |---|---|---|
-| A1 排除记录 | 跨仓临时库复现。排除后通关增量消失，250 Att 攻坚卡仍在 | 在 compute_focus 核对 excluded，明确候选与占比分母如何同步过滤 |
-| A2 多来源 | 跨仓临时库复现。唯一原关 Normal 250、Daily 1,000，分子只取 250，分母却取 1,250，显示 20% | 不确定是否重复时不盲加。保留可靠单来源事实，无法对齐口径时关闭精确占比 |
-| A3 部分覆盖 | 合成复现。30 关各 100 次原本不展示，多出一条 missing_attempts 后出现两张卡 | 不因资料减少而放宽成仅看 100 次。完整单关可用已确认总量排除必不达标者，只有下界的单关需单独定规则 |
-| A4 缺采样 | 跨仓临时库复现。满八天但 no_disk_sample 时返回 confirmed_zero | 区分未满八天、证据不足、部分已确认和确认零新增；缺证据不冒充零 |
-| A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案只要求缺有效 PB 时隐藏 | 产品口径待定，暂保留隐藏 |
+| A1 排除记录 | 排除后通关增量消失，250 Att 攻坚卡仍在 | 排除仅撤通关资格，保留真实攻坚卡与全量分母 `comparableSubtotal`；同步修复攻坚卡 PB 取值，改读修正后的有效 PB（排除原值 100 无修正时隐藏 PB 条，下调后显示修正值，不再穿透原始 `activity.normal.best`） |
+| A2 多来源 | 唯一原关 Normal 250、Daily 1,000，分子只取 250，分母取 1,250，显示 20% | 不盲加；同原关多来源取最大可靠单来源并标为 `≥` 下界（同值优先 `normal`），不再丢弃无 `normal` 的多来源关；遇多来源整组关闭精确占比输出（`share_available=False`，图上本来只画 Att 不画 `%`） |
+| A3 部分覆盖 | 30 关各 100 次原本不展示，多出一条 `missing_attempts` 后冒出两张卡 | 无论完整或部分覆盖、精确或 `≥` 下界，统一按已证实增量执行 `>= 100 Att` 且 `>= 20% comparableSubtotal` 内部筛子；不因资料减少放宽门槛，下界单关不脑补未知增量 |
+| A4 缺采样 | 满八天但 `no_disk_sample` 时返回 `confirmed_zero` | 模型拆四态：`hidden_gate`、`insufficient_evidence`、`partial_confirmed`、`confirmed_zero`（与 `shown`）；缺采样或仅有非严格赢局时无新增记 `insufficient_evidence`，绝不冒充零；图上对 `insufficient_evidence` 静默，对 `partial_confirmed` 照常显示已证实的 `+N` |
+| A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案仅缺有效 PB 时隐藏 | 按百分比语义处理：仅当 `1 <= normal_pb <= 99`（如 autoscroller 等，待 Mod v1.0.1 采集非 0 非 100 进度）时与 Classic 一样画进度条；`None`、`0` 和 `100` 均隐藏进度条（`100` 退回原本 Plat 已通关语义） |
 
-**接手顺序**：先核实服务端实际版本、采样覆盖及缺口分布，再决定 A1–A5；不急于改 Mod。v7 部署前先在获授权的备份副本演练迁移与回退。v6 程序拒绝 v7 库，不可直接用旧库覆盖上线后的新写入。生产变更需另行确认范围。
+**后续上线顺序**：Bot 侧 A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。开启前须先核实线上服务端实际版本、v7 迁移覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）；v7 部署前先在获授权的备份副本演练迁移与回退（v6 程序拒绝 v7 库，不可直接用旧库覆盖上线后的新写入）。生产变更需另行确认范围。
 
 ## 保留的设计基线（自原方案迁移）
 
