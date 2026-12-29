@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-2026-12-29，Server v0.11.0 和 Mac 正式 Bot 已部署，Mod v1.0.0 已发布。Bot 本地提交 `a39742d`，未推送。生产机另有独立修改，维护时逐文件比对和备份，保留主题、渲染、环境配置及玩家档案。
+2026-12-29，Server v0.11.0 和 Mac 正式 Bot 已部署，Mod v1.0.0 已发布。Bot 本地最新提交已涵盖目录重构（`3e5c932`）、Activity A1–A5 与 Plat 统一排行重构（`efe3e6a`）及 `*gdprogress` 二合一（`97a87f3`），未推送远端。生产机另有独立修改，维护时逐文件比对和备份，保留主题、渲染、环境配置及玩家档案。
 
 静态主页与 `*gdprogress` 二合一（单关进度卡 + 7 日进度周报）已实现；主页七日活动默认开关仍暂缓，`k146` 自动归日因无法做到完全可靠无限期搁置。关卡 71681909 的历史评级差异及活动口径定案见[主页维护记录](PROFILE.md)。
 
@@ -24,7 +24,7 @@
 - 已修复 `.gitignore` 中 `models/` 误忽略 `gdaccount/models/__init__.py` 的问题（改为 `/models/`）。
 - 已更新 `tests/`、`scripts/audit_gd_history.py`、`gdlevelsearch/DOMAIN.md` 与本目录文档路径，并将 `GDPROFILE_HANDOFF.md` 旧注释引用改为 `docs/PROFILE.md`。
 - 已通过 174 项相关回归（含本地 Server 临时库）、241 项 `test_audit_scripts.py` + `test_gdlevelsearch_entry.py`、`ruff check .`、`audit_gd_history.py --help` 及离线 `~none` 插件加载校验（13 个 matcher）。
-- 待办：用本地 `.env` 测试号执行 `python bot.py` 验活；生产部署另行确认，先比对 Mac 独立修改，备份后按清单更新并清理旧顶层 `.py` 残留。
+- 2026-12-29 15:13 已完成本地 `.env` 验活与 Mac 生产部署（备份 `~/bot-backups/gdaccount-deploy-20261229-151256`）：完成目录重构并清理 15 个旧顶层 `.py` 与 3 份旧顶层文档；保留生产 `b50_render.py`（迁入 `render/b50_render.py`）、`profile_render.py`（`min_pill` + JPEG q=93）、`gdlevelsearch/render/` 自定义主题与线上 `xiaozubot_help/commands.py`（暂不在 `*help` 公开 `*gdprogress`）；4 份玩家 JSON 校验一致，`com.xiaozu.bot` 重启后 QQ 建连正常。下次 03:00 主更新或手动 `*gdsearch_update` 将用新版 `platbatch.py` 刷新生产 `plat_combined.json`。
 
 ## 2026-12-29 已部署增量
 

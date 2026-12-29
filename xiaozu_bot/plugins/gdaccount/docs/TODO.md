@@ -29,8 +29,9 @@
 
 ### 近期可执行（本地 / 发布）
 
-- [ ] **本地 `.env` 验活**：启动 `python bot.py` 实测目录重构 + A1–A5 + Plat 排行重构 + `*gdprogress` + `platbatch` 联调。
-- [ ] **生产机（Mac）部署同步**：先逐文件比对 Mac 独立修改与备份，按清单更新并清理旧顶层 `.py` 残留；重新运行一次 `platbatch` 刷新生产 `plat_combined.json` 并对照五档覆盖数与 4 关 Easy Demon 回归。
+- [x] **本地 `.env` 验活**：已通过 `python bot.py` 实测插件加载、调度与测试号 QQ 建连正常。
+- [x] **生产机（Mac）部署同步**：2026-12-29 15:13 已备份至 `~/bot-backups/gdaccount-deploy-20261229-151256` 并完成目录重构、A1–A5、Plat 排行重构、`platbatch` 与 `*gdprogress`（暂未加入线上 `*help`）部署，4 份玩家 JSON 一致、`com.xiaozu.bot` 重启正常。
+- [ ] **生产 `plat_combined.json` 刷新核对**：待下次 03:00 主更新或手动 `*gdsearch_update` 后，核对五档覆盖数与 4 关 Easy Demon 回归。
 
 ### 待外部条件 / 取证 / 跨仓定稿
 
