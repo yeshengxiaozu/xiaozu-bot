@@ -75,17 +75,21 @@ def select(completed, solo_levels=frozenset()):
 async def covers(entries):
     images = {}
 
-    async def fetch(level_id):
+    async def fetch(entry):
+        level_id = entry.level_id
         async with _THUMB_SLOTS:
             try:
-                images[level_id] = await thumbnail.fetch_thumbnail(level_id)
+                if getattr(entry, "namespace", None) == "official":
+                    images[("official", level_id)] = await thumbnail.fetch_main_level_thumbnail(level_id)
+                else:
+                    images[level_id] = await thumbnail.fetch_thumbnail(level_id)
             except Exception as exc:
                 logger.debug(f"[gdb50] cover {level_id}: {type(exc).__name__}")
 
     # Keep completed downloads when slow hosts exhaust the shared time budget.
     try:
         await asyncio.wait_for(
-            asyncio.gather(*(fetch(e.level_id) for e in entries)), 10
+            asyncio.gather(*(fetch(e) for e in entries)), 10
         )
     except asyncio.TimeoutError:
         pass

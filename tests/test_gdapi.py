@@ -2675,3 +2675,17 @@ class TestAredlPositionIndex:
 
         assert Aredl.getmaxposition() == 0
         assert Aredl.getlevelbyposition(1) is None
+
+
+
+@pytest.mark.parametrize(("num", "icon", "label"), [(10, 2, "easy"), (20, 3, "normal"), (0, 9, "insane")])
+def test_non_demon_face_independent_of_reward(num, icon, label):
+    from xiaozu_bot.plugins.gdlevelsearch.render.viewmodel import (
+        FetchedData,
+        _resolve_diff_and_fx,
+    )
+
+    level = make_level(stars=9, difficulty_numerator=num, difficulty_denominator=10,
+                       is_demon=False, demon_difficulty=3, length=3)
+    assert level.difficulty_label() == f"9⭐{label}"
+    assert _resolve_diff_and_fx(FetchedData(71681909, gdlevel=level))[0].name == f"diffIcon_{icon}.png"

@@ -923,7 +923,7 @@ async def generate(
                 for section in (model.top.classic, model.top.plat)
                 if section.visible
                 for entry in section.entries
-                if entry.namespace == "online"
+                if entry.namespace in ("online", "official")
             ]
             # Always fetch online user for non-guest profiles to populate header
             # extended fields (rank, followers, CP, mod level) alongside covers.

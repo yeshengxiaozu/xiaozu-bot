@@ -73,6 +73,8 @@ OFFICIAL_MAIN_LEVEL_NAMES: dict[int, str] = {
     21: "Fingerdash",
     22: "Dash",
 }
+# Main level rewards do not follow the online difficulty scale.
+_MAIN_FACES = (0, 2, 2, 3, 3, 4, 4, 6, 6, 6, 8, 8, 8, 8, 10, 8, 8, 6, 10, 6, 10, 8, 8)
 _OFFICIAL_TO_GDDL_ID: dict[int, int] = {
     official_num: gddl_id for gddl_id, official_num in read_model.OFFICIAL.items()
 }
@@ -585,6 +587,7 @@ class TopEntry:
     sort_basis: str = ""
     internal_position: float | None = None
     play_mode: str | None = None
+    face_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -612,6 +615,8 @@ class DisplayPreferences:
     plat_hardest: str | None = None
     classic_hardest_name: str | None = None
     plat_hardest_name: str | None = None
+    classic_hardest_face: int | None = None
+    plat_hardest_face: int | None = None
 
 
 @dataclass(frozen=True)
@@ -2236,6 +2241,17 @@ def build_profile_model(
             manual_ignored_reason = manual_ignored_reason or reason
             continue
         entry = _manual_hardest_entry(m_level, m_class, side, catalog)
+        face = getattr(prefs, f"{side}_hardest_face")
+        if m_level.namespace == "official":
+            face = _MAIN_FACES[m_level.level_id] if m_level.level_id < len(_MAIN_FACES) else 0
+            if face == 10 and entry.demon_difficulty:
+                face = None
+        elif m_class.category == "demon":
+            if entry.demon_difficulty or face is None or face < 10:
+                face = None
+        elif face is None:
+            face = m_level.stars if m_level.stars in _STARS_TO_NON_DEMON else 0
+        entry = replace(entry, face_index=face)
         saved_name = getattr(prefs, f"{side}_hardest_name")
         if saved_name and not m_level.level_name:
             entry = replace(entry, name=saved_name, display_name=saved_name, name_missing=False)

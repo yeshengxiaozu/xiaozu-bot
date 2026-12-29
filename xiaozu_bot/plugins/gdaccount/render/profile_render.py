@@ -211,7 +211,8 @@ def _header(canvas, draw, player, height):
 
 
 def _cover(canvas, images, entry, x, y, w, h, face_dy=None):
-    data = images.get(entry.level_id) if entry.namespace == "online" else None
+    key = ("official", entry.level_id) if entry.namespace == "official" else entry.level_id
+    data = images.get(key)
     thumb = None
     if data:
         try:
@@ -224,7 +225,10 @@ def _cover(canvas, images, entry, x, y, w, h, face_dy=None):
     if thumb is None:
         thumb = Image.new("RGB", (w, h), "#f2e9f3")
         size = round(h * 0.58)
-        _paste(thumb, _face(10 + DEMON_DIFFICULTY.get(entry.demon_difficulty, 0)),
+        face = entry.face_index
+        if face is None:
+            face = 10 + DEMON_DIFFICULTY.get(entry.demon_difficulty, 0)
+        _paste(thumb, _face(face),
                w // 2, h // 2 + ((15 if h > 100 else 0) if face_dy is None else face_dy), size, size)
     mask = Image.new("L", (w, h))
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 18, 255)

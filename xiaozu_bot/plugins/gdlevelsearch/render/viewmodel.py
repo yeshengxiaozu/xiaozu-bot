@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..api.difficulty import face_index
 from ..api.gddlapi import GDDLLevel, GDDLSearchEntry
 from ..api.platapi import Platapi
 from ..paths import RES_DIR
@@ -281,17 +282,7 @@ def _resolve_diff_and_fx(data: FetchedData) -> tuple[Path, Path | None]:
     diff_icon_path = RES_DIR / "diffIcon/diffIcon_0.png"
     try:
         if gdlevel is not None:
-            if getattr(gdlevel, "is_demon", False):
-                demon_index = getattr(gdlevel, "demon_difficulty", None)
-                if isinstance(demon_index, int) and 0 <= demon_index <= 6:
-                    # GD sends 0, 3..6; fold them onto the six demon faces.
-                    icon_index = "3001245"[demon_index]
-                    diff_icon_path = RES_DIR / f"diffIcon/diffIcon_1{icon_index}.png"
-                else:
-                    diff_icon_path = RES_DIR / "diffIcon/diffIcon_10.png"
-            else:
-                stars = max(0, min(9, int(getattr(gdlevel, "stars", 0) or 0)))
-                diff_icon_path = RES_DIR / f"diffIcon/diffIcon_{stars}.png"
+            diff_icon_path = RES_DIR / f"diffIcon/diffIcon_{face_index(gdlevel)}.png"
         elif gddl_meta is not None:
             demon_difficulty = DEMON_DIFFICULTY.get(
                 getattr(gddl_meta, "Difficulty", ""), 0

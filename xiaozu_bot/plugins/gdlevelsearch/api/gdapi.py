@@ -35,6 +35,7 @@ from .boomlings import (
     search_levels_page,
     search_user,
 )
+from .difficulty import FACE_NAMES, face_index
 
 DEMON_STARS = 10
 LENGTH_PLAT = 5
@@ -248,18 +249,13 @@ class GDLevel:
         sign = "🌙" if self.is_plat() else "⭐"
 
         if stars < DEMON_STARS:
-            return [
-                "Unrated",
-                f"1{sign}auto",
-                f"2{sign}easy",
-                f"3{sign}normal",
-                f"4{sign}hard",
-                f"5{sign}hard",
-                f"6{sign}harder",
-                f"7{sign}harder",
-                f"8{sign}insane",
-                f"9{sign}insane",
-            ][stars]
+            if stars == 0:
+                return "Unrated"
+            # Preserve the legacy negative-index fallback for malformed rewards.
+            reward = stars if stars > 0 else range(10)[stars]
+            index = face_index(self)
+            label = FACE_NAMES[index if 1 <= index <= 9 else reward]
+            return f"{reward}{sign}{label}"
         if self.demon_difficulty is not None:
             return (
                 f"{['Hard', 'Unknown', 'Unknown', 'Easy', 'Medium', 'Insane', 'Extreme'][self.demon_difficulty]} "

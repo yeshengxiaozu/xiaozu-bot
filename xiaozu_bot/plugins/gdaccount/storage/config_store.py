@@ -56,6 +56,10 @@ def profile_key(owner: str, profile_id: str | None) -> str:
     return f"local:{owner}"
 
 
+def _saved_face(value: object) -> int | None:
+    return value if type(value) is int and 1 <= value <= 15 else None
+
+
 def _saved_name(value: object) -> str | None:
     return value.strip() or None if isinstance(value, str) else None
 
@@ -80,17 +84,21 @@ def _entry_to_prefs(entry: object) -> profile_model.DisplayPreferences:
         classic_hardest=classic,
         plat_hardest=plat,
         classic_hardest_name=_saved_name(entry.get("classic_hardest_name")) if classic else None,
+        classic_hardest_face=_saved_face(entry.get("classic_hardest_face")) if classic else None,
         plat_hardest_name=_saved_name(entry.get("plat_hardest_name")) if plat else None,
+        plat_hardest_face=_saved_face(entry.get("plat_hardest_face")) if plat else None,
     )
 
 
-def _prefs_to_entry(prefs: profile_model.DisplayPreferences) -> dict[str, str | None]:
+def _prefs_to_entry(prefs: profile_model.DisplayPreferences) -> dict[str, str | int | None]:
     return {
         "mode": prefs.mode,
         "classic_hardest": prefs.classic_hardest,
         "plat_hardest": prefs.plat_hardest,
         "classic_hardest_name": prefs.classic_hardest_name,
+        "classic_hardest_face": prefs.classic_hardest_face,
         "plat_hardest_name": prefs.plat_hardest_name,
+        "plat_hardest_face": prefs.plat_hardest_face,
     }
 
 
@@ -135,7 +143,8 @@ class PreferenceStore:
             return updated
 
     def set_hardest(
-        self, key: str, side: str, original_key: str | None, name: str | None = None
+        self, key: str, side: str, original_key: str | None, name: str | None = None,
+        face: int | None = None,
     ) -> profile_model.DisplayPreferences:
         if side not in ("classic", "plat"):
             raise ValueError(f"Unsupported mode side: {side}")
@@ -148,7 +157,10 @@ class PreferenceStore:
             field = f"{side}_hardest"
             if original_key and not name and getattr(current, field) == original_key:
                 name = getattr(current, field + "_name")
+            if original_key and face is None and getattr(current, field) == original_key:
+                face = getattr(current, field + "_face")
             updated = replace(current, **{
+                field + "_face": _saved_face(face) if original_key else None,
                 field: original_key,
                 field + "_name": _saved_name(name) if original_key else None,
             })
@@ -201,7 +213,9 @@ class PreferenceStore:
                 classic_hardest=classic,
                 plat_hardest=plat,
                 classic_hardest_name=current.classic_hardest_name if classic else None,
+                classic_hardest_face=current.classic_hardest_face if classic else None,
                 plat_hardest_name=current.plat_hardest_name if plat else None,
+                plat_hardest_face=current.plat_hardest_face if plat else None,
             )
             try:
                 self._write(key, updated)

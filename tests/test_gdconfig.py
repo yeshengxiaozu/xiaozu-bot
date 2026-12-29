@@ -600,7 +600,7 @@ async def test_acceptance_6_gdconfig_commands_direct_and_picker_flows(monkeypatc
     assert "当前仅展示 Plat" in direct
 
     # Direct by ID.
-    monkeypatch.setattr(config_command, "_online_metadata", lambda _: (None, None))
+    monkeypatch.setattr(config_command, "_online_metadata", lambda _: (None, None, None))
     by_id = await config_command.handle_command(skey, owner, "hardest 201")
     assert "已设置 Plat Hardest：Coaster Mountain (201)" in by_id
 
@@ -1111,7 +1111,8 @@ def test_pin_online_metadata_roundtrip(monkeypatch, tmp_path, length, side):
         calls.append(query)
         return SimpleNamespace(levels=[
             SimpleNamespace(level_id=999, level_name="Wrong", length=1),
-            SimpleNamespace(level_id=777, level_name="Into the Night", length=length),
+            SimpleNamespace(level_id=777, level_name="Into the Night", length=length,
+                            difficulty_numerator=30, difficulty_denominator=10),
         ])
 
     monkeypatch.setattr(boomlings, "search_levels_page", lookup)
@@ -1132,6 +1133,7 @@ def test_pin_online_metadata_roundtrip(monkeypatch, tmp_path, length, side):
     entry = getattr(model.top, side).hardest
     assert entry.display_name == "Into the Night" and not entry.name_missing
     assert entry.mode == side and entry.is_manual
+    assert entry.face_index == 4
     assert model.demon_split == pm.build_profile_model(account, catalog).demon_split
     assert calls == ["777"]
     store.clear_hardest_if_matches("k", [(side, "online:777")])
@@ -1147,7 +1149,7 @@ def test_pin_backfill_deduplicates_and_preserves_edits(monkeypatch):
     def lookup(level_id):
         calls.append(level_id)
         store.set_hardest("c", "classic", "online:7", "New")
-        return "The Nightmare", "classic"
+        return "The Nightmare", "classic", 11
 
     monkeypatch.setattr(config_command, "_online_metadata", lookup)
     monkeypatch.setattr(pm, "load_local_catalog", lambda **_: pm.CatalogSnapshot())
@@ -1223,7 +1225,7 @@ def test_profile_name_picker(monkeypatch):
     monkeypatch.setattr(pm, "load_local_catalog", lambda **_: catalog)
     monkeypatch.setattr(config_command, "_selection_unchanged", lambda *_: True)
     monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
-    monkeypatch.setattr(config_command, "_online_metadata", lambda i: (calls.append(i), "plat"))
+    monkeypatch.setattr(config_command, "_online_metadata", lambda i: (calls.append(i), "plat", None))
     bundle = SimpleNamespace(account=account)
     monkeypatch.setattr(config_command, "_load_active_bundle", lambda _: (None, "k", 0, bundle))
     kind, (_, _, _, items, total) = config_command._prepare_hardest_sync("u", "Same Name")

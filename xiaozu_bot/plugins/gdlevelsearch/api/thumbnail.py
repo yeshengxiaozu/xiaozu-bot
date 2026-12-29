@@ -229,7 +229,17 @@ async def fetch_thumbnail(level_id: int | str) -> bytes | None:
         logger.info(f"[thumbnail] official level, no thumbnail: {numeric}")
         return None
 
-    thumbnail_id = _thumbnail_id_for(numeric)
+    return await _fetch_by_id(_thumbnail_id_for(numeric))
+
+
+async def fetch_main_level_thumbnail(number: int) -> bytes | None:
+    """Main level numbers already match the thumbnail service, unlike GDDL slots."""
+    if type(number) is not int or not 1 <= number <= 22:
+        return None
+    return await _fetch_by_id(str(number))
+
+
+async def _fetch_by_id(thumbnail_id: str) -> bytes | None:
     # Thumbnails are effectively immutable: once a level has one it does not
     # change, so a cached copy is served without touching the network. This
     # also makes repeat searches independent of the egress node.

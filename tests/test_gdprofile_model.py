@@ -3075,3 +3075,22 @@ def test_imported_plat_demons_without_lengths():
     assert pm._infer_mode_without_length(138530778, pm.CatalogSnapshot(gddl=catalog.gddl)) == (
         "unknown", "unknown"
     )
+
+
+@pytest.mark.asyncio
+async def test_main_level_cover_is_not_gddl_slot(monkeypatch):
+    from xiaozu_bot.plugins.gdaccount.commands import b50
+    from xiaozu_bot.plugins.gdlevelsearch.api import thumbnail
+
+    async def fetch(key):
+        return key.encode()
+
+    monkeypatch.setattr(thumbnail, "_fetch_by_id", fetch)
+    account = _make_account([_make_level(1, namespace="official", stars=1)])
+    model = pm.build_profile_model(
+        account, pm.CatalogSnapshot(), preferences=pm.DisplayPreferences(classic_hardest="official:1")
+    )
+    entry = model.top.classic.hardest
+    assert entry.face_index == 2
+    images = await b50.covers([entry, SimpleNamespace(namespace="online", level_id=1)])
+    assert images == {("official", 1): b"1", 1: b"14"}

@@ -60,6 +60,7 @@ class HardestCandidate:
     author: str | None = None
     by_id: bool = False
     alias: str | None = None
+    face_index: int | None = None
 
     def names(self):
         return (value.casefold() for value in (self.name, self.alias) if value)
@@ -284,8 +285,9 @@ def _reset_hardest_sync(owner: str, side: str) -> str:
     return f"已恢复 {_MODE_LABELS[side]} Hardest 为自动选择。发送 *gdprofile 查看效果。{undo}"
 
 
-def _online_metadata(level_id: int) -> tuple[str | None, str | None]:
+def _online_metadata(level_id: int) -> tuple[str | None, str | None, int | None]:
     from ...gdlevelsearch.api import boomlings
+    from ...gdlevelsearch.api.difficulty import face_index
 
     try:
         page = boomlings.search_levels_page(str(level_id), raise_on_request_error=True)
@@ -297,10 +299,10 @@ def _online_metadata(level_id: int) -> tuple[str | None, str | None]:
             if type(length) is int and 0 <= length <= 5:
                 mode = "plat" if length == 5 else "classic"
             name = level.level_name
-            return (name.strip() or None if isinstance(name, str) else None), mode
+            return (name.strip() or None if isinstance(name, str) else None), mode, face_index(level) or None
     except Exception as exc:
         logger.warning(f"[gdconfig] Hardest {level_id}: {type(exc).__name__}")
-    return None, None
+    return None, None, None
 
 
 def backfill_hardest_names() -> int:
@@ -314,7 +316,7 @@ def backfill_hardest_names() -> int:
     for key, side, pin in pending:
         namespace, level_id = profile_model.parse_original_key(pin)
         if pin not in cache:
-            name, mode = _online_metadata(level_id) if namespace == "online" else (None, "classic")
+            name, mode, _ = _online_metadata(level_id) if namespace == "online" else (None, "classic", None)
             cache[pin] = (name or catalog.lookup_name(namespace, level_id), mode)
         name, mode = cache[pin]
         if name and mode in (None, side):
@@ -325,7 +327,7 @@ def backfill_hardest_names() -> int:
 def _resolve_pin(chosen: HardestCandidate) -> HardestCandidate | None:
     if chosen.namespace != "online":
         return chosen
-    name, mode = _online_metadata(chosen.level_id)
+    name, mode, face = _online_metadata(chosen.level_id)
     if not chosen.by_id and chosen.name:
         name = chosen.name
     if mode and chosen.mode not in ("unknown", mode):
@@ -333,15 +335,15 @@ def _resolve_pin(chosen: HardestCandidate) -> HardestCandidate | None:
     if not mode and chosen.mode == "unknown":
         return None
     return replace(
-        chosen, mode=mode or chosen.mode, name=name or chosen.name,
+        chosen, mode=mode or chosen.mode, name=name or chosen.name, face_index=face,
         display_name=name or chosen.display_name,
     )
 
 
-def _update_pin(pref_key, side, key, name=None):
+def _update_pin(pref_key, side, key, name=None, face=None):
     with config_store.prefs_store.lock:
         previous = getattr(config_store.prefs_store.get(pref_key), f"{side}_hardest")
-        prefs = config_store.prefs_store.set_hardest(pref_key, side, key, name)
+        prefs = config_store.prefs_store.set_hardest(pref_key, side, key, name, face)
     target = previous or f"{side} auto"
     return prefs, _undo([f"hardest {target}"]) if previous != key else ""
 
@@ -504,7 +506,7 @@ def _prepare_hardest_sync(owner: str, query: str):
                 return "message", "无法确认该关卡的模式或与档案冲突，原设置未变更。"
         if not _selection_unchanged(owner, profile_id, version):
             return "message", "当前档案已切换，原设置未变更，请重试。"
-        prefs, undo = _update_pin(pref_key, chosen.mode, chosen.original_key, chosen.name)
+        prefs, undo = _update_pin(pref_key, chosen.mode, chosen.original_key, chosen.name, chosen.face_index)
         return "message", _format_hardest_saved(chosen, prefs) + undo
     total = len(matches)
     shown = _attach_authors(matches[:MAX_CANDIDATES])
@@ -570,7 +572,7 @@ def _confirm_hardest_sync(
         session.owner, session.profile_id, session.selection_version
     ):
         return "当前档案已切换，本次选择已失效，原设置未变更。"
-    prefs, undo = _update_pin(session.pref_key, chosen.mode, chosen.original_key, chosen.name)
+    prefs, undo = _update_pin(session.pref_key, chosen.mode, chosen.original_key, chosen.name, chosen.face_index)
     return _format_hardest_saved(chosen, prefs) + undo
 
 
