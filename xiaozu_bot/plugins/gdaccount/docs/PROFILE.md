@@ -14,7 +14,10 @@
 ### 容易误改的口径
 
 - **外观优先使用档案数据**。此前误将 Mod/Server 协议键 `color`/`color3` 当成 `color1`/`glowColor` 读取，导致主色静默回退为 `0`（荧光绿）、辉光色丢失。现已通过 `read_model.normalize_icons` 统一兼容两套键名（经 `yeshengxiaozu` 实档验证 9 形态像素一致，主色 `#ff7d7d` 粉色、辉光 `#fdd4ce`），不再强制覆盖完整存档外观；仅在档案外观缺失或不完整时回退到 GD 公开资料（游客、查不到、错配或超时仍隐藏载具行）。昵称、统计和通关仍读选中档案。
-- 综合档宏观累计取逐项最大值，单设备切换统计、外观和该设备的关卡名，仍沿用档案的通关判定。有效通关按 `(namespace, 原关 ID)` 去重并应用排除；普通、Daily、Weekly、Event、Gauntlet 同原关不重复加进 All。账号 Demon 总数与去重分档总数可以不同。官方关、Unrated、未知和冲突分别处理。
+- 综合档宏观累计取逐项最大值，单设备切换统计、外观和该设备的关卡名，仍沿用档案的通关判定。Top、Collection 和 GDDL Tier Split 按 `(namespace, 原关 ID)` 去重并应用排除，保留仅通过特殊入口完成的原关。Collection 的完整度也按这批原关计算。
+- Demon Split 优先复用主页已有的在线查询。账号 ID 一致（档案无 ID 时核对昵称）、Demon 总数一致、没有排除项且字段 55 有效时，采用公开五档及 Weekly、Gauntlet。字段合计可能低于账号总数，不以 Tier 或收藏数作为下限。在线五档与本地不同则隐藏本地分档增量。
+- 本地五档只统计已通关的普通入口，另将已通关的 Clubstep、Theory of Everything 2、Deadlocked 各计入 Classic Easy 一次。Weekly 按期、Gauntlet 按入口单列，Daily 和 Event 不强行补入五档。特殊入口在公开资料中的归类并非所有档案都能由存档复现。近期官方评级和存档可补 GDDL 缺失的难度，不推算 Tier。
+- Demon Split 右上角按 Weekly、Gauntlet、Event、Daily 排列。Event 和 Daily 只显示存档中确认通关的 Demon 期数，零次隐藏，尚有未解析期数时用 `+` 标注已确认下限。非魔 Daily 按期排除已确认的 Daily Demon，不从公开字段 56 重复扣减。
 - 模式优先用 GD length，5 为 Plat。Mod 的 `k23` 是关卡长度分类，`k26` 是星月数。[save.py](../services/save.py) 导入时读取这两项。早期三份试绘样本均缺逐关星月，非魔分档收起。缺值不可当零；本地导入不生成七日历史。
 - 缺少 length 时，除 AREPL、Platinfo 外，也按 Boomlings 全量 Rated Plat Demon 索引确认平台关和 Demon 资格。与 AREDL 冲突时保留未知模式，GDDL rating 为空本身不能证明是平台关。普通平台关优先采用官方子难度，缺少社区名次和真实 Tier 时沿用官方难度估位。Top、Demon Split、活动和进度卡共用分类，2P 仍按声明区分。
 - 2P 与手选规则已由 [配置说明](PROFILE_SETTINGS.md) 更新，默认 Duo，可声明 Solo。
@@ -27,7 +30,7 @@
 - 2026-12-27 首轮实测 Classic 10,296、Plat 1,018。只核对首页与分页总数，没有逐关遍历。不要写死这些数字。
 - 单档按未舍入比例达到 30% 才展示。缺分母或分子明显不完整时隐藏相应比例。**若有效分子超过有效分母，展示分母取二者较大值**。例，Plat Easy 的 279/278 显示 279/279、100%，上游仍保留 278。排查请查原始快照，不能从图上 100% 反推真实全集。
 - [近期评级方案](NEW_RATE.md) 中的 A1–A5 已接入。官方关封面直接用主线编号，缺图回退主线难度脸。在线手选会同时保存可用的难度脸，旧偏好缺字段时按可用数据回退。
-- Luster、Smetana 已按当前 9⭐ 和实际难度脸修正。至少一个已通关入口保留 10⭐ 时，按历史 Demon 档位仅计一次，个人 Collection 和模式分母同步加一。没有历史证据时用当前评级。普通换档不补额。在线字段 55 没有逐关明细，仍使用原来的显示保护，不能据此断言 Luster 导致过超额。
+- Luster、Smetana 已按当前 9⭐ 和实际难度脸修正。至少一个已通关入口保留 10⭐ 时，按历史 Demon 档位仅计一次，个人 Collection 和模式分母同步加一。没有历史证据时用当前评级。普通换档不补额。在线字段 55 没有逐关明细，不能据此断言 Luster 导致过超额。
 
 ## Activity 暂缓启用
 

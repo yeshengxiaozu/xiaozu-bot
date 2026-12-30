@@ -8,6 +8,7 @@ from typing import Any
 
 from .profile_model import (
     _DEMON_DIFFICULTY_SET,
+    _MAIN_DEMON_IDS,
     DEMON_DIFFICULTIES,
     EXPECTED_ACTIVITY_WINDOW,
     NON_DEMON_BUCKETS,
@@ -19,6 +20,7 @@ from .profile_model import (
     NormalizedAccountInput,
     _extract_int_field,
     _non_negative_int,
+    _normal_clear,
     _positive_int,
     classify_level,
 )
@@ -314,13 +316,17 @@ def compute_wins(
             continue
         namespace = item.get("namespace")
         level_id = _positive_int(item.get("id"))
+        if namespace == "official" and level_id in _MAIN_DEMON_IDS:
+            key = f"official:{level_id}"
+            if key not in account.excluded and key not in seen_originals:
+                seen_originals.add(key)
+                demon_deltas["classic"]["Easy"] += 1
+            continue
         if namespace != "online" or level_id is None:
             continue
         original_key = f"online:{level_id}"
         if original_key in account.excluded or original_key in seen_originals:
             continue
-        seen_originals.add(original_key)
-
         classified = classified_levels.get(original_key)
         if classified is None:
             # Activity response can observe a clear right after query snapshot.
@@ -338,12 +344,18 @@ def compute_wins(
         if classified.mode not in ("classic", "plat"):
             continue
         if classified.category == "demon":
+            if item.get("source") not in (None, "normal"):
+                continue
+            level = account.levels.get(original_key)
+            if level and level.completed and not _normal_clear(level):
+                continue
             if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
                 demon_deltas[classified.mode][classified.demon_difficulty] += 1
             else:
                 demon_unclassified_deltas[classified.mode] += 1
         elif classified.category == "non_demon" and classified.non_demon_bucket:
             non_demon_deltas[classified.mode][classified.non_demon_bucket] += 1
+        seen_originals.add(original_key)
 
     return demon_deltas, demon_unclassified_deltas, non_demon_deltas, ignored_non_strict, None
 

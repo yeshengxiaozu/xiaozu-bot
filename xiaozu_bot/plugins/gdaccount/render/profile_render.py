@@ -436,17 +436,27 @@ def _activity(canvas, draw, cards, images, y):
                                        min(10, width // 2), fill)
 
 
-def _split(canvas, draw, section, y, demon, activity, legend):
-    _panel(draw, MARGIN, y, INNER, 300)
+def _split_hints(section, demon):
     entries = [section.weekly if demon else section.daily, section.gauntlet, section.event]
-    hints = [f"{e.key.title()}  {e.count}" for e in entries if e.visible]
+    if demon:
+        entries.append(section.daily)
+    hints = []
+    for entry in entries:
+        if entry.visible:
+            value = entry.count if entry.verifiable else f"{entry.resolved_count}+"
+            hints.append(f"{entry.key.title()}  {value}")
     if demon:
         pending = section.classic.unclassified + section.plat.unclassified
         if pending:
             hints.append(f"Unclassified  {pending}")
     elif not section.metadata_complete:
         hints.append("Partial")
-    _title(draw, y, "Demon Split" if demon else "Non-Demons", "     /     ".join(hints))
+    return "     /     ".join(hints)
+
+
+def _split(canvas, draw, section, y, demon, activity, legend):
+    _panel(draw, MARGIN, y, INNER, 300)
+    _title(draw, y, "Demon Split" if demon else "Non-Demons", _split_hints(section, demon))
     if activity and legend:
         _legend(draw, y)
     keys = DEMON_DIFFICULTIES if demon else NON_DEMON_BUCKETS

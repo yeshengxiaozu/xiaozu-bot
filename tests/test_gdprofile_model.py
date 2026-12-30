@@ -354,7 +354,8 @@ def test_deduplication_entry_counts_exclusions_and_official():
         }
     )
     model = pm.build_profile_model(account, catalog)
-    assert model.demon_split.classic.all == 1
+    assert model.demon_split.classic.all == 2
+    assert model.demon_split.classic.counts["Easy"] == 1
     assert model.demon_split.classic.counts["Medium"] == 1
     assert model.demon_split.weekly.verifiable and model.demon_split.weekly.count == 1
     assert model.demon_split.gauntlet.verifiable and model.demon_split.gauntlet.count == 1
@@ -2476,7 +2477,6 @@ def test_online_header_and_demon_split_fallbacks_preserve_collection(monkeypatch
     account.levels["online:99999"] = _make_level(99999, length=5)  # Unclassified demon
     model = pm.build_profile_model(account, catalog, denominators=SAMPLE_DENOMINATORS)
     original_collection = model.collection
-    assert command._needs_online_demon(model)
     patched = command._apply_online_demon(model.demon_split, online)
     assert patched.classic.counts == {
         "Easy": 10, "Medium": 20, "Hard": 30, "Insane": 40, "Extreme": 50,
@@ -2981,35 +2981,94 @@ async def test_forced_online_header_and_guarded_demon_split_override(monkeypatch
     assert (hdr.global_rank, hdr.followers, hdr.creator_points, hdr.mod_level) == (42, 1234, 9, 2)
     assert hdr.icons["color1"] == 19  # Complete save icons are preserved.
 
-    # Guarded Demon Split override rejects stale cloud save that would regress local total or GDDL Tier Split.
-    acc, cat = _make_bulk_demons(50, 10, plat_easy_count=10)
-    acc.levels["online:99998"] = _make_level(99998, stars=10, length=3)  # 1 unclassified Classic
-    model = pm.build_profile_model(acc, cat)
-    assert model.demon_split.classic.all == 51 and model.gddl_tier_split.tiered_total == 50
 
-    stale_user = SimpleNamespace(demons_breakdown=[10, 5, 5, 5, 5, 2, 2, 2, 2, 2, 1, 1])  # 30 Classic < 51
-    unchanged = command._apply_online_demon(
-        model.demon_split,
-        stale_user,
-        apply_classic=True,
-        apply_plat=False,
-        classic_floor=model.gddl_tier_split.tiered_total,
-        guard_regression=True,
-    )
-    assert unchanged is model.demon_split
+@pytest.mark.parametrize(("total", "raw"), [
+    (371, [171, 82, 64, 16, 4, 0, 0, 0, 0, 0, 19, 15]),
+    (336, [82, 20, 28, 8, 7, 79, 29, 19, 5, 1, 46, 6]),
+    (316, [220, 22, 17, 6, 13, 5, 2, 1, 1, 1, 14, 11]),
+])
+def test_archive_demon_split_matches_identity_and_total(total, raw):
+    from dataclasses import replace
 
-    # Fresh cloud save that meets floors updates ONLY the needed mode.
-    fresh_user = SimpleNamespace(demons_breakdown=[15, 15, 10, 10, 5, 99, 0, 0, 0, 0, 3, 4])  # 55 Classic >= 51
-    updated = command._apply_online_demon(
-        model.demon_split,
-        fresh_user,
-        apply_classic=True,
-        apply_plat=False,
-        classic_floor=model.gddl_tier_split.tiered_total,
-        guard_regression=True,
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
+
+    account, catalog = _make_bulk_demons(351, 0)
+    account = replace(account, account_id=42, stats={"demons": total})
+    model = pm.build_profile_model(account, catalog)
+    user = SimpleNamespace(account_id=42, demons_count=total, demons_breakdown=raw)
+    split = command._archive_demon_split(model, user)
+    assert split.classic.all == sum(raw[:5]) < model.gddl_tier_split.tiered_total
+    assert split.plat.all == sum(raw[5:10])
+    assert (split.weekly.count, split.gauntlet.count) == tuple(raw[10:])
+    assert command._archive_demon_split(replace(model, has_exclusions=True), user) is model.demon_split
+    for patch in (
+        {"account_id": 43}, {"demons_count": total - 1}, {"demons_count": total + 1},
+        {"demons_breakdown": [0] * 12}, {"demons_breakdown": [total] * 12},
+    ):
+        other = SimpleNamespace(**(vars(user) | patch))
+        assert command._archive_demon_split(model, other) is model.demon_split
+    named = replace(model, header=replace(model.header, account_id=None))
+    user.user_name = named.header.username.upper()
+    assert command._archive_demon_split(named, user).classic.all == sum(raw[:5])
+    user.user_name = "Different"
+    assert command._archive_demon_split(named, user) is named.demon_split
+
+
+def test_special_only_clears_and_main_demons_have_separate_counts():
+    from xiaozu_bot.plugins.gdlevelsearch.api.recent_demons import RecentDemon
+
+    levels = [_make_level(i, namespace="official") for i in (14, 18, 20, 21)]
+    levels += [_make_level(i, source_key=key) for i, key in enumerate(
+        ["weekly:100001", "gauntlet", "event:200001", "daily:1"], 100)]
+    levels.append(_make_level(152765701, source_key="weekly:100002", stars=None, length=None))
+    catalog = pm.CatalogSnapshot(
+        gddl={i: pm.GddlEntry(i, "Special", "Medium", 7.0) for i in range(100, 104)},
+        recent_demons={152765701: RecentDemon("Thermodynamix", "classic", 10, 12, "Medium", "", "")},
     )
-    assert updated.classic.all == 55 and updated.classic.unclassified == 0
-    assert updated.plat.all == 10  # Untouched because apply_plat=False.
+    wins = [
+        {"namespace": "official", "id": 20, "source": "normal", "evidence": "play_report"},
+        {"namespace": "online", "id": 100, "source": "weekly", "evidence": "play_report"},
+    ]
+    model = pm.build_profile_model(
+        _make_account(levels), catalog, denominators=pm.DemonDenominators(classic={"Medium": 5}),
+        activity_view=_activity_payload(wins=wins),
+    )
+    split = model.demon_split
+    assert split.classic.all == split.classic.counts["Easy"] == 3
+    assert split.classic.all_delta == split.classic.deltas["Easy"] == 1
+    assert model.collection.items[0].completed == model.top.classic_demons == 5
+    assert split.weekly.count == 2 and split.gauntlet.count == 1
+    assert model.gddl_tier_split.tiered_total == 4
+    assert model.diagnostics.unknown_level_count == 0
+
+
+def test_daily_demons_are_separate_from_non_dailies_and_weekly():
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command as command
+    from xiaozu_bot.plugins.gdaccount.render.profile_render import _split_hints
+
+    daily = _make_level(134077341, source_key="daily:3415", length=5)
+    regular = _make_level(101, source_key="daily:3416", stars=6)
+    event = _make_level(102, source_key="event:200024")
+    catalog = pm.CatalogSnapshot()
+    model = pm.build_profile_model(_make_account([daily, regular, event]), catalog)
+    split = model.demon_split
+    assert (split.daily.count, split.event.count, split.weekly.count) == (1, 1, 0)
+    assert model.non_demon_split.daily.count == 1
+    online = SimpleNamespace(demons_breakdown=[1] * 12)
+    patched = command._apply_online_demon(split, online)
+    hints = _split_hints(patched, True).split()
+    assert hints[::3] == ["Weekly", "Gauntlet", "Event", "Daily"]
+    assert hints[1::3] == ["1"] * 4
+    partial = pm.build_profile_model(
+        _make_account([daily, event], unresolved_slots=(22, 200021)), catalog
+    )
+    assert _split_hints(partial.demon_split, True).count("1+") == 2
+    assert not partial.non_demon_split.daily.visible
+    single = pm.build_profile_model(_make_account([daily]), catalog)
+    assert not single.non_demon_split.daily.visible
+    assert "Event" not in _split_hints(single.demon_split, True)
+    empty = pm.build_profile_model(_make_account([regular]), catalog)
+    assert not _split_hints(empty.demon_split, True)
 
 
 def test_save_k76_fallback_respects_online_catalog_priority():

@@ -611,118 +611,57 @@ def _should_fetch_online(header) -> bool:
     return bool((name and name != "游客") or _positive_int(header.account_id))
 
 
-def _needs_online_demon_modes(model) -> tuple[bool, bool]:
-    if model.has_exclusions:
-        return False, False
-    split = model.demon_split
-    shared_need = (
-        split.unknown_mode_demons > 0
-        or model.diagnostics.unknown_level_count > 0
-        or model.diagnostics.conflict_level_count > 0
-        or (
-            split.classic.all == 0
-            and split.plat.all == 0
-            and (model.header.demons or 0) > 0
-        )
-    )
-    return (
-        split.classic.unclassified > 0 or shared_need,
-        split.plat.unclassified > 0 or shared_need,
-    )
-
-
-def _needs_online_demon(model) -> bool:
-    need_classic, need_plat = _needs_online_demon_modes(model)
-    return need_classic or need_plat
-
-
-def _apply_online_demon(
-    section,
-    user,
-    *,
-    apply_classic: bool = True,
-    apply_plat: bool = True,
-    classic_floor: int = 0,
-    plat_floor: int = 0,
-    guard_regression: bool = False,
-):
-    """Fill Demon Split from Boomlings field 55 without altering Collection.
-
-    When guard_regression is True, reject stale cloud-save totals that would
-    regress confirmed local counts or drop below GDDL Tier Split totals.
-    """
-    if user is None or (not apply_classic and not apply_plat):
+def _archive_demon_split(model, user):
+    """Only use field 55 from the same account at the same Demon total."""
+    section = model.demon_split
+    header = model.header
+    if model.has_exclusions or user is None or header.demons is None:
         return section
+    if header.account_id:
+        if getattr(user, "account_id", None) != header.account_id:
+            return section
+    elif not header.username or header.username.strip().casefold() != (getattr(user, "user_name", "") or "").casefold():
+        return section
+    total = getattr(user, "demons_count", None)
+    raw = getattr(user, "demons_breakdown", None)
+    size = len(DEMON_DIFFICULTIES) * 2 + 2
+    if type(total) is not int or total != header.demons or not _valid_counts(raw, size):
+        return section
+    # Event clears can leave field 55 below the account total.
+    if sum(raw[:size]) > total or (total and not any(raw[:size])):
+        return section
+    return _apply_online_demon(section, user)
+
+
+def _apply_online_demon(section, user):
     raw = getattr(user, "demons_breakdown", None)
     n = len(DEMON_DIFFICULTIES)
     if not _valid_counts(raw, n * 2 + 2):
         return section
-    classic_counts = dict(zip(DEMON_DIFFICULTIES, raw[:n], strict=True))
-    plat_counts = dict(zip(DEMON_DIFFICULTIES, raw[n : n * 2], strict=True))
-    classic_total = sum(classic_counts.values())
-    plat_total = sum(plat_counts.values())
 
-    if guard_regression:
-        local_combined = section.classic.all + section.plat.all + section.unknown_mode_demons
-        if classic_total + plat_total < local_combined:
-            return section
-        c_floor = max(section.classic.all, classic_floor)
-        p_floor = max(section.plat.all, plat_floor)
-        use_classic = apply_classic and classic_total >= c_floor
-        use_plat = apply_plat and plat_total >= p_floor
-        if not use_classic and not use_plat:
-            return section
-    else:
-        use_classic = apply_classic
-        use_plat = apply_plat
+    def online_row(row, values):
+        return replace(
+            row,
+            counts=dict(zip(DEMON_DIFFICULTIES, values, strict=True)),
+            unclassified=0,
+            classified_total=sum(values),
+            all=sum(values),
+        )
 
-    new_classic = (
-        replace(
-            section.classic,
-            counts=classic_counts,
-            unclassified=0,
-            classified_total=classic_total,
-            all=classic_total,
-            deltas=None,
-            unclassified_delta=None,
-            all_delta=None,
-        )
-        if use_classic
-        else section.classic
-    )
-    new_plat = (
-        replace(
-            section.plat,
-            counts=plat_counts,
-            unclassified=0,
-            classified_total=plat_total,
-            all=plat_total,
-            deltas=None,
-            unclassified_delta=None,
-            all_delta=None,
-        )
-        if use_plat
-        else section.plat
-    )
-    unknown_mode = 0 if (use_classic and use_plat) else section.unknown_mode_demons
-    online_weekly = raw[n * 2]
-    online_gauntlet = raw[n * 2 + 1]
-    weekly = (
-        _entry_count("weekly", online_weekly)
-        if (not guard_regression or not section.weekly.verifiable or online_weekly >= (section.weekly.count or 0))
-        else section.weekly
-    )
-    gauntlet = (
-        _entry_count("gauntlet", online_gauntlet)
-        if (not guard_regression or not section.gauntlet.verifiable or online_gauntlet >= (section.gauntlet.count or 0))
-        else section.gauntlet
-    )
+    new_classic = online_row(section.classic, raw[:n])
+    new_plat = online_row(section.plat, raw[n:n * 2])
+    weekly = _entry_count("weekly", raw[n * 2])
+    gauntlet = _entry_count("gauntlet", raw[n * 2 + 1])
+    if new_classic == section.classic and new_plat == section.plat and not section.unknown_mode_demons:
+        return replace(section, visible=True, weekly=weekly, gauntlet=gauntlet)
+    new_classic = replace(new_classic, deltas=None, unclassified_delta=None, all_delta=None)
+    new_plat = replace(new_plat, deltas=None, unclassified_delta=None, all_delta=None)
     return replace(
         section,
         visible=True,
         classic=new_classic,
         plat=new_plat,
-        unknown_mode_demons=unknown_mode,
+        unknown_mode_demons=0,
         weekly=weekly,
         gauntlet=gauntlet,
         delta_status="unavailable",
@@ -940,20 +879,13 @@ async def generate(
                 images = await b50.covers(entries)
                 user = None
             header = _apply_online_header(model.header, user)
-            demon_split = model.demon_split
-            need_classic, need_plat = _needs_online_demon_modes(model)
-            if need_classic or need_plat:
-                demon_split = _apply_online_demon(
-                    demon_split,
-                    user,
-                    apply_classic=need_classic,
-                    apply_plat=need_plat,
-                    classic_floor=model.gddl_tier_split.tiered_total,
-                    guard_regression=True,
-                )
+            demon_split = _archive_demon_split(model, user)
             non_demon_split = model.non_demon_split
             if not model.has_exclusions and _needs_online_non_demon(non_demon_split):
                 non_demon_split = _apply_online_non_demon(non_demon_split, user)
+                # Field 56 may already exclude Daily Demons. Never subtract twice.
+                if demon_split.daily.visible and model.non_demon_split.daily.verifiable:
+                    non_demon_split = replace(non_demon_split, daily=model.non_demon_split.daily)
             model = replace(
                 model,
                 header=header,

@@ -745,6 +745,7 @@ class DemonSplitSection:
     plat: DemonSplitRow
     unknown_mode_demons: int
     weekly: EntryCountItem
+    daily: EntryCountItem
     gauntlet: EntryCountItem
     event: EntryCountItem
     delta_status: str  # "shown" | "partial_confirmed" | "confirmed_zero" | "insufficient_evidence" | "hidden_gate" | "unavailable"
@@ -2400,13 +2401,21 @@ def _build_collection(
 # ---------------------------------------------------------------------------
 
 
+_MAIN_DEMON_IDS = frozenset({14, 18, 20})
+
+
+def _normal_clear(level: NormalizedLevel) -> bool:
+    return any(src.origin == "normal" and src.completed for src in level.sources.values())
+
+
 def _compute_entry_counts(
     account: NormalizedAccountInput,
     classified_levels: Mapping[str, ClassifiedLevel],
-) -> tuple[EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem]:
+) -> tuple[EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem, EntryCountItem]:
     """Compute verifiable entry counts (never added into Split All)."""
     weekly_slots: set[int] = set()
     daily_slots: set[int] = set()
+    daily_demon_slots: set[int] = set()
     event_demon_slots: set[int] = set()
     event_non_demon_slots: set[int] = set()
     event_unknown_slots: set[int] = set()
@@ -2425,7 +2434,10 @@ def _compute_entry_counts(
             if src.origin == "weekly" and src.slot is not None:
                 weekly_slots.add(src.slot)
             elif src.origin == "daily" and src.slot is not None:
-                daily_slots.add(src.slot)
+                if classified.category == "demon":
+                    daily_demon_slots.add(src.slot)
+                else:
+                    daily_slots.add(src.slot)
             elif src.origin == "event" and src.slot is not None:
                 if classified.category == "demon":
                     event_demon_slots.add(src.slot)
@@ -2459,6 +2471,16 @@ def _compute_entry_counts(
     )
 
     daily_verifiable = unresolved_daily == 0
+    demon_daily = EntryCountItem(
+        key="daily",
+        count=len(daily_demon_slots) if daily_verifiable else None,
+        resolved_count=len(daily_demon_slots),
+        unresolved_count=unresolved_daily,
+        verifiable=daily_verifiable,
+        visible=bool(daily_demon_slots),
+        reason=None if daily_verifiable else "unresolved_slots",
+    )
+    daily_slots.difference_update(daily_demon_slots)
     daily = EntryCountItem(
         key="daily",
         count=len(daily_slots) if daily_verifiable else None,
@@ -2496,7 +2518,7 @@ def _compute_entry_counts(
         resolved_count=len(event_demon_slots),
         unresolved_count=unresolved_event + len(event_unknown_slots),
         verifiable=event_verifiable,
-        visible=event_verifiable and len(event_demon_slots) > 0,
+        visible=bool(event_demon_slots),
         reason=(
             None
             if event_verifiable
@@ -2516,7 +2538,7 @@ def _compute_entry_counts(
             else ("unresolved_slots" if unresolved_event else "missing_level_metadata")
         ),
     )
-    return weekly, demon_gauntlet, demon_event, daily, non_demon_gauntlet, non_demon_event
+    return weekly, demon_gauntlet, demon_event, demon_daily, daily, non_demon_gauntlet, non_demon_event
 
 
 # ---------------------------------------------------------------------------
@@ -2565,8 +2587,10 @@ def build_profile_model(
         "classic": dict.fromkeys(DEMON_DIFFICULTIES, 0),
         "plat": dict.fromkeys(DEMON_DIFFICULTIES, 0),
     }
+    collection_counts = {mode: counts.copy() for mode, counts in demon_counts.items()}
     historical_counts = {mode: counts.copy() for mode, counts in demon_counts.items()}
     demon_unclassified = {"classic": 0, "plat": 0}
+    collection_unknown = 0
     unknown_mode_demons = 0
 
     non_demon_counts = {
@@ -2591,6 +2615,8 @@ def build_profile_model(
         classified = classified_levels[original_key]
         if classified.category == "official":
             official_completed += 1
+            if level.level_id in _MAIN_DEMON_IDS:
+                demon_counts["classic"]["Easy"] += 1
             continue
         completed_online_total += 1
         if level.stars is not None:
@@ -2605,20 +2631,23 @@ def build_profile_model(
         elif classified.category == "demon":
             if classified.historical_demon and classified.demon_difficulty:
                 historical_counts[classified.mode][classified.demon_difficulty] += 1
-            if classified.mode == "classic":
-                classic_demons.append(classified)
-                if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
-                    demon_counts["classic"][classified.demon_difficulty] += 1
-                else:
-                    demon_unclassified["classic"] += 1
-            elif classified.mode == "plat":
-                plat_demons.append(classified)
-                if classified.demon_difficulty in _DEMON_DIFFICULTY_SET:
-                    demon_counts["plat"][classified.demon_difficulty] += 1
-                else:
-                    demon_unclassified["plat"] += 1
+            # Collection, Top and Tier include unique clears from every origin.
+            mode = classified.mode
+            diff = classified.demon_difficulty
+            if mode in collection_counts:
+                (classic_demons if mode == "classic" else plat_demons).append(classified)
+                if diff in _DEMON_DIFFICULTY_SET:
+                    collection_counts[mode][diff] += 1
             else:
+                collection_unknown += 1
+            if not _normal_clear(level):
+                continue
+            if mode not in demon_counts:
                 unknown_mode_demons += 1
+            elif diff in _DEMON_DIFFICULTY_SET:
+                demon_counts[mode][diff] += 1
+            else:
+                demon_unclassified[mode] += 1
         elif classified.category == "non_demon":
             if classified.mode in ("classic", "plat") and classified.non_demon_bucket:
                 non_demon_counts[classified.mode][classified.non_demon_bucket] += 1
@@ -2817,6 +2846,7 @@ def build_profile_model(
         weekly_entry,
         demon_gauntlet,
         demon_event,
+        demon_daily,
         daily_entry,
         non_demon_gauntlet,
         non_demon_event,
@@ -2894,6 +2924,7 @@ def build_profile_model(
         ),
         unknown_mode_demons=unknown_mode_demons,
         weekly=weekly_entry,
+        daily=demon_daily,
         gauntlet=demon_gauntlet,
         event=demon_event,
         delta_status=demon_delta_status,
@@ -2984,23 +3015,23 @@ def build_profile_model(
     # is too large to trust.
     gddl_tier_split = _build_gddl_tier_split(classic_demons)
     incomplete_modes: set[str] = set()
-    for mode, mode_all in (("classic", c_demon_all), ("plat", p_demon_all)):
-        unclassified = demon_unclassified[mode]
+    for mode, mode_all in (("classic", len(classic_demons)), ("plat", len(plat_demons))):
+        unclassified = mode_all - sum(collection_counts[mode].values())
         if (
             unclassified > 0
             and mode_all > 0
             and 100 * unclassified > COLLECTION_MAX_UNCLASSIFIED_PCT * mode_all
         ):
             incomplete_modes.add(mode)
-    total_with_unknown_mode = c_demon_all + p_demon_all + unknown_mode_demons
+    total_with_unknown_mode = len(classic_demons) + len(plat_demons) + collection_unknown
     if (
-        unknown_mode_demons > 0
+        collection_unknown > 0
         and total_with_unknown_mode > 0
-        and 100 * unknown_mode_demons > COLLECTION_MAX_UNCLASSIFIED_PCT * total_with_unknown_mode
+        and 100 * collection_unknown > COLLECTION_MAX_UNCLASSIFIED_PCT * total_with_unknown_mode
     ):
         incomplete_modes.update(("classic", "plat"))
     collection = _build_collection(
-        demon_counts, denominators, gddl_available=catalog.gddl_available,
+        collection_counts, denominators, gddl_available=catalog.gddl_available,
         incomplete_modes=incomplete_modes,
     )
 
