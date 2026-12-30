@@ -52,6 +52,9 @@ def _load_existing() -> tuple[dict[int, dict], dict]:
         lid: {
             "id": lid,
             "name": entry.name,
+            "creator_name": entry.creator_name,
+            "creator_id": entry.creator_id,
+            "account_id": entry.account_id,
             "mode": entry.mode,
             "stars": entry.stars,
             "face": entry.face,
@@ -108,6 +111,9 @@ def _validate_and_extract(page, page_idx: int, now_iso: str) -> list[dict]:
             {
                 "id": level.level_id,
                 "name": level.level_name.strip(),
+                "creator_name": level.creator_name or "",
+                "creator_id": level.player_id,
+                "account_id": level.creator_account_id,
                 "mode": mode,
                 "stars": 10,
                 "face": face_index(level),
@@ -160,6 +166,10 @@ def fetch(*, now: float | None = None) -> dict:
             old = merged.get(lid)
             if old is not None:
                 row["first_seen_at"] = old["first_seen_at"]
+                if row["creator_id"] == old["creator_id"]:
+                    row["creator_name"] = row["creator_name"] or old["creator_name"]
+                    if row["account_id"] is None:
+                        row["account_id"] = old["account_id"]
             merged[lid] = row
         end_reached = (page_idx + 1) * boomlings.GD_PAGE_SIZE >= page.total or not rows
         if end_reached:

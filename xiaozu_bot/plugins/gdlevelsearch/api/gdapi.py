@@ -171,6 +171,7 @@ class GDLevel:
     verification_time: int | None = None
 
     creator_name: str | None = None
+    creator_account_id: int | None = None
     song_info: dict[str, Any] | None = None
 
     _GDB_LENGTH: Final = gdbrowserapi.GDB_LENGTH

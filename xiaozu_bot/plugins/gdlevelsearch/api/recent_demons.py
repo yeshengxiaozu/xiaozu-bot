@@ -24,6 +24,9 @@ class RecentDemon(NamedTuple):
     difficulty: str
     first_seen_at: str
     last_verified_at: str
+    creator_name: str = ""
+    creator_id: int | None = None
+    account_id: int | None = None
 
 
 by_id: dict[int, RecentDemon] = {}
@@ -85,6 +88,9 @@ def parse(data: dict) -> tuple[dict[int, RecentDemon], dict]:
             difficulty=difficulty,
             first_seen_at=first_seen_at,
             last_verified_at=last_verified_at,
+            creator_name=row.get("creator_name") or "",
+            creator_id=row.get("creator_id"),
+            account_id=row.get("account_id"),
         )
     return result, dict(raw_meta)
 

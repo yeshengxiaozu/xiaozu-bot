@@ -272,7 +272,7 @@ def _search_levels(
     level_strs = [s for s in levels_raw.split("|") if s.strip()]
     levels = [GDLevel.from_server_response(s) for s in level_strs]
 
-    creator_map: dict[int, str] = {}
+    creator_map: dict[int, tuple[str, int | None]] = {}
     if creators_raw:
         for entry in creators_raw.split("|"):
             if not entry.strip():
@@ -281,14 +281,17 @@ def _search_levels(
             if len(parts_c) >= 2:
                 try:
                     uid = int(parts_c[0])
-                    uname = parts_c[1]
-                    creator_map[uid] = uname
                 except ValueError:
                     continue
+                try:
+                    account_id = int(parts_c[2])
+                except (IndexError, ValueError):
+                    account_id = None
+                creator_map[uid] = (parts_c[1], account_id)
     for level in levels:
         pid = level.player_id
         if pid is not None and pid in creator_map:
-            level.creator_name = creator_map[pid]
+            level.creator_name, level.creator_account_id = creator_map[pid]
 
     song_entries = songs_raw.split("~:~") if songs_raw else []
     song_dict: dict[int, dict[str, Any]] = {}

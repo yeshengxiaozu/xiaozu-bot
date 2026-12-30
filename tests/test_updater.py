@@ -5113,7 +5113,7 @@ def test_recent_demons_backfill_overlap_resume_and_handover(data_dirs, stub_http
     monkeypatch.setattr(gddl_store, "by_id", {})
 
     def encode_row(lid, name, length, code):
-        return f"1:{lid}:2:{name}:15:{length}:17:1:18:10:43:{code}"
+        return f"1:{lid}:2:{name}:6:{7 + lid % 2}:15:{length}:17:1:18:10:43:{code}"
 
     # 4 pages (40 levels), mixing Classic and Plat plus reference levels.
     pages = {
@@ -5137,7 +5137,8 @@ def test_recent_demons_backfill_overlap_resume_and_handover(data_dirs, stub_http
         assert data["type"][0] == "11" and data["diff"][0] == "-2"
         p = int(data["page"][0])
         rows = state["pages"].get(p, [])
-        return httpx.Response(200, text=f"{'|'.join(rows)}###{state['total']}:{p * 10}:10#hash")
+        creators = state.get("creators", "8:MiXeD:123|7:Guest:0")
+        return httpx.Response(200, text=f"{'|'.join(rows)}#{creators}##{state['total']}:{p * 10}:10#hash")
 
     stub_httpx.post("getGJLevels21.php", respond)
 
@@ -5148,6 +5149,10 @@ def test_recent_demons_backfill_overlap_resume_and_handover(data_dirs, stub_http
     assert paths.publish(allowed=(rd_api.FILE,)) == [rd_api.FILE]
     rd_api.reload()
     assert len(rd_api.by_id) == 40
+    publisher = rd_api.by_id[154515655]
+    assert (publisher.creator_name, publisher.creator_id, publisher.account_id) == ("MiXeD", 8, 123)
+    assert rd_api.by_id[153345398].account_id == 0
+    state["creators"] = ""
     assert rd_api.by_id[154515655].mode == "classic" and rd_api.by_id[154515655].difficulty == "Easy"
     assert rd_api.by_id[106675199].mode == "plat" and rd_api.by_id[106675199].difficulty == "Medium"
     first_seen_hike = rd_api.by_id[106675199].first_seen_at
@@ -5161,6 +5166,8 @@ def test_recent_demons_backfill_overlap_resume_and_handover(data_dirs, stub_http
     rd_api.reload()
     assert rd_api.by_id[106675199].difficulty == "Easy"
     assert rd_api.by_id[106675199].first_seen_at == first_seen_hike
+    assert rd_api.by_id[154515655].creator_name == "MiXeD"
+    assert rd_api.by_id[200031].account_id == 123
 
     # 3) Burst of unseen IDs hits REGULAR_MAX_PAGES=3 -> marks caught_up=False, resume_page=3; next run resumes.
     burst_pages = {
