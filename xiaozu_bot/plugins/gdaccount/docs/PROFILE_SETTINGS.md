@@ -21,8 +21,9 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 | 命令 | 行为 |
 | --- | --- |
-| `*gdconfig` | 显示档案名、当前视图、展示模式和两侧实际选出的 Hardest（关卡名、可用 ID、自动或手动）。隐藏的一侧也列出，无成绩时标明暂无。 |
+| `*gdconfig` | 显示档案名、当前视图、档案隐私状态、展示模式和两侧实际选出的 Hardest（关卡名、可用 ID、自动或手动）。隐藏的一侧也列出，无成绩时标明暂无。 |
 | `*gdconfig help` | 显示用法和示例 |
+| `*gdconfig hide <on/off>` | 隐藏或公开个人档案（开启后禁止他人主动查询导入/同步数据，按 GD 用户名查询将回退公开资料，本人查询不受影响） |
 | `*gdconfig mode <auto/classic/plat/both>` | 修改展示模式 |
 | `*gdconfig hardest <关卡ID或关卡名>` | 按关卡所属模式设置该侧 Hardest，保留另一侧和展示模式 |
 | `*gdconfig hardest classic auto` | 仅恢复 Classic 自动选择 |

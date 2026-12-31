@@ -50,9 +50,9 @@
 | A2 多来源 | 唯一原关 Normal 250、Daily 1,000，分子只取 250，分母取 1,250，显示 20% | 不盲加；同原关多来源取最大可靠单来源并标为 `≥` 下界（同值优先 `normal`），不再丢弃无 `normal` 的多来源关；遇多来源整组关闭精确占比输出（`share_available=False`，图上本来只画 Att 不画 `%`） |
 | A3 部分覆盖 | 30 关各 100 次原本不展示，多出一条 `missing_attempts` 后冒出两张卡 | 无论完整或部分覆盖、精确或 `≥` 下界，统一按已证实增量执行 `>= 100 Att` 且 `>= 20% comparableSubtotal` 内部筛子；不因资料减少放宽门槛，下界单关不脑补未知增量 |
 | A4 缺采样 | 满八天但 `no_disk_sample` 时返回 `confirmed_zero` | 模型拆四态：`hidden_gate`、`insufficient_evidence`、`partial_confirmed`、`confirmed_zero`（与 `shown`）；缺采样或仅有非严格赢局时无新增记 `insufficient_evidence`，绝不冒充零；图上对 `insufficient_evidence` 静默，对 `partial_confirmed` 照常显示已证实的 `+N` |
-| A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案仅缺有效 PB 时隐藏 | 按百分比语义处理：仅当 `1 <= normal_pb <= 99`（如 autoscroller 等，待 Mod v1.0.1 采集非 0 非 100 进度）时与 Classic 一样画进度条；`None`、`0` 和 `100` 均隐藏进度条（`100` 退回原本 Plat 已通关语义） |
+| A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案仅缺有效 PB 时隐藏 | 按百分比语义处理：仅当 `1 <= normal_pb <= 99`（Mod v1.0.1+ 已支持协商采集，真实样本待观察）时与 Classic 一样画进度条；`None`、`0` 和 `100` 均隐藏进度条（`100` 退回原本 Plat 已通关语义） |
 
-**后续上线顺序**：Bot 侧 A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。[Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md) 已到 v0.11.0 / SQLite 010。开启前须核实实际活动基线覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）。生产变更需另行确认范围。
+**后续上线顺序**：Bot 侧 A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。[Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md) 已到 v0.13.3 / SQLite 013。开启前须核实实际活动基线覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）。生产变更需另行确认范围。
 
 ## 保留的设计基线（自原方案迁移）
 

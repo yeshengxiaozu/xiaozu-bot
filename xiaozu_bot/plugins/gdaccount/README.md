@@ -6,13 +6,13 @@
 
 私聊或群聊发送 `*gdprofile` 查看本人当前选用的档案，或发送 `*gdprofile <GD用户名/QQ号/@用户>` 查询指定用户；未导入/未同步的 GD 玩家会参考 `*gduser` 回退到 GD 公开资料（不展示 Hardest 与 GDDL Tier，分档与 Collection 按公开数据展示）。群里所有人都能看到昵称、外观、Hardest 和通关统计。暂不展示七日活动。已匹配的非游客档案会并行拉取一次 GD 公开资料以补齐排名、粉丝、CP 与 Mod 徽章（失败时优雅降级），完整存档外观与已有统计不会被覆盖；游客或查询失败时隐藏载具行。同步档通过进程级 `QueryViewCache`（内存热缓存 + `data/query_cache/` 本地 gzip 持久化）走 `/v1/bot/changes` 增量同步，遇 503 自动短退避重试一次，401/404/切设备/解绑即时失效。缺少封面时保留关名，导入档采集 `k76` 仅作线上分类缺失时的恶魔子难度兜底。生成期间切换档案或设备会取消发送。发送 `*gdprofile help` 查看用法，私聊 `*gdprofiles` 管理档案。
 
-私聊 `*gdconfig` 可查看 Hardest 和生效中的关卡调整，`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](docs/PROFILE_SETTINGS.md) 和 [部署记录](docs/HANDOFF.md)。
+私聊 `*gdconfig` 可查看 Hardest、隐私状态和生效中的关卡调整，`*gdconfig hide <on|off>` 可隐藏个人档案（禁止他人主动查询导入/同步数据，按 GD 用户名查询将回退公开资料），`*gdconfig help` 列出命令。选定关卡后立即生效，反馈附撤销命令。详见 [配置说明](docs/PROFILE_SETTINGS.md) 和 [部署记录](docs/HANDOFF.md)。
 
 Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_IDS 白名单。默认 Duo，可声明 Solo。按对应版本计算 Top 与难度，缺数据时不借另一侧排名。
 
 ## 进度卡片与周报（`*gdprogress`）
 
-私聊或群聊发送 `*gdprogress <关卡名或ID>` 生成本人当前档案的单关进度卡（本地导入档与同步档均可用），展示 Normal PB（遵循 `*gdconfig` 有效修正；Plat 仅在非 0 非 100 时画进度条，不展示 Practice PB）、总 Attempts、`k88` 破纪录阶梯折线图以及多来源明细（只有 Normal 时自动折叠）；重名或模糊命中时 60 秒内回复序号选择。无参数发送 `*gdprogress` 生成同步档满 8 天基线后的近 7 日进度周报（7 日宏观增量、严格 `play_report` 近期通关清单、Top 4 攻坚与破 PB 突破）。发送 `*gdprogress help` 查看用法。
+私聊或群聊发送 `*gdprogress <关卡名或ID>` 生成本人当前档案的单关进度卡（本地导入档与同步档均可用），展示 Normal PB（遵循 `*gdconfig` 有效修正；Plat 仅在非 0 非 100 时画进度条，不展示 Practice PB）、已收硬币、总 Attempts、`k88`/实时事件破纪录折线图（Classic `0% -> 100%` 显示独立 Full Fluke 暖金横幅）以及多来源明细（只有 Normal 时自动折叠）；官方关统一走 `gdlevelsearch/api/official_levels.py`。重名或模糊命中时 60 秒内回复序号选择。无参数发送 `*gdprogress` 生成同步档满 8 天基线后的近 7 日进度周报（7 日宏观增量、严格 `play_report` 近期通关清单、Top 4 攻坚与破 PB 突破）。发送 `*gdprogress help` 查看用法。
 
 ## Demon B50
 
@@ -37,7 +37,7 @@ Classic 双人关以 AREDL 2P 和 GDDL 2P 为准，Plat 只认 PLAT_TWO_PLAYER_I
 在 QQ 官方机器人好友私聊里发送 `*gdimport`，阅读说明并回复“同意”。Windows 按 Win+R，输入 `%LOCALAPPDATA%\GeometryDash`，在 180 秒内发送 `CCGameManager.dat`。回复“取消”或重新发起会结束旧会话。文件可能含敏感信息，QQ 平台和客户端可能留存，测试请使用合成文件。OneBot V11 和频道私信暂未开放导入。
 
 - `*gdaccinfo` 查看本人昵称、导入时间、星、月、Demon 数量。对账比较这三项及两类金币、钻石，结果以档案相对公开资料的方向表示。无法对账不影响导入。一致不能证明最新，档案也不能证明所有权。
-- `*gdsearch` 在本人私聊或群聊的关卡 ID 行显示通关勾或普通进度。群内其他成员可以看到这张图。原关任一入口确认通关优先，平台关仅显示勾。按原关名、派生名或 ID 搜到同一关时，均显示原关进度，右上角派生信息保持不变。仅练习、无记录留空。
+- `*gdsearch` 在本人私聊或群聊的关卡 ID 行显示通关勾、普通进度及已收硬币（点亮已收、暗显未收，`0/3` 显示、`0/0` 隐藏）。群内其他成员可以看到这张图。原关任一入口确认通关优先，平台关仅显示勾。按原关名、派生名或 ID 搜到同一关时，均显示原关进度，右上角派生信息保持不变。仅练习、无记录留空。
 - `*gd随机推关 15 20 7 -d extreme -u` 按档案排除通关关卡。未加 -u 沿用原逻辑。只取一批在线候选，无法选出时从同条件本地快照的全部候选中排除后再抽。结果只表示档案中没有查到通关。平台推关不变。
 - `*gdlogout` 后回复“确认删除”删除本人的进度档案。换号或疑似回退需要“确认替换”，确认后按整份快照替换。
 

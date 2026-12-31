@@ -2,6 +2,37 @@
 
 [命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动设计](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [功能 TODO](TODO.md) · [三仓交接](file:///D:/Code/gdaccount-mod/docs/HANDOFF.md) · [Server 部署记录](file:///D:/Code/gdaccount-server/docs/PROGRESS.md)
 
+## 2026-12-31 · 硬币、隐私隐藏、官方关统一与 `*gdprogress` 精修（已部署 Mac）
+
+- **Server (`98837e2`)**：`app/queries.py` 在 `/v1/bot/level` 响应补充 `collectedCoins`（已上线 `gdaccount-v2`，111 项单测通过）。
+- **Bot (`f97a81b` + `fbd4dd0`)**：
+  - `*gdsearch` 新增关卡已收币图标（点亮已收、暗显未收，`0/3` 显示、`0/0` 隐藏）。
+  - `*gdconfig hide <on|off>` 支持隐藏个人档案（禁止他人主动查询导入/同步数据，按 GD 用户名查时回退公开资料）。
+  - 新增 `gdlevelsearch/api/official_levels.py` 作为官方主线 `1–22` 与 The Tower `5001–5004` 的单一映射来源（含难度脸、封面 ID、GDDL 槽位 `1/2/3 -> 14/18/20`），并接入 `thumbnail.py::fetch_level_thumbnail(namespace, level_id)`，替代多处散落映射。
+  - `*gdprogress` 单关卡片重排并精修至宽 `1100 px`：用真实星星/月亮图替换 `★`（解决 macOS 豆腐块 `□`），移除 `k88 Save History` / `Live PB Events` 等内部说明文案，增加独立 `Full Fluke` 暖金横幅（纯净星星无射线/光晕 + 右侧 `0% -> 100%` 迷你贝塞尔曲线），并统一 `Synced` 与未通关 7d 胶囊文字色为 `SUB_INK`。
+  - Mac 生产已同步部署并重启 `com.xiaozu.bot`（`tests/test_gdprogress.py` 13 passed）。
+
+### Mod → Server → Bot 字段覆盖核对（基线：Mod v1.3.0 / Server v0.13.3）
+
+核对范围：`gdaccount-mod` 的 `src/live_capture.hpp`、`src/probe.cpp`、`src/projection.hpp`、`src/history_facts.hpp`、`src/observe.cpp`，`gdaccount-server` 的 `app/protocol.py`、`app/storage.py`、`app/queries.py`、`app/progress.py`，以及 Bot 的 `models/read_model.py`、`models/profile_model.py`、`models/progress_model.py`、`services/save.py`。
+
+| 字段 / 来源 | Mod（XML / 内存直采） | Server | Bot 消费情况 | 状态 |
+| --- | --- | --- | --- | --- |
+| `GJA_003` / `binaryVersion` | 均采集 | 校验并存储（配对/归档） | 鉴权与身份隔离 | 已覆盖 |
+| `GS_value` 统计（11 项） | 均采集 | 全量存 `display.stats` | 展示 6 项：`stars` / `moons` / `demons` / `secret_coins` / `user_coins` / `diamonds` | 已覆盖（`jumps` / `attempts` / `official_completed` / `online_completed` / `daily_completed` 暂不展示） |
+| `icons` 外观（17 项） | 均采集 | 全量存 `display.icons` | 经 `icons.FORMS` 渲染 9 种载具 + `color` / `color2` / `color3` / `glow`（13 项，兼容旧别名 `color1` / `glowColor`） | 已覆盖（`streak` / `ship_streak` / `death_effect` / `icon_type` 暂不渲染） |
+| `k1` / `k74` / `GLM_*` | 均采集 | 映射 `namespace` / `id` / `source` / `slot` | 全链路消费，官方关统一走 `official_levels.py` | 已覆盖 |
+| `k2`（`levelName`） | 均采集 | 存 `level_names`，在 `query`/`changes`/`level` 返回 | `read_model.py` / `profile_model.py` / `progress_model.py` | 已覆盖 |
+| `k18`（`attempts`）/ `k19`（`normal`） | 均采集 | `history` / `live` / `bot/level` | 全链路消费 | 已覆盖 |
+| `k23`（`length`）/ `k26`（`stars`） | 均采集 | `history` / `live` / `bot/level` | `profile_model.py` / `progress_model.py` | 已覆盖 |
+| `k88`（PB 增量串） | 均采集 | `live` / `disk` | `read_model.py` → `progress_model.py` | 已覆盖 |
+| `collectedCoins`（`GS_3`/`GS_4`/`GS_8`/`GS_value`） | 均采集（内存走 `hasSecretCoin(id_pos)`） | `live` / `disk` 及 `bot/level`（`98837e2`） | `*gdsearch` 与 `*gdprogress` | 已覆盖 |
+| `unresolvedSlots` | 均采集 | 随快照存储并返回 | `read_model.py` / `profile_model.py`（核验标记） | 已覆盖 |
+| `pbEvents` / `achievedAt` / `completedAt` / `completionRef` / `completionEvidence` | `observe.cpp` 实时钩子 | `/v1/bot/progress` 的 `events` / `sources` / `completions` | `progress_command.py` 查 `events` 与 `completions`（`sources` 暂未调用） | 已覆盖 |
+| `historicalWinFacts`（`k133,k134,k136,k137,k138,k139,k142,k145,k146`） | 仅完整磁盘快照（内存探针按需） | `historical.py` 及显式 `historicalSources`/`historicalCompletions` | 有意不接入（历史推定报告已放弃） | 有意排除 |
+| `k20`（`practice`） | 未采集（`probe.cpp` 与 `live_capture.hpp` 均无，`Window::add` 丢弃 `e.practice`） | 协议保留字段 | 仅本地 `save.py` 读取，UI 不展示练习 PB | 已知差异 |
+| `k25`（demon 标记）/ `k76`（demon 子难度） | `k25` 忽略、`k76` 未采集 | 协议无此字段 | 仅本地 `save.py` 读取作回退兜底 | 已知差异 |
+
 ## 2026-12-30 · 字体修复（本地已验证，尚未部署）
 
 启动时的 Fontconfig 默认配置报错来自未使用的 HTMLKit。已移除依赖和 NoneBot 自动加载项。现有 GD 图片由 Pillow 直接渲染，无需额外安装 Fontconfig。Mac 的固定苹方路径不存在时，资料卡、进度图和 B50 增加 STHeiti Medium 备选。
@@ -15,7 +46,7 @@ Server v0.12.0（7617ab5）、Mac Bot、Mod v1.1.0（ac51c29）已依次上线�
 - 档案关名可用于手选 Hardest。本地导入档支持关卡修正，主页、进度与 B50 共用修正结果。已修复免空格 @ 查询并保留仅内存设备的兼容处理。
 - [近期 Demon](NEW_RATE.md) 首次回填 30 页，300 关中 46 关为 Plat。每小时第 15 分钟增量刷新，重叠回扫计入 10 页上限，未追平时续扫。空响应或限流保留旧快照。Plat 全量每周刷新，Demon 总数仍每日更新。
 - 本地 Server 91 项、Bot 2312 项通过。Mac 隔离测试 766 项通过，跨仓用例在本地验证。QQ 已就绪，桥接健康。Server 迁移前后 8 张表行数一致，公网账号和游客同步验证通过。Mod 快速解析已修复重复通关标记。
-- Windows 同输入五轮中位数，Bot 读取两万条普通关名从 856.2 ms 降至 735.9 ms，转义密集时可能变慢。Server 五千条首次全量查询从 162.9 ms 降至 78.6 ms。缓存命中另计，见[性能对照](file:///D:/Code/gdaccount-server/docs/VERIFY-1.1.md)。
+- Windows 同输入五轮中位数，Bot 读取两万条普通关名从 856.2 ms 降至 735.9 ms，转义密集时可能变慢。Server 五千条首次全量查询从 162.9 ms 降至 78.6 ms。缓存命中另计，见[性能对照](file:///D:/Code/gdaccount-server/docs/archive/VERIFY-1.1.md)。
 - Mac 从 3f3b00a 和两处热修按白名单更新 34 个文件。备份在 ~/bot-backups/gdaccount-110-20261230-022128/。后续同步先比对线上工作树，保留运行数据。
 - Plat 中间 PB 留待上线后观察。只统计 Plat 上升到 1–99% 的事件，初查未见样本，不能据此判断采集失败。
 
