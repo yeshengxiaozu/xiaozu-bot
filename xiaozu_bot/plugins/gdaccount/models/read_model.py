@@ -3,7 +3,9 @@
 import re
 from collections.abc import Mapping
 
-OFFICIAL = {1: 14, 2: 18, 3: 20}
+from ...gdlevelsearch.api.official_levels import GDDL_SLOT_TO_OFFICIAL_ID
+
+OFFICIAL = dict(GDDL_SLOT_TO_OFFICIAL_ID)
 SOURCE = re.compile(
     r"(official|online):([1-9][0-9]*):(normal|gauntlet|daily|weekly|event):([0-9]+)"
 )
@@ -61,12 +63,26 @@ def _check_view(view, expected_profile):
         raise ValueError("Unexpected profile or version")
 
 
+def _valid_coins(value):
+    return value if type(value) is int and 0 <= value <= 3 else None
+
+
 def service_status(view, expected_profile, level_id):
     _check_view(view, expected_profile)
     level = view["level"]
     if level_id <= 0 or level_key(level_id) != f"{level['namespace']}:{level['id']}":
         raise ValueError("Unexpected level")
     return _status(view["completed"], view["normal"])
+
+
+def service_level_coins(view, expected_profile, level_id):
+    _check_view(view, expected_profile)
+    level = view["level"]
+    if level_id <= 0 or level_key(level_id) != f"{level['namespace']}:{level['id']}":
+        raise ValueError("Unexpected level")
+    if view.get("excluded"):
+        return None
+    return _valid_coins(view.get("collectedCoins"))
 
 
 def service_exclusions(view, expected_profile):
@@ -142,6 +158,31 @@ def status(profile, level_id, *, corrections=None):
         item["completed"], item["normal_percent"], corr
     )
     return _status(completed, effective_normal)
+
+
+def level_coins(profile, level_id, *, corrections=None):
+    if not profile or level_id <= 0:
+        return None
+    key = level_key(level_id)
+    item = profile["levels"].get(key)
+    if not item:
+        return None
+    corr = corrections.get(key) if isinstance(corrections, Mapping) else None
+    if isinstance(corr, Mapping) and corr.get("excluded"):
+        return None
+    coins = _valid_coins(item.get("coins"))
+    if coins is not None:
+        return coins
+    sources = item.get("sources")
+    if isinstance(sources, Mapping):
+        best = None
+        for src in sources.values():
+            if isinstance(src, Mapping):
+                val = _valid_coins(src.get("coins"))
+                if val is not None and (best is None or val > best):
+                    best = val
+        return best
+    return None
 
 
 def exclusions(profile, *, corrections=None):
@@ -247,11 +288,15 @@ def from_query(view, expected_profile):
             lname = clean_level_name(row.get("levelName"))
         if lname is None and disk_row:
             lname = clean_level_name(disk_row.get("levelName"))
+        src_coins = _valid_coins(row.get("collectedCoins"))
+        if src_coins is None and isinstance(disk_row, Mapping):
+            src_coins = _valid_coins(disk_row.get("collectedCoins"))
         rec["sources"][source] = {
             "normal_percent": bn if bn is not None else row.get("normal"),
             "practice_percent": bp if bp is not None else row.get("practice"),
             "attempts": row.get("attempts"),
             "k88": row.get("k88"),
+            "coins": src_coins,
             "completed": is_comp and bool(best.get("won")),
             "levelName": lname,
             "history": best,
@@ -278,6 +323,7 @@ def from_query(view, expected_profile):
             npct = None
         rec["normal_percent"] = npct
         rec["practice_percent"] = ppct
+        rec["coins"] = None if key in excluded else _peak(sources, "coins")
         if len(sources) == 1:
             k0, r0 = next(iter(sources.items()))
             rec["completed_sources"] = [k0.split(":", 1)[0]] if r0["completed"] else []

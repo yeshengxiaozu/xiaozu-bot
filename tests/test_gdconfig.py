@@ -1349,3 +1349,120 @@ async def test_local_import_corrections_full_flow(monkeypatch):
     other = _make_local_profile("Bob", account_id=2002)
     assert state.store.replace(owner, other, confirmed=True)
     assert config_store.prefs_store.get_local_corrections(owner) == {}
+
+
+async def test_gdconfig_hide_blocks_others_and_falls_back_to_public(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command
+    from xiaozu_bot.plugins.gdaccount.storage import state
+
+    alice = "QQ:bot1:u_alice"
+    bob = "QQ:bot1:u_bob"
+    key = (alice, "c2c:u_alice")
+
+    local_store = state.AccountStore(tmp_path)
+    alice_prof = _make_local_profile(
+        "AliceGD", account_id=1001, level_ids=((101, 10, 3),)
+    )
+    local_store.replace(alice, alice_prof, confirmed=True)
+    monkeypatch.setattr(state, "store", local_store)
+    monkeypatch.setattr(config_command, "store", local_store)
+    monkeypatch.setattr(profile_command, "store", local_store)
+
+    sel = remote.Selections(tmp_path / "selection.json")
+    monkeypatch.setattr(remote, "selected", sel)
+    monkeypatch.setattr(
+        remote, "resolve_selected", lambda owner_key, passive=False: sel.lookup(owner_key)
+    )
+    monkeypatch.setattr(
+        config_store,
+        "prefs_store",
+        config_store.PreferenceStore(tmp_path / "prefs.json"),
+    )
+    monkeypatch.setattr(profile_command, "_remote_configured", lambda: False)
+    monkeypatch.setattr(
+        pm, "load_local_catalog", lambda include_level_cache=False: pm.CatalogSnapshot()
+    )
+
+    # Default is visible.
+    status0 = await config_command.handle_command(key, alice, "hide")
+    assert "公开可查" in status0
+    assert config_store.prefs_store.is_hidden(alice) is False
+
+    # Enable hide.
+    res_on = await config_command.handle_command(key, alice, "hide on")
+    assert "已开启档案隐藏" in res_on
+    assert "*gdconfig hide off" in res_on
+    assert config_store.prefs_store.is_hidden(alice) is True
+
+    overview = await config_command.handle_command(key, alice, "")
+    assert "已隐藏" in overview
+
+    # Self lookup by name or mention still returns Alice's own archive.
+    loaded_self, _ = profile_command._load_target(alice, "AliceGD")
+    assert loaded_self is not None and loaded_self[0] == alice
+    loaded_self_at, _ = profile_command._load_target(alice, "u_alice", is_mention=True)
+    assert loaded_self_at is not None and loaded_self_at[0] == alice
+
+    # Other user cannot load Alice's archive by @mention, QQ id, or GD username.
+    loaded_bob_at, _ = profile_command._load_target(bob, "u_alice", is_mention=True)
+    assert loaded_bob_at is None
+    loaded_bob_name, _ = profile_command._load_target(bob, "AliceGD")
+    assert loaded_bob_name is None
+
+    # generate() for Bob querying Alice's GD username falls back to Boomlings public data.
+    public_user = SimpleNamespace(
+        user_name="AliceGD",
+        stars=123,
+        moons=10,
+        demons_count=5,
+        secret_coins=10,
+        user_coins=20,
+        diamonds=50,
+        account_id=1001,
+        color=0,
+        color2=3,
+        color3=None,
+        acc_glow=False,
+        acc_icon=1,
+        acc_ship=1,
+        acc_ball=1,
+        acc_bird=1,
+        acc_dart=1,
+        acc_robot=1,
+        acc_spider=1,
+        acc_swing=1,
+        acc_jetpack=1,
+        global_rank=None,
+        follower_count=None,
+        creator_points=None,
+        modlevel=None,
+        demons_breakdown=None,
+        classic_levels=None,
+        platformer_levels=None,
+    )
+    monkeypatch.setattr(profile_command, "_fetch_online_target", lambda q: public_user)
+    captured_models = []
+    monkeypatch.setattr(
+        profile_command.profile_render,
+        "render",
+        lambda model, *a, **kw: (captured_models.append(model), b"PNG_FALLBACK")[1],
+    )
+    out = await profile_command.generate(bob, target="AliceGD")
+    assert out == b"PNG_FALLBACK"
+    assert len(captured_models) == 1
+    assert captured_models[0].header.profile_mode == "online"
+
+    # @mention lookup by Bob returns privacy-safe message without leaking archive.
+    out_at = await profile_command.generate(bob, target="u_alice", is_mention=True)
+    assert isinstance(out_at, str) and "已隐藏" in out_at
+
+    # Disable hide -> Bob can see Alice's archive again.
+    res_off = await config_command.handle_command(key, alice, "hide off")
+    assert "已关闭档案隐藏" in res_off
+    assert config_store.prefs_store.is_hidden(alice) is False
+    loaded_bob_again, _ = profile_command._load_target(bob, "AliceGD")
+    assert loaded_bob_again is not None and loaded_bob_again[0] == alice

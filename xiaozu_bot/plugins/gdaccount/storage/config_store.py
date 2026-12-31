@@ -64,6 +64,8 @@ class ProfilePrefs(PluginState):
             _validate_hardest_value(entry.get("classic_hardest"))
             _validate_hardest_value(entry.get("plat_hardest"))
             _validate_corrections(entry.get("corrections"))
+            if "hidden" in entry and type(entry["hidden"]) is not bool:
+                raise ValueError("Invalid hidden flag")
 
 
 def prefs_path(folder: Path) -> Path:
@@ -79,6 +81,11 @@ def profile_key(owner: str, profile_id: str | None) -> str:
     if profile_id:
         return f"profile:{profile_id}"
     return f"local:{owner}"
+
+
+def owner_key(owner: str) -> str:
+    """Return the stable owner-scoped preference key (shared across local & synced)."""
+    return f"owner:{owner}"
 
 
 def _saved_face(value: object) -> int | None:
@@ -181,6 +188,30 @@ class PreferenceStore:
 
     def get_local_corrections(self, owner: str) -> dict[str, dict[str, Any]]:
         return self.get_corrections(profile_key(owner, None))
+
+    def is_hidden(self, owner: str | None) -> bool:
+        if not owner or self.state.read_only:
+            return False
+        with self.lock:
+            entry = self.state.lookup(owner_key(owner))
+            return isinstance(entry, Mapping) and entry.get("hidden") is True
+
+    def set_hidden(self, owner: str, hidden: bool) -> bool:
+        """Set owner-level archive hide switch. Returns the previous hidden state."""
+        if not isinstance(hidden, bool):
+            raise TypeError("Invalid hidden flag")
+        key = owner_key(owner)
+        with self.lock:
+            if self.state.read_only:
+                raise remote.ServiceError(STORE_UNAVAILABLE)
+            entry = self.state.lookup(key)
+            previous = isinstance(entry, Mapping) and entry.get("hidden") is True
+            if hidden:
+                self.state.put(key, {"hidden": True})
+            else:
+                with self.state.change() as draft:
+                    draft["prefs"].pop(key, None)
+            return previous
 
     def _write(
         self,

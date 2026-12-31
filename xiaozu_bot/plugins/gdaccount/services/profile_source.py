@@ -709,7 +709,7 @@ def load_profile_bundle(
     with remote._locks[hash(owner) % len(remote._locks)]:
         if remote.selected.read_only:
             raise remote.ServiceError(remote.UNAVAILABLE)
-        profile_id = remote.selected.lookup(owner)
+        profile_id = remote.resolve_selected(owner)
         if profile_id is None:
             local = None if store.profiles.read_only else store.profiles.lookup(owner)
             if not local:

@@ -432,15 +432,24 @@ def account_read(method, bot, event, *args):
 
 
 async def send_result(
-    bot: Bot, event: Event, level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
+    bot: Bot,
+    event: Event,
+    level_id: int,
+    gdlevel: GDLevel | None = None,
+    *,
+    personal: int | None = None,
+    personal_coins: int | None = None,
 ) -> None:
     """Render a level and send its PNG through the adapter compatibility layer.
 
     ``gdlevel`` is forwarded to the renderer so callers that already hold the
     official record do not pay for a second boomlings request.
     """
+    card_kwargs: dict[str, object] = {"personal": personal}
+    if personal_coins is not None:
+        card_kwargs["personal_coins"] = personal_coins
     image, data = await measure(
-        "card", create_level_card(level_id, gdlevel, personal=personal)
+        "card", create_level_card(level_id, gdlevel, **card_kwargs)
     )
     try:
         await _send_card_png(bot, event, image)

@@ -841,6 +841,8 @@ def service(tmp_path, monkeypatch, stub_httpx):
     from collections import OrderedDict
 
     monkeypatch.setattr(remote, "_sessions", OrderedDict())
+    monkeypatch.setattr(remote, "_auto_select_retry_after", OrderedDict())
+    monkeypatch.setattr(remote, "_unselected_reasons", OrderedDict())
     monkeypatch.setenv("GD_PROFILE_URL", "http://127.0.0.1:18766")
     monkeypatch.setenv("GD_BOT_TOKEN", "x" * 32)
     return stub_httpx
@@ -1306,3 +1308,377 @@ def test_loopback_only(service, monkeypatch):
     monkeypatch.setenv("GD_PROFILE_URL", "http://example.invalid")
     assert remote.run("owner", remote.pair, "")
     assert not service.requests
+
+
+@pytest.mark.asyncio
+async def test_late_sync_auto_selects_on_gdaccinfo_without_rebind(service, tmp_path, monkeypatch):
+    """A device that finishes its first disk snapshot after pairing timeout auto-selects on query."""
+    monkeypatch.setattr(ga, "store", state.AccountStore(tmp_path))
+    pid = "c" * 32
+    bot, ev = event("*gdaccinfo")
+    owner = ga.owner(bot, ev)
+    assert remote.selected.lookup(owner) is None
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": pid,
+                "username": "BlueBeaker",
+                "active": "dev1",
+                "displayDevice": None,
+                "devices": [
+                    {
+                        "id": "dev1",
+                        "platform": "windows",
+                        "seq": 1,
+                        "revision": 1,
+                        "revoked": 0,
+                        "diskKnown": 1,
+                    }
+                ],
+            }
+        ],
+    )
+    service.post(
+        "/v1/bot/summary",
+        json={
+            "schemaVersion": 1,
+            "profile": pid,
+            "username": "BlueBeaker",
+            "device": None,
+            "stats": {"stars": 1899, "moons": 14980, "demons": 271},
+            "icons": {"cube": 1},
+        },
+    )
+    await ga.handle_gdaccinfo(bot, ev)
+    reply = ga.gdaccinfo.finish.await_args.args[0]
+    assert "BlueBeaker" in reply and "1899" in reply and "14980" in reply
+    assert remote.selected.lookup(owner) == pid
+    assert remote.Selections(remote.selected.file_path).lookup(owner) == pid
+
+
+@pytest.mark.asyncio
+async def test_late_sync_distinguishes_memory_snapshot_from_progress_only(
+    service, tmp_path, monkeypatch
+):
+    """Memory-only snapshots auto-select; progress-batch-only devices (empty stats) wait."""
+    monkeypatch.setattr(ga, "store", state.AccountStore(tmp_path))
+    pid = "d" * 32
+    bot, ev = event("*gdaccinfo")
+    owner = ga.owner(bot, ev)
+    summary_payload = {
+        "schemaVersion": 1,
+        "profile": pid,
+        "username": "Stallia",
+        "device": None,
+        "stats": {},
+        "icons": {},
+    }
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": pid,
+                "username": "Stallia",
+                "active": "dev1",
+                "displayDevice": None,
+                "devices": [
+                    {
+                        "id": "dev1",
+                        "platform": "windows",
+                        "seq": 19,
+                        "revision": 19,
+                        "revoked": 0,
+                        "diskKnown": 0,
+                    }
+                ],
+            }
+        ],
+    )
+    import httpx
+
+    service.post("/v1/bot/summary", lambda _: httpx.Response(200, json=summary_payload))
+
+    # Progress-batch-only device must not auto-select and must report a helpful waiting hint.
+    await ga.handle_gdaccinfo(bot, ev)
+    assert remote.selected.lookup(owner) is None
+    assert "等待游戏内完成首次完整同步" in ga.gdaccinfo.finish.await_args.args[0]
+
+    # Once a memory-only snapshot populates stats, auto-selection activates immediately.
+    summary_payload["stats"] = {"stars": 500, "moons": 100, "demons": 10}
+    await ga.handle_gdaccinfo(bot, ev)
+    assert remote.selected.lookup(owner) == pid
+    assert "Stallia" in ga.gdaccinfo.finish.await_args.args[0]
+    assert "500" in ga.gdaccinfo.finish.await_args.args[0]
+
+
+def test_manual_local_opt_out_persists_and_blocks_auto_select(service):
+    owner = "QQ:bot:localchoice"
+    pid = "e" * 32
+    remote.selected.put(owner, pid)
+    remote.run(owner, remote.choose, "0")
+    assert remote.selected.lookup(owner) is None
+
+    # Reload from disk to verify persistence across bot restarts.
+    reloaded = remote.Selections(remote.selected.file_path)
+    assert reloaded.is_manual_local(owner) is True
+    remote.selected = reloaded
+
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": pid,
+                "username": "LocalFirst",
+                "active": "dev1",
+                "displayDevice": None,
+                "devices": [{"id": "dev1", "platform": "windows", "seq": 1, "revoked": 0, "diskKnown": 1}],
+            }
+        ],
+    )
+    assert remote.resolve_selected(owner) is None
+    assert not service.requests
+
+
+def test_pending_pair_survives_restart_and_resolves_on_passive_read(service):
+    from collections import OrderedDict
+
+    owner = "QQ:bot:restarted"
+    pid = "f" * 32
+    service.post("/v1/bot/start", json={"code": "K7ZM4RXAHP93V6QT", "pairing": "p1"})
+    service.post("/v1/bot/pending", json={"state": "pending", "username": "Demo", "platform": "windows"})
+    service.post("/v1/bot/decide", json={"state": "approved"})
+    devices_seq = [
+        [],
+        [
+            {
+                "id": pid,
+                "username": "Demo",
+                "active": "newdev",
+                "displayDevice": None,
+                "devices": [
+                    {
+                        "id": "newdev",
+                        "platform": "windows",
+                        "seq": 1,
+                        "revoked": 0,
+                        "diskKnown": 1,
+                    }
+                ],
+            }
+        ],
+    ]
+    import httpx
+
+    calls = iter(devices_seq)
+    service.post("/v1/bot/profiles", lambda _: httpx.Response(200, json=next(calls)))
+    service.post(
+        "/v1/bot/level",
+        json={
+            "profile": pid,
+            "level": {"namespace": "online", "id": 10565740},
+            "completed": True,
+            "normal": 100,
+        },
+    )
+
+    remote.run(owner, remote.pair, "")
+    remote.run(owner, remote.pair, "查看")
+    remote.run(owner, remote.decide_pair, "p1", "确认")
+    assert remote.selected.pending_pair_devices(owner) == frozenset()
+
+    # Simulate a bot restart losing in-memory pairing sessions and polling tasks.
+    remote._sessions = OrderedDict()
+    remote.selected = remote.Selections(remote.selected.file_path)
+    assert remote.selected.pending_pair_devices(owner) == frozenset()
+
+    # Even a passive group search read picks up the late-synced device automatically.
+    assert remote.read(owner, lambda *_: 0, 10565740) == 100
+    assert remote.selected.lookup(owner) == pid
+    assert remote.selected.pending_pair_devices(owner) is None
+
+
+def test_selections_loads_legacy_file_without_new_keys(tmp_path):
+    path = tmp_path / "selection-remote.json"
+    pid = "1" * 32
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "plugin": "gdaccount",
+                "selected": {"QQ:bot:u1": {"value": pid, "expires_at": None}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = remote.Selections(path)
+    assert not loaded.read_only
+    assert loaded.lookup("QQ:bot:u1") == pid
+    assert not loaded.is_manual_local("QQ:bot:u1")
+    assert loaded.pending_pair_devices("QQ:bot:u1") is None
+
+
+def test_multiple_ready_profiles_does_not_guess_and_sets_hint(service):
+    owner = "QQ:bot:multi"
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": "a" * 32,
+                "username": "Acc1",
+                "active": "d1",
+                "displayDevice": None,
+                "devices": [{"id": "d1", "platform": "windows", "seq": 1, "revoked": 0, "diskKnown": 1}],
+            },
+            {
+                "id": "b" * 32,
+                "username": "Acc2",
+                "active": "d2",
+                "displayDevice": None,
+                "devices": [{"id": "d2", "platform": "android", "seq": 2, "revoked": 0, "diskKnown": 1}],
+            },
+        ],
+    )
+    assert remote.resolve_selected(owner) is None
+    assert remote.selected.lookup(owner) is None
+    assert "多个已同步档案" in (remote.unselected_hint(owner) or "")
+
+
+@pytest.mark.asyncio
+async def test_late_sync_preserves_local_import_while_progress_only_and_upgrades_on_snapshot(
+    service, tmp_path, monkeypatch
+):
+    """A user with a local import keeps it while Mod only sent progress batches, then auto-upgrades once a snapshot arrives."""
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command
+
+    db = state.AccountStore(tmp_path)
+    monkeypatch.setattr(ga, "store", db)
+    monkeypatch.setattr(profile_command, "store", db)
+    bot, ev = event("*gdaccinfo")
+    owner = ga.owner(bot, ev)
+    assert db.replace(owner, save.parse(packed()))
+    monkeypatch.setattr(network, "compare", lambda _: "一致")
+
+    pid = "9" * 32
+    summary_payload = {
+        "schemaVersion": 1,
+        "profile": pid,
+        "username": "InideuX",
+        "device": None,
+        "stats": {},
+        "icons": {},
+    }
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": pid,
+                "username": "InideuX",
+                "active": "dev1",
+                "displayDevice": None,
+                "devices": [
+                    {
+                        "id": "dev1",
+                        "platform": "windows",
+                        "seq": 79,
+                        "revision": 79,
+                        "revoked": 0,
+                        "diskKnown": 0,
+                    }
+                ],
+            }
+        ],
+    )
+    import httpx
+
+    service.post("/v1/bot/summary", lambda _: httpx.Response(200, json=summary_payload))
+
+    await ga.handle_gdaccinfo(bot, ev)
+    assert remote.selected.lookup(owner) is None
+    assert "Demo" in ga.gdaccinfo.finish.await_args.args[0]
+
+    # Once Mod uploads its snapshot, *gdaccinfo upgrades to the synced profile.
+    summary_payload["stats"] = {"stars": 9999, "moons": 200, "demons": 500}
+    await ga.handle_gdaccinfo(bot, ev)
+    assert remote.selected.lookup(owner) == pid
+    assert "InideuX" in ga.gdaccinfo.finish.await_args.args[0]
+    assert "9999" in ga.gdaccinfo.finish.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_late_sync_auto_selects_on_gdprofile_self_and_mention(
+    service, tmp_path, monkeypatch
+):
+    from xiaozu_bot.plugins.gdaccount.commands import profile_command
+    from xiaozu_bot.plugins.gdaccount.services import profile_source
+
+    db = state.AccountStore(tmp_path)
+    monkeypatch.setattr(ga, "store", db)
+    monkeypatch.setattr(profile_command, "store", db)
+    monkeypatch.setattr(profile_source, "store", db)
+    monkeypatch.setattr(profile_command, "_query_cache", profile_source.QueryViewCache(max_entries=4))
+    monkeypatch.setattr(profile_command.b50, "covers", lambda entries: _async_val({}))
+    monkeypatch.setattr(profile_command, "_fetch_online_user", lambda header: _async_val(None))
+
+    pid = "7" * 32
+    owner = "QQ:bot:bluebeaker"
+    service.post(
+        "/v1/bot/profiles",
+        json=[
+            {
+                "id": pid,
+                "username": "BlueBeaker",
+                "active": "dev1",
+                "displayDevice": None,
+                "devices": [
+                    {
+                        "id": "dev1",
+                        "platform": "windows",
+                        "seq": 1,
+                        "revision": 1,
+                        "revoked": 0,
+                        "diskKnown": 1,
+                    }
+                ],
+            }
+        ],
+    )
+    service.post(
+        "/v1/bot/query",
+        json={
+            "schemaVersion": 1,
+            "profile": pid,
+            "cursor": "cur-1",
+            "username": "BlueBeaker",
+            "active": "dev1",
+            "display": {
+                "device": None,
+                "stats": {"stars": 1899, "moons": 14980, "demons": 271},
+                "icons": {},
+            },
+            "devices": [
+                {
+                    "id": "dev1",
+                    "platform": "windows",
+                    "seq": 1,
+                    "revision": 1,
+                    "revoked": 0,
+                    "diskKnown": 1,
+                }
+            ],
+            "current": {"stats": {"stars": 1899, "moons": 14980, "demons": 271}, "icons": {}, "levels": {}},
+            "disk": None,
+            "history": {},
+            "completed": [],
+            "excluded": [],
+            "corrections": {},
+        },
+    )
+
+    result = await profile_command.generate(owner)
+    assert isinstance(result, bytes) and result.startswith(b"\xff\xd8\xff")
+    assert remote.selected.lookup(owner) == pid
+
+
+async def _async_val(value):
+    return value

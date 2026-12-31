@@ -212,29 +212,92 @@ def _draw_background(
     return _base_background(data.left_bg_path).copy()
 
 
+@lru_cache(maxsize=64)
+def _coin_sprite(coin_kind: str, collected: bool, size: int) -> Image.Image | None:
+    """Return a cached RGBA coin sprite (secret gold / verified silver / unverified bronze)."""
+    filename = "secret_coin.png" if coin_kind == "secret" else "user_coin.png"
+    base = _load_static_rgba(RES_DIR / filename)
+    if base is None:
+        return None
+    sprite = base.resize((size, size), Image.Resampling.LANCZOS)
+    if coin_kind == "unverified":
+        r, g, b, a = sprite.split()
+        r = r.point(lambda v: min(255, int(v * 1.02)))
+        g = g.point(lambda v: int(v * 0.72))
+        b = b.point(lambda v: int(v * 0.44))
+        sprite = Image.merge("RGBA", (r, g, b, a))
+    if not collected:
+        r, g, b, a = sprite.split()
+        r = r.point(lambda v: int(v * 0.36))
+        g = g.point(lambda v: int(v * 0.36))
+        b = b.point(lambda v: int(v * 0.38))
+        a = a.point(lambda v: int(v * 0.62))
+        sprite = Image.merge("RGBA", (r, g, b, a))
+    return sprite
+
+
+def _overlaps_badge(box, badge) -> bool:
+    return bool(
+        badge
+        and box[2] + SPACING_SMALL > badge[0]
+        and box[1] < badge[3]
+        and box[3] > badge[1]
+    )
+
+
 def _draw_personal(img, draw, data, font, x, y, right, badge):
+    if not data.id_line:
+        return
     mark = data.personal
-    if not mark or not data.id_line or not 1 <= mark <= 100:
+    has_mark = bool(mark and 1 <= mark <= 100)
+    total_coins = max(0, min(3, int(data.total_coins or 0)))
+    if not has_mark and total_coins <= 0:
         return
     _, top, end, bottom = draw.textbbox((x, y), data.id_line, font=font, stroke_width=OUTLINE_SUB)
-    left = end + SPACING_SMALL
-    if mark == 100:
-        with Image.open(RES_DIR / "GJ_completesIcon_001.png") as source:
-            height = bottom - top
-            width = max(1, round(height * source.width / source.height))
-            icon = source.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
-        box = (left, top, left + width, bottom)
-    else:
-        text = f"{mark}%"
-        start = (left + OUTLINE_SUB, y)
-        box = draw.textbbox(start, text, font=font, stroke_width=OUTLINE_SUB)
-    if box[2] > right or (badge and box[2] + SPACING_SMALL > badge[0]
-            and box[1] < badge[3] and box[3] > badge[1]):
+    cursor = end + SPACING_SMALL
+    if has_mark:
+        if mark == 100:
+            with Image.open(RES_DIR / "GJ_completesIcon_001.png") as source:
+                height = bottom - top
+                width = max(1, round(height * source.width / source.height))
+                icon = source.convert("RGBA").resize((width, height), Image.Resampling.LANCZOS)
+            box = (cursor, top, cursor + width, bottom)
+        else:
+            text = f"{mark}%"
+            start = (cursor + OUTLINE_SUB, y)
+            box = draw.textbbox(start, text, font=font, stroke_width=OUTLINE_SUB)
+        if box[2] <= right and not _overlaps_badge(box, badge):
+            if mark == 100:
+                _alpha_composite_at(img, icon, (int(cursor), int(top)))
+            else:
+                draw_outlined_text(draw, start, text, font, fill="#FFD700", outline_width=OUTLINE_SUB)
+            cursor = box[2] + 12
+
+    if total_coins <= 0:
         return
-    if mark == 100:
-        _alpha_composite_at(img, icon, (int(left), int(top)))
-    else:
-        draw_outlined_text(draw, start, text, font, fill="#FFD700", outline_width=OUTLINE_SUB)
+    lit = (
+        max(0, min(total_coins, data.collected_coins))
+        if isinstance(data.collected_coins, int) and not isinstance(data.collected_coins, bool)
+        else 0
+    )
+    center_y = (top + bottom) / 2
+    default_size = max(24, min(int(bottom - top), 36))
+    chosen: tuple[int, int] | None = None
+    for coin_size, coin_gap in ((default_size, 4), (28, 3)):
+        strip_w = total_coins * coin_size + (total_coins - 1) * coin_gap
+        cy0 = round(center_y - coin_size / 2)
+        cbox = (cursor, cy0, cursor + strip_w, cy0 + coin_size)
+        if cbox[2] <= right and not _overlaps_badge(cbox, badge):
+            chosen = (coin_size, coin_gap)
+            break
+    if chosen is None:
+        return
+    coin_size, coin_gap = chosen
+    cy0 = round(center_y - coin_size / 2)
+    for idx in range(total_coins):
+        sprite = _coin_sprite(data.coin_kind, idx < lit, coin_size)
+        if sprite is not None:
+            _alpha_composite_at(img, sprite, (int(cursor + idx * (coin_size + coin_gap)), int(cy0)))
 
 
 def _draw_main_panel(
@@ -775,7 +838,11 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
 
 
 async def create_level_card(
-    level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
+    level_id: int,
+    gdlevel: GDLevel | None = None,
+    *,
+    personal: int | None = None,
+    personal_coins: int | None = None,
 ) -> tuple[Image.Image, LevelRenderData]:
     """Render a card and return the data needed to render it again."""
     fetched = await _fetch_all_data(level_id, gdlevel)
@@ -785,13 +852,26 @@ async def create_level_card(
                     or (fetched.gddl_info and fetched.gddl_info.is_pemon()))
         if personal == 100 or not platform:
             data.personal = personal
+    if (
+        isinstance(personal_coins, int)
+        and not isinstance(personal_coins, bool)
+        and 0 <= personal_coins <= 3
+    ):
+        data.collected_coins = personal_coins
     image = await measure("draw", asyncio.to_thread(create_level_image, data))
     return image, data
 
 
 async def create_image_from_gdlevel(
-    level_id: int, gdlevel: GDLevel | None = None, *, personal: int | None = None
+    level_id: int,
+    gdlevel: GDLevel | None = None,
+    *,
+    personal: int | None = None,
+    personal_coins: int | None = None,
 ) -> Image.Image:
     """Render a standalone level card without sending it."""
-    image, _ = await create_level_card(level_id, gdlevel, personal=personal)
+    kwargs: dict[str, object] = {"personal": personal}
+    if personal_coins is not None:
+        kwargs["personal_coins"] = personal_coins
+    image, _ = await create_level_card(level_id, gdlevel, **kwargs)
     return image

@@ -43,7 +43,8 @@ HELP_TEXT = (
     "• *gdconfig completed <exclude|restore> <关卡> — 取消或恢复通关\n"
     "• *gdconfig 2p solo <关卡> — 声明单人通关双人关\n"
     "• *gdconfig 2p duo <关卡> — 撤销 Solo 声明，恢复默认 Duo\n"
-    "示例：*gdconfig mode both / *gdconfig hardest Bloodbath\n"
+    "• *gdconfig hide <on|off> — 隐藏个人档案，禁止他人主动查询导入/同步数据\n"
+    "示例：*gdconfig mode both / *gdconfig hardest Bloodbath / *gdconfig hide on\n"
     "选定关卡后立即生效，反馈附撤销命令。下调已通关关卡的 PB 会同时取消通关。\n"
     "修改后请发送 *gdprofile 查看效果。"
 )
@@ -127,7 +128,10 @@ def _format_level_id(namespace: str, level_id: int) -> str:
 
 def _lookup_author(namespace: str, level_id: int) -> str | None:
     if namespace == "official":
-        return "RobTop"
+        from ...gdlevelsearch.api.official_levels import get_official_meta
+
+        meta = get_official_meta(level_id)
+        return meta.author if meta is not None else "RobTop"
     from ...gdlevelsearch.api import cache, gddl_store, platapi
 
     row = gddl_store.get_by_id(level_id)
@@ -151,7 +155,7 @@ def _active_selection_meta(owner: str) -> tuple[str | None, str, int] | None:
     with remote._locks[hash(owner) % len(remote._locks)]:
         if remote.selected.read_only:
             raise remote.ServiceError(remote.UNAVAILABLE)
-        profile_id = remote.selected.lookup(owner)
+        profile_id = remote.resolve_selected(owner)
         version = remote.selection_version(owner)
         if profile_id is not None:
             return profile_id, config_store.profile_key(owner, profile_id), version
@@ -169,7 +173,7 @@ def _load_active_bundle(
     with remote._locks[hash(owner) % len(remote._locks)]:
         if remote.selected.read_only:
             raise remote.ServiceError(remote.UNAVAILABLE)
-        profile_id = remote.selected.lookup(owner)
+        profile_id = remote.resolve_selected(owner)
         version = remote.selection_version(owner)
         if profile_id is None:
             if store.profiles.read_only:
@@ -253,15 +257,45 @@ def _status_sync(owner: str) -> str:
         )
     view_label = _VIEW_LABELS.get(model.header.profile_mode, model.header.profile_mode)
     name = model.header.username or "未命名"
+    hidden = config_store.prefs_store.is_hidden(owner)
+    privacy_line = (
+        "档案隐私：已隐藏（禁止他人主动查询导入/同步数据）"
+        if hidden
+        else "档案隐私：公开可查"
+    )
     lines = [
         f"档案：{name} · {view_label}",
         f"展示模式：{model.top.display_mode}",
+        privacy_line,
         _format_hardest_line("Classic", model.top.classic, model.top.display_mode),
         _format_hardest_line("Plat", model.top.plat, model.top.display_mode),
         *_active_adjustments(bundle.account, catalog),
         HELP_HINT,
     ]
     return "\n".join(lines)
+
+
+def _set_hide_sync(owner: str, arg: str) -> str:
+    token = arg.strip().casefold()
+    if not token:
+        hidden = config_store.prefs_store.is_hidden(owner)
+        state_text = "已隐藏（禁止他人主动查询导入/同步数据）" if hidden else "公开可查"
+        return f"当前档案隐私：{state_text}\n用法：*gdconfig hide on 或 *gdconfig hide off"
+    if token in ("on", "true", "1", "开", "开启"):
+        target = True
+    elif token in ("off", "false", "0", "关", "关闭"):
+        target = False
+    else:
+        return "用法：*gdconfig hide on 或 *gdconfig hide off"
+    previous = config_store.prefs_store.set_hidden(owner, target)
+    undo = _undo([f"hide {'on' if previous else 'off'}"]) if previous != target else ""
+    if target:
+        return (
+            "已开启档案隐藏：他人无法主动查询你的导入/同步档案"
+            "（按 GD 用户名查询将回退公开资料），本人查询不受影响。"
+            f"{undo}"
+        )
+    return f"已关闭档案隐藏：恢复允许他人通过 *gdprofile 查询你的档案。{undo}"
 
 
 def _set_mode_sync(owner: str, mode_arg: str) -> str:
@@ -876,6 +910,11 @@ async def handle_command(
             if len(parts) != 1:
                 return "用法：*gdconfig mode <auto|classic|plat|both>"
             return await asyncio.to_thread(_set_mode_sync, owner, parts[0])
+        if sub == "hide":
+            parts = rest.split()
+            if len(parts) > 1:
+                return "用法：*gdconfig hide <on|off>"
+            return await asyncio.to_thread(_set_hide_sync, owner, parts[0] if parts else "")
         if sub == "hardest":
             if not rest:
                 return "用法：*gdconfig hardest <关卡ID或关卡名> 或 *gdconfig hardest <classic|plat> auto"

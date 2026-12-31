@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
+from ...gdlevelsearch.api import official_levels
 from ...gdlevelsearch.render import iconrender
 from ...gdlevelsearch.render.icons import FORMS
 from ...gdlevelsearch.render.theme import DEMON_DIFFICULTY, RES_DIR
@@ -274,7 +275,7 @@ def _header(canvas, draw, player, height):
 
 
 def _cover(canvas, images, entry, x, y, w, h, face_dy=None):
-    key = ("official", entry.level_id) if entry.namespace == "official" else entry.level_id
+    key = official_levels.cover_key(entry.namespace, entry.level_id)
     data = images.get(key)
     thumb = None
     if data:

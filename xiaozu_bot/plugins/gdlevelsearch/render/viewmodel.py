@@ -35,6 +35,9 @@ class LevelRenderData:
     creator_line: str = ""
     id_line: str = ""
     personal: int | None = None
+    total_coins: int = 0
+    coin_kind: str = "verified"  # "secret" | "verified" | "unverified"
+    collected_coins: int | None = None
     rank_line: str = ""
     tier_prefix: str = ""
     tier_category_line: str = ""
@@ -436,10 +439,27 @@ def _build_render_data(data: FetchedData) -> LevelRenderData:
     title_text, line1, line2, tier_icon_path, skill_icons = _resolve_card_info(data)
     detail_text = _resolve_sidebar_text(data)
 
+    total_coins = 0
+    coin_kind = "verified"
+    if data.level_id in (1, 2, 3):
+        total_coins = 3
+        coin_kind = "secret"
+    elif data.gdlevel is not None:
+        raw_coins = getattr(data.gdlevel, "coins", 0)
+        if isinstance(raw_coins, int) and not isinstance(raw_coins, bool):
+            total_coins = max(0, min(3, raw_coins))
+        coin_kind = (
+            "verified"
+            if getattr(data.gdlevel, "verified_coins", False)
+            else "unverified"
+        )
+
     return LevelRenderData(
         level_line=level_line,
         creator_line=creator_line,
         id_line=id_line,
+        total_coins=total_coins,
+        coin_kind=coin_kind,
         rank_line=rank_line,
         tier_category_line=tier_category_line,
         skillset_line=skillset_line,

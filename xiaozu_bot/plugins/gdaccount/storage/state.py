@@ -342,6 +342,18 @@ class AccountStore:
             corrections=config_store.prefs_store.get_local_corrections(key),
         )
 
+    def status_and_coins(self, key, level_id):
+        if self.profiles.read_only:
+            return None, None
+        from . import config_store
+
+        profile = self.profiles.lookup(key)
+        corrections = config_store.prefs_store.get_local_corrections(key)
+        return (
+            read_model.status(profile, level_id, corrections=corrections),
+            read_model.level_coins(profile, level_id, corrections=corrections),
+        )
+
     def exclusions(self, key):
         if self.profiles.read_only:
             return None

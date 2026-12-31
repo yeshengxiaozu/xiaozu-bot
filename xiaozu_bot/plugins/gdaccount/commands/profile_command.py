@@ -232,6 +232,7 @@ def _build_view_with_prefs(
 
 def _load(owner):
     with remote._locks[hash(owner) % len(remote._locks)]:
+        remote.resolve_selected(owner)
         selection = _selection(owner)
         version = remote.selection_version(owner)
         bundle = profile_source.load_profile_bundle(
@@ -317,36 +318,45 @@ def _load_candidate(candidate: _Candidate):
     )
 
 
+def _is_hidden_from(caller_owner: str, target_owner: str) -> bool:
+    return target_owner != caller_owner and config_store.prefs_store.is_hidden(
+        target_owner
+    )
+
+
 def _load_by_owner_id(caller_owner: str, target_user_id: str):
     """Resolve an owner by QQ user_id (preferring caller's adapter and bot)."""
     prefix = caller_owner.rsplit(":", 1)[0] + ":"
     exact_owner = prefix + target_user_id
 
-    if not remote.selected.read_only and remote.selected.lookup(exact_owner) is not None:
-        return _load(exact_owner), False
-    if not store.profiles.read_only:
-        exact_local = store.profiles.lookup(exact_owner)
-        if exact_local is not None:
-            return (
-                _load_candidate(
-                    _Candidate(
-                        kind="local",
-                        owner=exact_owner,
-                        profile_id=None,
-                        stats=exact_local.get("stats") or {},
-                        timestamp=_parse_timestamp(
-                            (exact_local.get("snapshot") or {}).get("imported_at")
-                        ),
-                        completed_count=_local_completed_count(exact_local),
-                        local_profile=exact_local,
-                    )
-                ),
-                False,
-            )
+    if not _is_hidden_from(caller_owner, exact_owner):
+        if not remote.selected.read_only and remote.resolve_selected(exact_owner) is not None:
+            return _load(exact_owner), False
+        if not store.profiles.read_only:
+            exact_local = store.profiles.lookup(exact_owner)
+            if exact_local is not None:
+                return (
+                    _load_candidate(
+                        _Candidate(
+                            kind="local",
+                            owner=exact_owner,
+                            profile_id=None,
+                            stats=exact_local.get("stats") or {},
+                            timestamp=_parse_timestamp(
+                                (exact_local.get("snapshot") or {}).get("imported_at")
+                            ),
+                            completed_count=_local_completed_count(exact_local),
+                            local_profile=exact_local,
+                        )
+                    ),
+                    False,
+                )
 
     candidates: list[_Candidate] = []
     for owner, profile in _snapshot_local_profiles():
-        if owner.rsplit(":", 1)[-1] == target_user_id:
+        if owner.rsplit(":", 1)[-1] == target_user_id and not _is_hidden_from(
+            caller_owner, owner
+        ):
             candidates.append(
                 _Candidate(
                     kind="local",
@@ -361,7 +371,9 @@ def _load_by_owner_id(caller_owner: str, target_user_id: str):
     remote_failed = False
     if _remote_configured():
         for owner, profile_id in _snapshot_remote_selections():
-            if owner.rsplit(":", 1)[-1] != target_user_id:
+            if owner.rsplit(":", 1)[-1] != target_user_id or _is_hidden_from(
+                caller_owner, owner
+            ):
                 continue
             _, _, view, failed = _fetch_remote_summary((owner, profile_id))
             remote_failed = remote_failed or failed
@@ -401,6 +413,8 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
 
     candidates: list[_Candidate] = []
     for owner, profile in _snapshot_local_profiles():
+        if _is_hidden_from(caller_owner, owner):
+            continue
         account = profile.get("account") or {}
         if _matches_gd_target(account.get("username"), target):
             candidates.append(
@@ -424,6 +438,8 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
     # Check the local remote index first; only scan unindexed/stale entries on miss.
     seen_remote_profiles: set[str] = set()
     for owner, entry in idx_snapshot.items():
+        if _is_hidden_from(caller_owner, owner):
+            continue
         profile_id = entry.get("profile")
         if not profile_id or active_by_owner.get(owner) != profile_id:
             remote.drop_index(owner)
@@ -447,6 +463,8 @@ def _load_target(caller_owner: str, target: str, *, is_mention: bool = False):
         to_scan: list[tuple[str, str]] = []
         seen_scan_profiles: set[str] = set(seen_remote_profiles)
         for owner, profile_id in selections:
+            if _is_hidden_from(caller_owner, owner):
+                continue
             if profile_id in seen_scan_profiles:
                 continue
             entry = idx_snapshot.get(owner)
@@ -855,11 +873,12 @@ async def generate(
                         else ""
                     )
                     label = "该用户" if is_mention else query
-                    return f"未找到 {label} 的档案，可能不存在或尚未导入/同步。{hint}"
+                    return f"未找到 {label} 的档案，可能不存在、尚未导入/同步或已隐藏。{hint}"
             else:
                 loaded = await asyncio.to_thread(_load, owner)
                 if loaded is None:
-                    return "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入。"
+                    hint = remote.unselected_hint(owner)
+                    return hint or "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入。"
 
             target_owner, selection, version, model = loaded
             entries = [

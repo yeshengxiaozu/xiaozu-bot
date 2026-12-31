@@ -199,3 +199,94 @@ def test_missing_manual_hardest_field_is_tolerated():
     merged = model.apply_changes(view, patch)
     assert merged["cursor"] == "c2"
     assert merged["manualHardest"] is None
+
+
+def test_level_coins_service_local_and_gdsearch_rendering():
+    from xiaozu_bot.plugins.gdlevelsearch.api.gdapi import OFFICIAL_LEVELS
+    from xiaozu_bot.plugins.gdlevelsearch.render import draw, viewmodel
+
+    svc = {
+        "schemaVersion": 1,
+        "profile": "p",
+        "level": {"namespace": "online", "id": 10565740},
+        "normal": 100,
+        "practice": 100,
+        "completed": True,
+        "excluded": False,
+        "collectedCoins": 2,
+    }
+    assert model.service_level_coins(svc, "p", 10565740) == 2
+    assert model.service_level_coins({**svc, "excluded": True}, "p", 10565740) is None
+    assert model.service_level_coins({k: v for k, v in svc.items() if k != "collectedCoins"}, "p", 10565740) is None
+
+    local_prof = {
+        "levels": {
+            "online:10565740": {
+                "completed": True,
+                "normal_percent": 100,
+                "coins": 3,
+                "sources": {"normal": {"coins": 3}},
+            },
+            "official:14": {
+                "completed": True,
+                "normal_percent": 100,
+                "coins": 0,
+                "sources": {"normal": {"coins": 0}},
+            },
+        }
+    }
+    assert model.level_coins(local_prof, 10565740) == 3
+    assert model.level_coins(local_prof, 10565740, corrections={"online:10565740": {"excluded": True}}) is None
+    assert model.level_coins(local_prof, 1) == 0
+
+    # Official demons expose 3 secret coins in gdsearch viewmodel.
+    official_vm = viewmodel._build_render_data(
+        viewmodel.FetchedData(level_id=1, gdlevel=OFFICIAL_LEVELS[1])
+    )
+    assert official_vm.total_coins == 3
+    assert official_vm.coin_kind == "secret"
+
+    # 0/0 renders identically to baseline; 0/3 renders dimmed slots; 2/3 differs from 0/3 & 3/3.
+    base = viewmodel.LevelRenderData(
+        level_line="Demo",
+        creator_line="By Me",
+        id_line="Level ID: 10565740 (1:50)",
+        personal=100,
+    )
+    img_0_0 = draw.create_level_image(base).tobytes()
+    img_0_3 = draw.create_level_image(
+        viewmodel.LevelRenderData(
+            level_line="Demo",
+            creator_line="By Me",
+            id_line="Level ID: 10565740 (1:50)",
+            personal=100,
+            total_coins=3,
+            coin_kind="verified",
+            collected_coins=0,
+        )
+    ).tobytes()
+    img_2_3 = draw.create_level_image(
+        viewmodel.LevelRenderData(
+            level_line="Demo",
+            creator_line="By Me",
+            id_line="Level ID: 10565740 (1:50)",
+            personal=100,
+            total_coins=3,
+            coin_kind="verified",
+            collected_coins=2,
+        )
+    ).tobytes()
+    img_3_3 = draw.create_level_image(
+        viewmodel.LevelRenderData(
+            level_line="Demo",
+            creator_line="By Me",
+            id_line="Level ID: 10565740 (1:50)",
+            personal=100,
+            total_coins=3,
+            coin_kind="verified",
+            collected_coins=3,
+        )
+    ).tobytes()
+    assert img_0_3 != img_0_0
+    assert img_2_3 != img_0_3
+    assert img_3_3 != img_2_3

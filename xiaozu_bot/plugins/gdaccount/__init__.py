@@ -240,13 +240,17 @@ async def handle_gdaccinfo(bot: Bot, event: Event):
     if error := prepare_command(bot, event):
         await gdaccinfo.finish(error)
         return
-    reply = await asyncio.to_thread(remote.run, owner(bot, event), remote.summary)
+    user = owner(bot, event)
+    reply = await asyncio.to_thread(remote.run, user, remote.summary)
     if reply is not None:
         await gdaccinfo.finish(reply)
         return
-    profile = await asyncio.to_thread(store.profiles.lookup, owner(bot, event))
+    profile = await asyncio.to_thread(store.profiles.lookup, user)
     if not profile:
-        await gdaccinfo.finish("暂无档案，请先 *gdimport。")
+        hint = remote.unselected_hint(user)
+        await gdaccinfo.finish(
+            hint or "暂无档案，请先 *gdlink 绑定同步，或 *gdimport 导入存档。"
+        )
         return
     stats = profile["stats"]
     when = (
@@ -276,6 +280,12 @@ def owner(bot, event):
 
 def status(bot, event, level_id):
     return remote.read(owner(bot, event), store.status, level_id)
+
+
+def status_and_coins(bot, event, level_id):
+    return remote.read_status_and_coins(
+        owner(bot, event), store.status_and_coins, level_id
+    )
 
 
 def exclusions(bot, event):
@@ -372,6 +382,7 @@ async def handle_gdb50(bot: Bot, event: Event):
     user = owner(bot, event)
 
     def load_with_selection(user, session):
+        remote.resolve_selected(user)
         selection = profile_command._selection(user)
         version = remote.selection_version(user)
         data = b50.profile(user, session)
@@ -382,7 +393,10 @@ async def handle_gdb50(bot: Bot, event: Event):
         await gdb50.finish(data)
         return
     if data is None:
-        await gdb50.finish("当前档案不可用。请检查同步服务，或私聊 *gdlink 绑定、*gdimport 导入。")
+        hint = remote.unselected_hint(user)
+        await gdb50.finish(
+            hint or "当前档案不可用。请检查同步服务，或私聊 *gdlink 绑定、*gdimport 导入。"
+        )
         return
     selection, version, payload = data
     result = await b50.generate(*payload)

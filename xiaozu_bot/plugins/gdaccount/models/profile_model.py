@@ -15,6 +15,17 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from ...gdlevelsearch.api.official_levels import (
+    OFFICIAL_DEMON_IDS as _MAIN_DEMON_IDS,
+)
+from ...gdlevelsearch.api.official_levels import (
+    OFFICIAL_ID_TO_GDDL_SLOT as _OFFICIAL_TO_GDDL_ID,
+)
+from ...gdlevelsearch.api.official_levels import (
+    OFFICIAL_MAIN_LEVEL_NAMES,
+    get_official_meta,
+    resolve_level_face_index,
+)
 from . import plat_ranking, read_model
 
 if TYPE_CHECKING:
@@ -57,36 +68,8 @@ _STARS_TO_NON_DEMON: dict[int, str] = {
     9: "insane",
 }
 
-# Static official main level names (1..22) so offline lookups never hit network.
-OFFICIAL_MAIN_LEVEL_NAMES: dict[int, str] = {
-    1: "Stereo Madness",
-    2: "Back on Track",
-    3: "Polargeist",
-    4: "Dry Out",
-    5: "Base After Base",
-    6: "Can't Let Go",
-    7: "Jumper",
-    8: "Time Machine",
-    9: "Cycles",
-    10: "xStep",
-    11: "Clutterfunk",
-    12: "Theory of Everything",
-    13: "Electroman Adventures",
-    14: "Clubstep",
-    15: "Electrodynamix",
-    16: "Hexagon Force",
-    17: "Blast Processing",
-    18: "Theory of Everything 2",
-    19: "Geometrical Dominator",
-    20: "Deadlocked",
-    21: "Fingerdash",
-    22: "Dash",
-}
-# Main level rewards do not follow the online difficulty scale.
-_MAIN_FACES = (0, 2, 2, 3, 3, 4, 4, 6, 6, 6, 8, 8, 8, 8, 10, 8, 8, 6, 10, 6, 10, 8, 8)
-_OFFICIAL_TO_GDDL_ID: dict[int, int] = {
-    official_num: gddl_id for gddl_id, official_num in read_model.OFFICIAL.items()
-}
+# Official level metadata (names, faces, demon ids, GDDL slots) is imported
+# from gdlevelsearch.api.official_levels as the single source of truth.
 
 # Threshold constants from docs/PROFILE.md and ACTIVITY_API.md.
 EXPECTED_ACTIVITY_WINDOW = "rolling168h"
@@ -572,6 +555,7 @@ class NormalizedSource:
     length: int | None
     demon_difficulty: str | None = None
     progress_deltas: tuple[int, ...] | None = None
+    collected_coins: int | None = None
 
 
 @dataclass(frozen=True)
@@ -591,6 +575,7 @@ class NormalizedLevel:
     mode_conflict: bool
     demon_difficulty: str | None = None
     level_name: str | None = None
+    collected_coins: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1041,6 +1026,10 @@ def _build_normalized_service_level(
             if dk88 is not None:
                 progress_deltas = _parse_progress_deltas(dk88)
 
+        src_coins = _extract_int_field(row.get("collectedCoins"), minimum=0, maximum=3)
+        if src_coins is None and drow:
+            src_coins = _extract_int_field(drow.get("collectedCoins"), minimum=0, maximum=3)
+
         if namespace == "online":
             lname = read_model.clean_level_name(best.get("levelName"))
             if lname is None and row:
@@ -1066,6 +1055,7 @@ def _build_normalized_service_level(
             length=length,
             demon_difficulty=demon_diff,
             progress_deltas=progress_deltas,
+            collected_coins=src_coins,
         )
 
     normal_src = normalized_sources.get("normal")
@@ -1086,6 +1076,12 @@ def _build_normalized_service_level(
     stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
         _merge_source_metadata(normalized_sources)
     )
+    coin_vals = [
+        src.collected_coins
+        for src in normalized_sources.values()
+        if src.collected_coins is not None
+    ]
+    level_coins = None if is_excluded else (max(coin_vals) if coin_vals else None)
     return NormalizedLevel(
         original_key=original_key,
         namespace=namespace,
@@ -1102,6 +1098,7 @@ def _build_normalized_service_level(
         length_conflict=length_conflict,
         mode_conflict=mode_conflict,
         demon_difficulty=demon_diff,
+        collected_coins=level_coins,
     )
 
 
@@ -1402,6 +1399,9 @@ def normalize_local_profile(
                 progress_deltas=_parse_progress_deltas(
                     row.get("progress_deltas") or row.get("k88")
                 ),
+                collected_coins=_extract_int_field(
+                    row.get("coins"), minimum=0, maximum=3
+                ),
             )
 
         stars, length, stars_conflict, length_conflict, mode_conflict, demon_diff = (
@@ -1409,6 +1409,14 @@ def normalize_local_profile(
         )
         if demon_diff is None:
             demon_diff = _normalize_demon_difficulty(rec.get("demon_difficulty"))
+        local_coins = _extract_int_field(rec.get("coins"), minimum=0, maximum=3)
+        if local_coins is None:
+            src_coin_vals = [
+                src.collected_coins
+                for src in normalized_sources.values()
+                if src.collected_coins is not None
+            ]
+            local_coins = max(src_coin_vals) if src_coin_vals else None
         levels[original_key] = NormalizedLevel(
             original_key=original_key,
             namespace=namespace,
@@ -1427,6 +1435,7 @@ def normalize_local_profile(
             length_conflict=length_conflict,
             mode_conflict=mode_conflict,
             demon_difficulty=demon_diff,
+            collected_coins=None if is_excluded else local_coins,
         )
 
     stats = {
@@ -1557,10 +1566,11 @@ def classify_level(
 ) -> ClassifiedLevel:
     """Classify one deduplicated level using current metadata and local snapshots."""
     if namespace == "official":
+        meta = get_official_meta(level_id)
         return ClassifiedLevel(
             namespace="official",
             level_id=level_id,
-            mode="classic",
+            mode=meta.mode if meta is not None else "classic",
             mode_source="official",
             category="official",
             demon_difficulty=None,
@@ -2401,7 +2411,7 @@ def _build_collection(
 # ---------------------------------------------------------------------------
 
 
-_MAIN_DEMON_IDS = frozenset({14, 18, 20})
+# _MAIN_DEMON_IDS is imported from gdlevelsearch.api.official_levels.
 
 
 def _normal_clear(level: NormalizedLevel) -> bool:
@@ -2695,8 +2705,12 @@ def build_profile_model(
         entry = _manual_hardest_entry(m_level, m_class, side, catalog)
         face = getattr(prefs, f"{side}_hardest_face")
         if m_level.namespace == "official":
-            face = _MAIN_FACES[m_level.level_id] if m_level.level_id < len(_MAIN_FACES) else 0
-            if face == 10 and entry.demon_difficulty:
+            face = resolve_level_face_index(
+                namespace="official",
+                level_id=m_level.level_id,
+                demon_difficulty=entry.demon_difficulty,
+            )
+            if entry.demon_difficulty and m_level.level_id in _MAIN_DEMON_IDS:
                 face = None
         elif m_level.level_id in catalog.corrections:
             face = catalog.corrections[m_level.level_id].face

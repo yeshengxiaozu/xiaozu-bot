@@ -24,6 +24,7 @@ from ..constants import (
     USER_AGENT,
 )
 from . import cache
+from .official_levels import GDDL_SLOT_TO_OFFICIAL_ID, official_thumbnail_id
 
 THUMB_RETRIES = HTTP_RETRY_ATTEMPTS
 # levelthumbs fails on direct/TUN paths in production, so prefer the proxy first.
@@ -69,8 +70,10 @@ def _thumbnail_id_for(level_id: int | None) -> str:
     """
     if level_id is None:
         return ""
-    if 0 <= level_id <= 3:
-        return ["0", "14", "18", "20"][level_id]
+    if level_id == 0:
+        return "0"
+    if level_id in GDDL_SLOT_TO_OFFICIAL_ID:
+        return str(GDDL_SLOT_TO_OFFICIAL_ID[level_id])
     return str(level_id)
 
 
@@ -234,9 +237,17 @@ async def fetch_thumbnail(level_id: int | str) -> bytes | None:
 
 async def fetch_main_level_thumbnail(number: int) -> bytes | None:
     """Main level numbers already match the thumbnail service, unlike GDDL slots."""
-    if type(number) is not int or not 1 <= number <= 22:
+    thumb_id = official_thumbnail_id(number)
+    if thumb_id is None:
         return None
-    return await _fetch_by_id(str(number))
+    return await _fetch_by_id(thumb_id)
+
+
+async def fetch_level_thumbnail(namespace: str, level_id: int) -> bytes | None:
+    """Unified thumbnail entry point for both official and online levels."""
+    if namespace == "official":
+        return await fetch_main_level_thumbnail(level_id)
+    return await fetch_thumbnail(level_id)
 
 
 async def _fetch_by_id(thumbnail_id: str) -> bytes | None:

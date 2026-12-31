@@ -6,11 +6,12 @@ classification, unified Plat ranking, and profile_activity A1-A5 rules.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...gdlevelsearch.api import official_levels
 from . import profile_activity, profile_model
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
@@ -54,6 +55,7 @@ class ProgressionStep:
     percent: int  # cumulative PB percentage (1..100)
     delta: int  # positive step gain from previous milestone
     is_recent: bool = False
+    achieved_date: str | None = None  # MM-DD in UTC+8 from live pb_events when known
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,12 @@ class SingleLevelProgressModel:
     active_sources: tuple[LevelSourceSummary, ...]
     show_sources: bool
     face_index: int | None = None
+    completed_date_label: str | None = None
+    collected_coins: int | None = None
+    total_coins: int = 0
+    coin_kind: str = "verified"  # "secret" | "verified" | "unverified"
+    progression_source: str = "k88"  # "k88" | "events" | "k88+events"
+    is_full_fluke: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,6 +155,106 @@ def _format_beijing_mmdd(raw_iso: Any) -> str | None:
     return dt.strftime("%m-%d")
 
 
+def _format_beijing_ymd(raw_iso: Any) -> str | None:
+    ms = profile_activity.parse_utc_ms(raw_iso)
+    if ms is None:
+        return None
+    dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(_BEIJING_TZ)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _format_completion_date(item: Mapping[str, Any] | None) -> str | None:
+    """Format strictly observed completion date/bounds from /v1/bot/progress (no estimates)."""
+    if not isinstance(item, Mapping):
+        return None
+    exact = _format_beijing_ymd(item.get("completedAt"))
+    if exact is not None:
+        return exact
+    lo = _format_beijing_ymd(item.get("lowerAt"))
+    hi = _format_beijing_ymd(item.get("upperAt"))
+    if lo is None or hi is None:
+        return None
+    if lo == hi:
+        return lo
+    if lo[:4] == hi[:4]:
+        return f"{lo[5:]} ~ {hi[5:]}"
+    return f"{lo} ~ {hi}"
+
+
+def _build_event_milestones(
+    events: Sequence[Mapping[str, Any]] | None,
+    *,
+    mode: str,
+    effective_pb: int | None,
+    is_restricted: bool,
+    seven_day_pb_before: int | None,
+) -> tuple[ProgressionStep, ...]:
+    """Reconstruct monotonic PB progression steps from real /v1/bot/progress events."""
+    if not events:
+        return ()
+    if is_restricted and effective_pb is None:
+        return ()
+    cap = effective_pb if (is_restricted and effective_pb is not None) else 100
+    steps: list[ProgressionStep] = []
+    running = 0
+    for row in events:
+        if not isinstance(row, Mapping):
+            continue
+        after = profile_model._extract_int_field(row.get("after"), minimum=1, maximum=100)
+        if after is None or after > cap or after <= running:
+            continue
+        delta = after - running
+        running = after
+        is_recent = seven_day_pb_before is not None and running > seven_day_pb_before
+        steps.append(
+            ProgressionStep(
+                index=len(steps) + 1,
+                percent=running,
+                delta=delta,
+                is_recent=is_recent,
+                achieved_date=_format_beijing_mmdd(row.get("achievedAt")),
+            )
+        )
+        if running >= cap:
+            break
+    if mode == "plat" and not any(1 <= s.percent <= 99 for s in steps):
+        return ()
+    return tuple(steps)
+
+
+def _attach_event_dates(
+    steps: tuple[ProgressionStep, ...],
+    events: Sequence[Mapping[str, Any]] | None,
+    *,
+    cap: int,
+) -> tuple[tuple[ProgressionStep, ...], bool]:
+    """Attach observed achievedAt MM-DD dates from pb_events onto matching k88 steps."""
+    if not steps or not events:
+        return steps, False
+    date_by_pct: dict[int, str] = {}
+    for row in events:
+        if not isinstance(row, Mapping):
+            continue
+        after = profile_model._extract_int_field(row.get("after"), minimum=1, maximum=cap)
+        if after is None or after in date_by_pct:
+            continue
+        mmdd = _format_beijing_mmdd(row.get("achievedAt"))
+        if mmdd is not None:
+            date_by_pct[after] = mmdd
+    if not date_by_pct:
+        return steps, False
+    matched = False
+    enriched: list[ProgressionStep] = []
+    for step in steps:
+        dt = date_by_pct.get(step.percent)
+        if dt is not None:
+            matched = True
+            enriched.append(replace(step, achieved_date=dt))
+        else:
+            enriched.append(step)
+    return tuple(enriched), matched
+
+
 def _level_badges(
     *,
     namespace: str,
@@ -164,7 +272,8 @@ def _level_badges(
         return "Official", None
 
     if correction := catalog.corrections.get(level_id):
-        return f"{correction.stars}★", None
+        unit = "Star" if correction.stars == 1 else "Stars"
+        return f"{correction.stars} {unit}", None
 
     if classified.is_unrated:
         if classified.mode == "plat":
@@ -191,7 +300,8 @@ def _level_badges(
         if classified.demon_difficulty:
             return f"{prefix}{classified.demon_difficulty} Demon", None
         if stars is not None and stars > 0:
-            return f"{stars}★", None
+            unit = "Star" if stars == 1 else "Stars"
+            return f"{stars} {unit}", None
         return (variant or None), None
 
     if classified.mode == "plat":
@@ -405,6 +515,11 @@ def build_single_level_progress(
     *,
     author: str | None = None,
     activity_view: Mapping[str, Any] | None = None,
+    completion_item: Mapping[str, Any] | None = None,
+    pb_events: Sequence[Mapping[str, Any]] | None = None,
+    total_coins: int | None = None,
+    coin_kind: str | None = None,
+    icons_override: Mapping[str, Any] | None = None,
 ) -> SingleLevelProgressModel:
     """Build the single-level *gdprogress view model (no Practice PB)."""
     if account.solo_levels and catalog.solo_levels != account.solo_levels:
@@ -418,10 +533,29 @@ def build_single_level_progress(
         else f"Level #{level.level_id}"
     )
 
+    official_meta = (
+        official_levels.get_official_meta(level.level_id)
+        if level.namespace == "official"
+        else None
+    )
     correction = catalog.corrections.get(level.level_id) if level.namespace == "online" else None
-    resolved_stars = 10 if classified.category == "demon" else level.stars
-    if correction:
+    if official_meta is not None:
+        resolved_stars: int | None = official_meta.stars
+    elif correction:
         resolved_stars = correction.stars
+    elif classified.category == "demon":
+        resolved_stars = 10
+    else:
+        resolved_stars = level.stars
+    resolved_demon_diff = None if correction else classified.demon_difficulty
+    resolved_face = official_levels.resolve_level_face_index(
+        namespace=level.namespace,
+        level_id=level.level_id,
+        demon_difficulty=resolved_demon_diff,
+        stars=resolved_stars,
+        explicit_face=correction.face if correction else None,
+        is_unrated=classified.is_unrated,
+    )
     primary_badge, secondary_badge = _level_badges(
         namespace=level.namespace,
         level_id=level.level_id,
@@ -431,6 +565,14 @@ def build_single_level_progress(
     )
 
     effective_pb = level.normal_percent
+    if effective_pb is None and not level.excluded and level.sources.get("normal") is None:
+        other_pcts = [
+            src.normal_percent
+            for src in level.sources.values()
+            if src.normal_percent is not None
+        ]
+        if other_pcts:
+            effective_pb = max(other_pcts)
     if level.completed and effective_pb is None and classified.mode == "classic":
         effective_pb = 100
 
@@ -490,29 +632,77 @@ def build_single_level_progress(
         is_restricted=is_restricted,
         seven_day_pb_before=pb_before if pb_raised else None,
     )
+    progression_source = "k88"
+    if pb_events and not (is_restricted and effective_pb is None):
+        cap = effective_pb if (is_restricted and effective_pb is not None) else 100
+        if not milestones:
+            event_steps = _build_event_milestones(
+                pb_events,
+                mode=classified.mode,
+                effective_pb=effective_pb,
+                is_restricted=is_restricted,
+                seven_day_pb_before=pb_before if pb_raised else None,
+            )
+            if event_steps:
+                milestones = event_steps
+                progression_source = "events"
+        else:
+            milestones, matched_dates = _attach_event_dates(
+                milestones, pb_events, cap=cap
+            )
+            if matched_dates:
+                progression_source = "k88+events"
+
+    is_full_fluke = bool(
+        classified.mode == "classic"
+        and level.completed
+        and not is_restricted
+        and len(milestones) == 1
+        and milestones[0].percent == 100
+        and milestones[0].delta == 100
+    )
     show_progression = len(milestones) >= 2 or (
         len(milestones) == 1 and milestones[0].percent < 100
     )
+
+    completed_date_label = (
+        _format_completion_date(completion_item)
+        if level.completed and not level.excluded
+        else None
+    )
+    if official_meta is not None:
+        resolved_total_coins = official_meta.coins
+        resolved_coin_kind = official_meta.coin_kind
+    elif isinstance(total_coins, int) and not isinstance(total_coins, bool):
+        resolved_total_coins = max(0, min(3, total_coins))
+        resolved_coin_kind = coin_kind if coin_kind in ("secret", "verified", "unverified") else "verified"
+    else:
+        resolved_total_coins = 0
+        resolved_coin_kind = "verified"
+    resolved_collected_coins = None if level.excluded else level.collected_coins
+    resolved_author = author or (official_meta.author if official_meta is not None else None)
 
     active_sources, show_sources = _summarize_sources(level, mode=classified.mode)
     length_label = _LENGTH_LABELS.get(level.length) if level.length is not None else (
         "Plat" if classified.mode == "plat" else None
     )
 
+    resolved_icons = dict(icons_override) if icons_override else dict(account.icons)
+
     return SingleLevelProgressModel(
         username=account.username or "GD Player",
         source_kind=account.source_kind,
         profile_mode=account.profile_mode,
-        icons=dict(account.icons),
+        icons=resolved_icons,
         namespace=level.namespace,
         level_id=level.level_id,
         original_key=level.original_key,
         display_name=display_name,
-        author=author,
+        author=resolved_author,
         mode=classified.mode,
         length_label=length_label,
-        demon_difficulty=None if correction else classified.demon_difficulty,
-        face_index=correction.face if correction else None,
+        demon_difficulty=resolved_demon_diff,
+        face_index=resolved_face,
         stars=resolved_stars,
         is_unrated=classified.is_unrated,
         primary_badge=primary_badge,
@@ -533,6 +723,12 @@ def build_single_level_progress(
         show_progression=show_progression,
         active_sources=active_sources,
         show_sources=show_sources,
+        completed_date_label=completed_date_label,
+        collected_coins=resolved_collected_coins,
+        total_coins=resolved_total_coins,
+        coin_kind=resolved_coin_kind,
+        progression_source=progression_source,
+        is_full_fluke=is_full_fluke,
     )
 
 
@@ -661,7 +857,14 @@ def _extract_recent_clears(
                     display_name=name,
                     mode=classified.mode,
                     demon_difficulty=None if correction else classified.demon_difficulty,
-                    face_index=correction.face if correction else None,
+                    face_index=official_levels.resolve_level_face_index(
+                        namespace="online",
+                        level_id=level_id,
+                        demon_difficulty=None if correction else classified.demon_difficulty,
+                        stars=win_stars,
+                        explicit_face=correction.face if correction else None,
+                        is_unrated=classified.is_unrated,
+                    ),
                     stars=win_stars,
                     rank_badge=primary_badge,
                     observed_date=observed_date,

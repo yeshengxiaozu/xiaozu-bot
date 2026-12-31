@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 from nonebot import logger
 
-from xiaozu_bot.utils.plugin_state import PluginState
+from xiaozu_bot.utils.plugin_state import PluginState, timed_record
 
 from ..models import read_model
 
@@ -25,11 +25,91 @@ class Selections(PluginState):
     sections = ("selected",)
     expiring = "selected"
 
+    def empty(self):
+        return {
+            **super().empty(),
+            "manual_local": {},
+            "pending_pair": {},
+        }
+
     def validate(self, data):
         super().validate(data)
         for record in data["selected"].values():
             if not re.fullmatch("[a-f0-9]{32}", record["value"]):
                 raise ValueError("Invalid selection")
+        manual = data.get("manual_local")
+        if manual is not None and (
+            not isinstance(manual, dict)
+            or not all(isinstance(k, str) and v is True for k, v in manual.items())
+        ):
+            raise ValueError("Invalid manual_local")
+        pending = data.get("pending_pair")
+        if pending is not None:
+            if not isinstance(pending, dict):
+                raise ValueError("Invalid pending_pair")
+            for k, entry in pending.items():
+                if (
+                    not isinstance(k, str)
+                    or not isinstance(entry, dict)
+                    or not isinstance(entry.get("previous_devices"), list)
+                    or not all(isinstance(d, str) for d in entry["previous_devices"])
+                ):
+                    raise ValueError("Invalid pending_pair entry")
+
+    def put(self, key, value, seconds=None):
+        skey = str(key)
+        with self.change() as data:
+            data[self.expiring][skey] = timed_record(
+                value, time.time() + seconds if seconds is not None else None
+            )
+            if isinstance(data.get("manual_local"), dict):
+                data["manual_local"].pop(skey, None)
+            if isinstance(data.get("pending_pair"), dict):
+                data["pending_pair"].pop(skey, None)
+
+    def is_manual_local(self, owner: str) -> bool:
+        with self.lock:
+            manual = self.data.get("manual_local")
+            return bool(isinstance(manual, dict) and manual.get(str(owner)) is True)
+
+    def select_local(self, owner: str) -> None:
+        """Atomically switch owner to local import and opt out of auto-selection."""
+        skey = str(owner)
+        with self.change() as data:
+            data["selected"].pop(skey, None)
+            data.setdefault("manual_local", {})[skey] = True
+            if isinstance(data.get("pending_pair"), dict):
+                data["pending_pair"].pop(skey, None)
+
+    def pending_pair_devices(self, owner: str) -> frozenset[str] | None:
+        with self.lock:
+            pending = self.data.get("pending_pair")
+            if not isinstance(pending, dict):
+                return None
+            entry = pending.get(str(owner))
+            if not isinstance(entry, dict):
+                return None
+            return frozenset(entry.get("previous_devices") or ())
+
+    def mark_pending_pair(self, owner: str, previous_devices) -> None:
+        """Persist pending post-pairing auto-selection across timeouts and restarts."""
+        skey = str(owner)
+        with self.change() as data:
+            if isinstance(data.get("manual_local"), dict):
+                data["manual_local"].pop(skey, None)
+            data.setdefault("pending_pair", {})[skey] = {
+                "previous_devices": sorted(str(d) for d in previous_devices),
+            }
+
+    def clear_pending_pair(self, owner: str) -> None:
+        skey = str(owner)
+        with self.lock:
+            pending = self.data.get("pending_pair")
+            if not isinstance(pending, dict) or skey not in pending:
+                return
+        with self.change() as data:
+            if isinstance(data.get("pending_pair"), dict):
+                data["pending_pair"].pop(skey, None)
 
 
 class RemoteIndex(PluginState):
@@ -176,10 +256,45 @@ def read(owner, local, level_id=None):
         return _read(owner, local, level_id)
 
 
+def read_status_and_coins(owner, local, level_id):
+    with _locks[hash(owner) % len(_locks)]:
+        return _read_status_and_coins(owner, local, level_id)
+
+
+def _read_status_and_coins(owner, local, level_id):
+    if selected.read_only:
+        return None, None
+    profile = resolve_selected(owner, passive=True)
+    if profile is None:
+        return local(owner, level_id)
+    if level_id <= 0:
+        return None, None
+    try:
+        namespace, number = read_model.level_key(level_id).split(":")
+        view = request(
+            owner,
+            "level",
+            profile=profile,
+            level={"namespace": namespace, "id": int(number)},
+        )
+        mark = read_model.service_status(view, profile, level_id)
+        coins = read_model.service_level_coins(view, profile, level_id)
+        return (mark, coins) if selected.lookup(owner) == profile else (None, None)
+    except (
+        ServiceError,
+        httpx.HTTPError,
+        KeyError,
+        ValueError,
+        AttributeError,
+        TypeError,
+    ):
+        return None, None
+
+
 def _read(owner, local, level_id):
     if selected.read_only:
         return None
-    profile = selected.lookup(owner)
+    profile = resolve_selected(owner, passive=True)
     if profile is None:
         return local(owner) if level_id is None else local(owner, level_id)
     try:
@@ -212,7 +327,7 @@ def _read(owner, local, level_id):
 def summary(owner):
     if selected.read_only:
         raise ServiceError(UNAVAILABLE)
-    profile = selected.lookup(owner)
+    profile = resolve_selected(owner)
     if profile is None:
         return None
     view = request(owner, "summary", profile=profile)
@@ -249,6 +364,238 @@ _locks = [threading.RLock() for _ in range(64)]
 _selection_versions: dict[str, int] = {}
 _version_lock = threading.Lock()
 _cache_evictors: list = []
+_AUTO_SELECT_COOLDOWN = 30.0
+_auto_select_retry_after: OrderedDict[str, float] = OrderedDict()
+_unselected_reasons: OrderedDict[str, str] = OrderedDict()
+
+
+def _set_bounded(table: OrderedDict, key: str, value) -> None:
+    table[key] = value
+    table.move_to_end(key)
+    if len(table) > 1024:
+        table.popitem(last=False)
+
+
+def _clear_auto_select_state(owner: str) -> None:
+    with _guard:
+        _auto_select_retry_after.pop(owner, None)
+        _unselected_reasons.pop(owner, None)
+
+
+def _set_auto_select_cooldown(owner: str) -> None:
+    with _guard:
+        _set_bounded(_auto_select_retry_after, owner, time.monotonic() + _AUTO_SELECT_COOLDOWN)
+
+
+def _set_unselected_reason(owner: str, reason: str | None) -> None:
+    with _guard:
+        if reason is None:
+            _unselected_reasons.pop(owner, None)
+        else:
+            _set_bounded(_unselected_reasons, owner, reason)
+
+
+def unselected_hint(owner: str) -> str | None:
+    """Return a contextual hint when the last resolve_selected() found synced state not yet active."""
+    with _guard:
+        reason = _unselected_reasons.get(owner)
+    if reason == "multiple_profiles":
+        return "检测到多个已同步档案，请私聊 *gdprofiles 查看并用 *gduse 编号选用。"
+    if reason == "awaiting_snapshot":
+        return "已绑定同步设备，正在等待游戏内完成首次完整同步；请检查 Mod 同步状态或私聊 *gdprofiles 查看。"
+    return None
+
+
+def _service_configured() -> bool:
+    url = os.getenv("GD_PROFILE_URL", "").rstrip("/")
+    token = os.getenv("GD_BOT_TOKEN", "")
+    return url in (LOCAL_URL, TUNNEL_URL) and len(token) >= 32 and token.isascii()
+
+
+def _device_has_snapshot(owner: str, row: dict, device: dict):
+    """Return True or summary dict when a device has an uploaded snapshot (disk or memory).
+
+    ProgressBatch-only devices have seq > 0, diskKnown = False, and empty stats/icons
+    in /v1/bot/summary. Waiting for a real snapshot prevents replacing an existing local
+    import with an empty synced summary.
+    """
+    if device.get("diskKnown") or device.get("hasSnapshot"):
+        return True
+    if not ready(device):
+        return False
+    view = request(owner, "summary", profile=row["id"])
+    if isinstance(view, dict) and (view.get("stats") or view.get("icons")):
+        return view
+    return False
+
+
+def _commit_auto_select(owner: str, row: dict, device: dict | None, summary_view=None) -> str | None:
+    profile = row.get("id")
+    if not isinstance(profile, str) or not re.fullmatch("[a-f0-9]{32}", profile):
+        return None
+    if "displayDevice" in row:
+        # Auto-selection must never override a manually pinned device.
+        if selected.lookup(owner) != profile:
+            selected.put(owner, profile)
+        elif isinstance(selected, Selections):
+            selected.clear_pending_pair(owner)
+        if isinstance(summary_view, dict):
+            record_index(owner, profile, summary_view)
+        else:
+            drop_index(owner)
+        bump_selection_version(owner)
+        _evict_profile_cache(owner, profile)
+    else:
+        if device is None:
+            return None
+        with _guard:
+            session = _sessions.get(owner)
+        activate(owner, session or Session(), profile, device["id"])
+        if isinstance(summary_view, dict):
+            record_index(owner, profile, summary_view)
+    with _guard:
+        session = _sessions.get(owner)
+        if session is not None:
+            session.switching = ""
+            session.previous_devices = frozenset()
+            session.choices = ()
+            session.revoke = None
+    _clear_auto_select_state(owner)
+    return profile
+
+
+def resolve_selected(owner: str, *, passive: bool = False) -> str | None:
+    """Return active synced profile ID, auto-selecting late-synced profiles when safe.
+
+    When `passive=True` (high-frequency group search lookups), only owners with a
+    persisted post-pairing `pending_pair` record hit the service, rate-limited by a
+    short cooldown. Explicit personal commands (`passive=False`) also recover
+    previously paired profiles whose initial sync landed after the 5-minute pairing
+    poll expired, unless the user explicitly opted into local mode via `*gduse 0`.
+    """
+    with _locks[hash(owner) % len(_locks)]:
+        if selected.read_only:
+            return None
+        current = selected.lookup(owner)
+        if not isinstance(selected, Selections):
+            return current
+        pending = selected.pending_pair_devices(owner)
+        if not passive:
+            _set_unselected_reason(owner, None)
+        if current is not None and pending is None:
+            return current
+        if passive and pending is None:
+            return current
+        if current is None and selected.is_manual_local(owner):
+            return None
+        if not _service_configured():
+            return current
+        if passive:
+            with _guard:
+                retry_after = _auto_select_retry_after.get(owner, 0.0)
+            if time.monotonic() < retry_after:
+                return current
+        try:
+            rows = request(owner, "profiles")
+        except (ServiceError, httpx.HTTPError, OSError, KeyError, ValueError, TypeError):
+            if passive:
+                _set_auto_select_cooldown(owner)
+            return current
+        if not isinstance(rows, list):
+            return current
+
+        if pending is not None:
+            added = [
+                (row, dev)
+                for row in rows
+                for dev in row.get("devices", ())
+                if isinstance(dev, dict) and dev.get("id") not in pending
+            ]
+            if len(added) == 1:
+                row, dev = added[0]
+                if dev.get("revoked"):
+                    try:
+                        selected.clear_pending_pair(owner)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        snap = _device_has_snapshot(owner, row, dev)
+                    except (ServiceError, httpx.HTTPError, OSError, KeyError, ValueError, TypeError):
+                        snap = False
+                    if snap:
+                        try:
+                            picked = _commit_auto_select(
+                                owner, row, dev, snap if isinstance(snap, dict) else None
+                            )
+                            if picked is not None:
+                                return picked
+                        except (ServiceError, httpx.HTTPError, OSError):
+                            return current
+                    else:
+                        if passive:
+                            _set_auto_select_cooldown(owner)
+                        elif current is None:
+                            _set_unselected_reason(owner, "awaiting_snapshot")
+                        return current
+            elif len(added) > 1:
+                try:
+                    selected.clear_pending_pair(owner)
+                except OSError:
+                    pass
+                if current is not None:
+                    return current
+            elif passive:
+                _set_auto_select_cooldown(owner)
+                return current
+
+        if current is not None or passive:
+            return current
+
+        candidates = []
+        has_linked_device = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            linked = [
+                d for d in row.get("devices", ())
+                if isinstance(d, dict) and not d.get("revoked")
+            ]
+            if not linked:
+                continue
+            has_linked_device = True
+            direct = next(
+                (d for d in linked if d.get("diskKnown") or d.get("hasSnapshot")),
+                None,
+            )
+            if direct is not None:
+                candidates.append((row, direct, None))
+                continue
+            ready_linked = [d for d in linked if ready(d)]
+            if not ready_linked:
+                continue
+            try:
+                snap = _device_has_snapshot(owner, row, ready_linked[0])
+            except (ServiceError, httpx.HTTPError, OSError, KeyError, ValueError, TypeError):
+                snap = False
+            if snap:
+                candidates.append(
+                    (row, ready_linked[0], snap if isinstance(snap, dict) else None)
+                )
+
+        if len(candidates) == 1:
+            row, dev, snap_view = candidates[0]
+            try:
+                picked = _commit_auto_select(owner, row, dev, snap_view)
+                if picked is not None:
+                    return picked
+            except (ServiceError, httpx.HTTPError, OSError):
+                return None
+        elif len(candidates) > 1:
+            _set_unselected_reason(owner, "multiple_profiles")
+        elif has_linked_device:
+            _set_unselected_reason(owner, "awaiting_snapshot")
+        return None
 
 
 def register_cache_evictor(callback) -> None:
@@ -349,6 +696,12 @@ def decide_pair(owner, session, pairing, arg):
     text = pair(owner, session, arg)
     if not session.pairing and arg == "确认":
         session.switching = pairing
+        if isinstance(selected, Selections):
+            try:
+                selected.mark_pending_pair(owner, session.previous_devices)
+            except OSError:
+                pass
+        _clear_auto_select_state(owner)
     return text, not session.pairing
 
 
@@ -378,7 +731,13 @@ def select_claimed(owner, session, pairing):
     if not added:
         return None
     if len(added) != 1 or added[0][1]["revoked"] or time.monotonic() >= session.expires:
+        expired = time.monotonic() >= session.expires
         session.switching = ""
+        if not expired and isinstance(selected, Selections):
+            try:
+                selected.clear_pending_pair(owner)
+            except OSError:
+                pass
         return False
     row, device = added[0]
     profile = row["id"]
@@ -388,12 +747,15 @@ def select_claimed(owner, session, pairing):
         # Pairing must never override a manually pinned device.
         if selected.lookup(owner) != profile:
             selected.put(owner, profile)
+        elif isinstance(selected, Selections):
+            selected.clear_pending_pair(owner)
         drop_index(owner)
         bump_selection_version(owner)
         session.switching = ""
         session.previous_devices = frozenset()
     else:
         activate(owner, session, profile, device["id"])
+    _clear_auto_select_state(owner)
     session.choices = ()
     session.revoke = None
     return True
@@ -523,10 +885,14 @@ def choose(owner, session, arg):
     session.revoke = None
     if arg in ("0", "本地"):
         session.switching = ""
-        with selected.change() as draft:
-            draft["selected"].pop(owner, None)
+        if isinstance(selected, Selections):
+            selected.select_local(owner)
+        else:
+            with selected.change() as draft:
+                draft["selected"].pop(owner, None)
         drop_index(owner)
         bump_selection_version(owner)
+        _clear_auto_select_state(owner)
         return "已切回本地导入档，可用 *gdaccinfo 查看。"
     profile, device, _, synced = choice(session, arg)
     if not synced:
@@ -542,8 +908,16 @@ def activate(owner, session, profile, device):
     # Switching devices on the same profile requires no local write. For a
     # different profile, persist the choice before changing its active device.
     previous = selected.lookup(owner)
+    was_manual = isinstance(selected, Selections) and selected.is_manual_local(owner)
+    prev_pending = (
+        selected.pending_pair_devices(owner)
+        if isinstance(selected, Selections)
+        else None
+    )
     if previous == profile:
         request(owner, "activate", profile=profile, device=device)
+        if isinstance(selected, Selections):
+            selected.clear_pending_pair(owner)
     else:
         selected.put(owner, profile)
         drop_index(owner)
@@ -553,12 +927,18 @@ def activate(owner, session, profile, device):
             with selected.change() as draft:
                 if previous is None:
                     draft["selected"].pop(owner, None)
+                    if was_manual:
+                        draft.setdefault("manual_local", {})[owner] = True
                 else:
-                    from xiaozu_bot.utils.plugin_state import timed_record
                     draft["selected"][owner] = timed_record(previous)
+                if prev_pending is not None:
+                    draft.setdefault("pending_pair", {})[owner] = {
+                        "previous_devices": sorted(prev_pending),
+                    }
             raise
     bump_selection_version(owner)
     _evict_profile_cache(owner, profile)
+    _clear_auto_select_state(owner)
     session.switching = ""
     session.previous_devices = frozenset()
 

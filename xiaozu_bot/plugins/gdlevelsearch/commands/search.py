@@ -130,8 +130,16 @@ def _render_results(results: SearchResults, query: str) -> str:
 
 
 async def _send_personal(bot, event, level_id, *args):
-    mark = await asyncio.to_thread(account_read, "status", bot, event, level_id)
-    kwargs = {"personal": mark} if mark else {}
+    raw = await asyncio.to_thread(account_read, "status_and_coins", bot, event, level_id)
+    if isinstance(raw, tuple) and len(raw) == 2:
+        mark, coins = raw
+    else:
+        mark, coins = raw, None
+    kwargs: dict[str, object] = {}
+    if mark:
+        kwargs["personal"] = mark
+    if isinstance(coins, int) and not isinstance(coins, bool):
+        kwargs["personal_coins"] = coins
     await send_result(bot, event, level_id, *args, **kwargs)
 
 

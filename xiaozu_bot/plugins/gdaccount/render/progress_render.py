@@ -6,13 +6,14 @@ Call render_single_level() / render_weekly() on a worker thread.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 from io import BytesIO
 from math import ceil
 from typing import TYPE_CHECKING
 
 from PIL import Image, ImageDraw, ImageOps
 
-from ...gdlevelsearch.render.theme import DEMON_DIFFICULTY
+from ...gdlevelsearch.api import official_levels
 from ..models import read_model
 from . import profile_render as pr
 
@@ -25,6 +26,13 @@ CAPTION = "#91627b"
 SOFT_PINK = "#fff4f8"
 PILL_BG = "#ffebf3"
 PILL_BORDER = "#f7c7db"
+ACCENT_PINK = "#e2588c"
+GOLD_BAR = "#f6c149"
+GOLD_BAR_EDGE = "#e3a62b"
+GOLD_DOT = "#e8a526"
+GOLD_INK = "#8f5c0c"
+GOLD_BG = "#fff8e8"
+GOLD_BORDER = "#efd08a"
 GREEN = "#007c5d"
 GREEN_BG = "#e5f6ef"
 GREEN_BORDER = "#b2e2cf"
@@ -32,17 +40,8 @@ TRACK_BG = "#f2e6ec"
 FILL_PINK = "#f687ab"
 GRID_LINE = "#f3dfe8"
 
-_STAR_FACE_INDEX: dict[int, int] = {
-    1: 1,
-    2: 2,
-    3: 3,
-    4: 4,
-    5: 4,
-    6: 6,
-    7: 6,
-    8: 8,
-    9: 8,
-}
+SINGLE_WIDTH = 1100
+SINGLE_INNER = SINGLE_WIDTH - pr.MARGIN * 2
 
 
 def _text(
@@ -89,11 +88,18 @@ def _text(
         draw.text((x, y), text, fill=color, anchor=anchor, font=font)
 
 
-def _title(draw: ImageDraw.ImageDraw, y: int, title: str, hint: str = "") -> None:
+def _title(
+    draw: ImageDraw.ImageDraw,
+    y: int,
+    title: str,
+    hint: str = "",
+    *,
+    width: int = pr.WIDTH,
+) -> None:
     draw.rounded_rectangle((60, y + 22, 70, y + 54), 5, pr.PINK)
-    _text(draw, 86, y + 38, title, 28, 560, INK, display=True)
+    _text(draw, 86, y + 38, title, 28, min(520, width - 380), INK, display=True)
     if hint:
-        _text(draw, pr.WIDTH - pr.MARGIN - 32, y + 38, hint, 21, 760, CAPTION, "rm")
+        _text(draw, width - pr.MARGIN - 32, y + 38, hint, 20, min(520, width - 460), CAPTION, "rm")
 
 
 def _pill_width(text: str, size: int = 20, *, display: bool = False, pad_x: int = 16) -> int:
@@ -135,14 +141,21 @@ def _pill(
     return w
 
 
-def _face_index(demon_difficulty: str | None, stars: int | None) -> int:
-    if demon_difficulty and demon_difficulty in DEMON_DIFFICULTY:
-        return 10 + DEMON_DIFFICULTY[demon_difficulty]
-    if stars == 10:
-        return 10
-    if stars in _STAR_FACE_INDEX:
-        return _STAR_FACE_INDEX[stars]
-    return 10
+def _face_index(
+    demon_difficulty: str | None,
+    stars: int | None,
+    *,
+    namespace: str = "online",
+    level_id: int = 0,
+    is_unrated: bool = False,
+) -> int:
+    return official_levels.resolve_level_face_index(
+        namespace=namespace,
+        level_id=level_id,
+        demon_difficulty=demon_difficulty,
+        stars=stars,
+        is_unrated=is_unrated,
+    )
 
 
 def _draw_player_cube(
@@ -172,7 +185,7 @@ def _draw_player_cube(
 
 def _draw_cover(
     canvas: Image.Image,
-    images: Mapping[int, bytes | None],
+    images: Mapping[tuple[str, int] | int, bytes | None],
     *,
     namespace: str,
     level_id: int,
@@ -185,8 +198,12 @@ def _draw_cover(
     radius: int = 18,
     use_no_thumb: bool = False,
     face_index: int | None = None,
+    is_unrated: bool = False,
 ) -> Image.Image:
-    data = images.get(level_id) if namespace == "online" else None
+    key = official_levels.cover_key(namespace, level_id)
+    data = images.get(key)
+    if data is None and namespace == "online":
+        data = images.get(level_id)
     thumb: Image.Image | None = None
     if data:
         try:
@@ -199,9 +216,20 @@ def _draw_cover(
     if thumb is None:
         thumb = Image.new("RGB", (w, h), "#f2e9f3")
         icon_sz = round(h * 0.56)
+        resolved_face = (
+            face_index
+            if face_index is not None
+            else _face_index(
+                demon_difficulty,
+                stars,
+                namespace=namespace,
+                level_id=level_id,
+                is_unrated=is_unrated,
+            )
+        )
         pr._paste(
             thumb,
-            pr._face(face_index if face_index is not None else _face_index(demon_difficulty, stars)),
+            pr._face(resolved_face),
             w // 2,
             h // 2,
             icon_sz,
@@ -213,70 +241,216 @@ def _draw_cover(
     return mask
 
 
+@lru_cache(maxsize=32)
+def _coin_icon(coin_kind: str, collected: bool, size: int) -> Image.Image | None:
+    filename = "secret_coin.png" if coin_kind == "secret" else "user_coin.png"
+    try:
+        base = pr._local_icon(filename).convert("RGBA")
+    except (OSError, ValueError):
+        return None
+    sprite = base.resize((size, size), pr.RESAMPLE)
+    if coin_kind == "unverified":
+        r, g, b, a = sprite.split()
+        r = r.point(lambda v: min(255, int(v * 1.02)))
+        g = g.point(lambda v: int(v * 0.72))
+        b = b.point(lambda v: int(v * 0.44))
+        sprite = Image.merge("RGBA", (r, g, b, a))
+    if not collected:
+        r, g, b, a = sprite.split()
+        r = r.point(lambda v: int(v * 0.36))
+        g = g.point(lambda v: int(v * 0.36))
+        b = b.point(lambda v: int(v * 0.38))
+        a = a.point(lambda v: int(v * 0.55))
+        sprite = Image.merge("RGBA", (r, g, b, a))
+    return sprite
+
+
+def _draw_coins_strip(
+    canvas: Image.Image,
+    *,
+    right_x: int,
+    cy: int,
+    total_coins: int,
+    collected_coins: int | None,
+    coin_kind: str,
+    size: int = 28,
+    gap: int = 4,
+) -> int:
+    """Draw GD-aligned lit/dimmed coin strip right-aligned at right_x. Returns width."""
+    n = max(0, min(3, int(total_coins or 0)))
+    if n <= 0:
+        return 0
+    lit = (
+        max(0, min(n, collected_coins))
+        if isinstance(collected_coins, int) and not isinstance(collected_coins, bool)
+        else 0
+    )
+    total_w = n * size + (n - 1) * gap
+    x0 = right_x - total_w
+    for idx in range(n):
+        sprite = _coin_icon(coin_kind, idx < lit, size)
+        if sprite is not None:
+            pr._paste_cached(canvas, sprite, x0 + idx * (size + gap) + size // 2, cy)
+    return total_w
+
+
 def _encode_png(canvas: Image.Image) -> bytes:
     buf = BytesIO()
     canvas.save(buf, "PNG", optimize=True)
     return buf.getvalue()
 
 
+def _draw_sparkle(
+    draw: ImageDraw.ImageDraw,
+    cx: float,
+    cy: float,
+    radius: float,
+    fill: str | tuple[int, int, int, int],
+) -> None:
+    """Draw a crisp 4-point diamond sparkle without relying on font glyphs."""
+    inner = max(1.5, radius * 0.28)
+    pts = [
+        (cx, cy - radius),
+        (cx + inner, cy - inner),
+        (cx + radius, cy),
+        (cx + inner, cy + inner),
+        (cx, cy + radius),
+        (cx - inner, cy + inner),
+        (cx - radius, cy),
+        (cx - inner, cy - inner),
+    ]
+    draw.polygon(pts, fill=fill)
+
+
+def _draw_full_fluke_bar_effect(
+    canvas: Image.Image,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+) -> None:
+    """Overlay a soft golden diagonal sheen and sparkle accents for Classic Full Fluke."""
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    # Soft warm-gold to peach-gold horizontal highlight gradient on top half
+    od.rectangle((0, 0, w, h // 2), fill=(255, 245, 198, 72))
+    # Subtle diagonal specular shimmer bands
+    for offset, band_w, alpha in ((0.18, 28, 86), (0.28, 12, 56), (0.72, 24, 72)):
+        sx = int(w * offset)
+        od.polygon(
+            [(sx, h), (sx + 18, 0), (sx + 18 + band_w, 0), (sx + band_w, h)],
+            fill=(255, 252, 232, alpha),
+        )
+    # Clip cleanly to rounded bar pill
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((2, 2, w - 3, h - 3), max(4, h // 2 - 2), 255)
+    clipped = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    clipped.paste(overlay, (0, 0), mask)
+    canvas.paste(clipped, (x, y), clipped)
+
+
+def _draw_full_fluke_pill(
+    draw: ImageDraw.ImageDraw,
+    right_x: int,
+    cy: int,
+) -> int:
+    """Draw a compact warm-gold FULL FLUKE pill with a vector 4-point star."""
+    label = "FULL FLUKE"
+    text_w = ceil(pr._font(17, True, False).getlength(label))
+    height = 32
+    pad_l = 30
+    pad_r = 14
+    w = pad_l + text_w + pad_r
+    x = right_x - w
+    y0 = cy - height // 2
+    draw.rounded_rectangle((x, y0, x + w, y0 + height), height // 2, "#fff2c6", "#e6b43c", 2)
+    _draw_sparkle(draw, x + 15, cy, 7.5, "#e09a14")
+    _text(draw, x + pad_l + text_w // 2, cy, label, 17, text_w + 4, "#8a5000", "mm", display=True)
+    return w
+
+
+def _draw_reward_badge(canvas: Image.Image, mode: str, cx: int, cy: int, size: int = 44) -> None:
+    """Paste the in-game star (Classic) or moon (Plat) badge at the tip of a cleared bar."""
+    try:
+        icon = (
+            pr._asset_scaled("moon.png", size, size)
+            if mode == "plat"
+            else pr._local_icon_scaled("GJ_bigStar_noShadow_001.png", size, size)
+        )
+        pr._paste_cached(canvas, icon, cx, cy)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def render_single_level(
     model: SingleLevelProgressModel,
-    images: Mapping[int, bytes | None] | None = None,
+    images: Mapping[tuple[str, int] | int, bytes | None] | None = None,
 ) -> bytes:
-    """Render a single-level *gdprogress PNG card."""
+    """Render a compact, harmonious pink-and-gold single-level *gdprogress PNG card."""
     thumbs = images or {}
-    r_right = pr.WIDTH - pr.MARGIN - 32
+    w = SINGLE_WIDTH
+    inner = SINGLE_INNER
+    r_right = w - pr.MARGIN - 28
 
-    header_h = 96
+    header_h = 88
     hero_h = 330
-    prog_h = 340 if model.show_progression else 0
-    sources_h = 136 if model.show_sources else 0
+    prog_h = 300 if model.show_progression else 0
+    sources_h = 128 if model.show_sources else 0
 
     total_h = 24 + header_h + pr.GAP + hero_h
     if prog_h:
         total_h += pr.GAP + prog_h
     if sources_h:
         total_h += pr.GAP + sources_h
-    total_h += 28
+    total_h += 26
 
-    canvas = Image.new("RGB", (pr.WIDTH, total_h), pr.BG)
+    canvas = Image.new("RGB", (w, total_h), pr.BG)
     draw = ImageDraw.Draw(canvas)
 
-    # 1. Compact Header
-    pr._panel(draw, pr.MARGIN, 24, pr.INNER, header_h)
-    _draw_player_cube(canvas, model.icons, 86, 72, 56)
-    _text(draw, 134, 70, model.username, 40, 560, "white", display=True, outline=5)
-
-    p2_text = "Single Level Progress"
-    p2_w = _pill_width(p2_text, 20)
-    _pill(draw, r_right - p2_w, 72, p2_text, bg=PILL_BG, border=PILL_BORDER, color=SUB_INK, size=20, height=40)
+    # 1. Compact Header (unified pink palette, no jarring green)
+    pr._panel(draw, pr.MARGIN, 24, inner, header_h)
+    _draw_player_cube(canvas, model.icons, 82, 68, 52)
+    _text(draw, 128, 66, model.username, 38, 520, "white", display=True, outline=5)
 
     src_text = "Synced" if model.source_kind == "service" else "Local Import"
-    p1_w = _pill_width(src_text, 20)
+    p1_w = _pill_width(src_text, 19)
     _pill(
         draw,
-        r_right - p2_w - 12 - p1_w,
-        72,
+        r_right - p1_w,
+        68,
         src_text,
-        bg=GREEN_BG if model.source_kind == "service" else SOFT_PINK,
-        border=GREEN_BORDER if model.source_kind == "service" else PILL_BORDER,
-        color=GREEN if model.source_kind == "service" else SUB_INK,
-        size=20,
-        height=40,
+        bg=PILL_BG if model.source_kind == "service" else SOFT_PINK,
+        border=PILL_BORDER,
+        color=ACCENT_PINK if model.source_kind == "service" else SUB_INK,
+        size=19,
+        height=38,
         bold=model.source_kind == "service",
     )
 
-    # 2. Hero Level Panel
+    # 2. Hero Level Panel (keep 522x294 cover unchanged, tightened right column)
     hy = 24 + header_h + pr.GAP
-    pr._panel(draw, pr.MARGIN, hy, pr.INNER, hero_h)
+    pr._panel(draw, pr.MARGIN, hy, inner, hero_h)
     cov_x, cov_y, cov_w, cov_h = pr.MARGIN + 18, hy + 18, 522, hero_h - 36
+    resolved_face = (
+        model.face_index
+        if model.face_index is not None
+        else _face_index(
+            model.demon_difficulty,
+            model.stars,
+            namespace=model.namespace,
+            level_id=model.level_id,
+            is_unrated=model.is_unrated,
+        )
+    )
     mask = _draw_cover(
         canvas,
         thumbs,
         namespace=model.namespace,
         level_id=model.level_id,
         demon_difficulty=model.demon_difficulty,
-        face_index=model.face_index, stars=model.stars,
+        face_index=resolved_face,
+        stars=model.stars,
+        is_unrated=model.is_unrated,
         x=cov_x,
         y=cov_y,
         w=cov_w,
@@ -285,23 +459,55 @@ def render_single_level(
     )
     pr._scrim(canvas, mask, cov_x, cov_y, depth=90, peak=160)
 
-    # Mode / difficulty badge top-left of cover
-    diff_label = model.demon_difficulty or (
-        "Unrated" if model.is_unrated else (f"{model.stars}★" if model.stars else "Level")
+    # Mode / difficulty badge top-left of cover (pure ASCII + real star/moon sprite)
+    diff_label = official_levels.resolve_difficulty_label(
+        namespace=model.namespace,
+        level_id=model.level_id,
+        demon_difficulty=model.demon_difficulty,
+        stars=model.stars,
+        is_unrated=model.is_unrated,
+        face_index=resolved_face,
     )
-    tag_w = max(136, _pill_width(diff_label, 20, display=True, pad_x=18) + 32)
+    show_reward_count = (
+        isinstance(model.stars, int)
+        and model.stars > 0
+        and not model.is_unrated
+        and not (model.demon_difficulty and model.stars == 10)
+    )
+    diff_text_w = ceil(pr._font(20, True, False).getlength(diff_label))
+    reward_text = str(model.stars) if show_reward_count else ""
+    reward_text_w = (
+        ceil(pr._font(19, True, False).getlength(reward_text))
+        if show_reward_count
+        else 0
+    )
+    reward_block_w = (12 + 20 + 5 + reward_text_w) if show_reward_count else 0
+    tag_w = max(124, 58 + diff_text_w + reward_block_w + 16)
     draw.rounded_rectangle(
         (cov_x + 18, cov_y + 16, cov_x + 18 + tag_w, cov_y + 60), 16, "#fff6f9"
     )
     pr._paste(
         canvas,
-        pr._face(model.face_index or _face_index(model.demon_difficulty, model.stars)),
+        pr._face(resolved_face),
         cov_x + 42,
         cov_y + 38,
         30,
         30,
     )
-    _text(draw, cov_x + 64, cov_y + 38, diff_label, 20, tag_w - 54, INK, display=True)
+    _text(draw, cov_x + 64, cov_y + 38, diff_label, 20, diff_text_w + 6, INK, display=True)
+    if show_reward_count:
+        star_cx = cov_x + 64 + diff_text_w + 12 + 10
+        _draw_reward_badge(canvas, model.mode, star_cx, cov_y + 38, size=20)
+        _text(
+            draw,
+            star_cx + 15,
+            cov_y + 38,
+            reward_text,
+            19,
+            reward_text_w + 6,
+            GOLD_INK,
+            display=True,
+        )
 
     id_label = (
         f"Official #{model.level_id}"
@@ -311,40 +517,44 @@ def render_single_level(
     _text(draw, cov_x + 20, cov_y + cov_h - 24, id_label, 21, 260, "#ffe3ee", outline=3)
 
     # Right column inside Hero
-    rx = cov_x + cov_w + 34
+    rx = cov_x + cov_w + 28
+    col_w = r_right - rx
     badge_right = r_right
     if model.primary_badge:
-        bw1 = _pill_width(model.primary_badge, 21)
+        bw1 = _pill_width(model.primary_badge, 19, pad_x=14)
         _pill(
             draw,
             badge_right - bw1,
-            hy + 54,
+            hy + 50,
             model.primary_badge,
             bg=PILL_BG,
             border=PILL_BORDER,
             color=INK,
-            size=21,
-            height=42,
+            size=19,
+            height=38,
+            pad_x=14,
             bold=True,
         )
-        badge_right -= bw1 + 12
-    if model.secondary_badge:
-        bw2 = _pill_width(model.secondary_badge, 20)
-        _pill(
-            draw,
-            badge_right - bw2,
-            hy + 54,
-            model.secondary_badge,
-            bg=SOFT_PINK,
-            border=PILL_BORDER,
-            color=SUB_INK,
-            size=20,
-            height=42,
-        )
-        badge_right -= bw2 + 12
+        badge_right -= bw1 + 8
+    if model.secondary_badge and badge_right - rx > 240:
+        bw2 = _pill_width(model.secondary_badge, 18, pad_x=12)
+        if badge_right - bw2 - rx >= 180:
+            _pill(
+                draw,
+                badge_right - bw2,
+                hy + 50,
+                model.secondary_badge,
+                bg=SOFT_PINK,
+                border=PILL_BORDER,
+                color=SUB_INK,
+                size=18,
+                height=38,
+                pad_x=12,
+            )
+            badge_right -= bw2 + 8
 
-    name_max_w = max(220, badge_right - rx - 12)
-    _text(draw, rx, hy + 56, model.display_name, 50, name_max_w, INK, display=True)
+    name_max_w = max(170, badge_right - rx - 10)
+    _text(draw, rx, hy + 52, model.display_name, 42, name_max_w, INK, display=True)
 
     meta_parts: list[str] = []
     if model.author:
@@ -353,72 +563,133 @@ def render_single_level(
         meta_parts.append("Platformer" if model.mode == "plat" else "Classic")
     if model.length_label and model.length_label != "Plat":
         meta_parts.append(model.length_label)
+    coins_w = _draw_coins_strip(
+        canvas,
+        right_x=r_right,
+        cy=hy + 98,
+        total_coins=model.total_coins,
+        collected_coins=model.collected_coins,
+        coin_kind=model.coin_kind,
+        size=28,
+        gap=4,
+    )
+    meta_max_w = max(120, col_w - (coins_w + 14 if coins_w else 0))
     if meta_parts:
-        _text(draw, rx, hy + 102, "  ·  ".join(meta_parts), 22, r_right - rx, SUB_INK)
+        _text(draw, rx, hy + 98, "  ·  ".join(meta_parts), 21, meta_max_w, SUB_INK)
 
-    # Progress section (PB bar or clean non-percentage status for Plat 0/100)
-    bar_y = hy + 154
+    # Progress bar (game-inspired: centered % inside bar, warm gold + star/moon on clear)
+    bar_label_y = hy + 144
     if model.show_pb_bar and model.normal_pb is not None:
-        _text(draw, rx, bar_y, "Normal Progress", 21, 240, SUB_INK)
+        _text(draw, rx, bar_label_y, "Normal Mode", 20, 200, SUB_INK)
+        pill_right = r_right
+        if model.is_full_fluke:
+            fw = _draw_full_fluke_pill(draw, pill_right, bar_label_y)
+            pill_right -= fw + 8
         if (
             model.seven_day_pb_raised
             and model.seven_day_pb_best is not None
             and model.seven_day_pb_before is not None
         ):
-            delta_txt = f"7d PB {model.seven_day_pb_before}% -> {model.seven_day_pb_best}%"
-            bw_pb = _pill_width(delta_txt, 19)
-            _pill(
-                draw,
-                r_right - bw_pb,
-                bar_y,
-                delta_txt,
-                bg=GREEN_BG,
-                border=GREEN_BORDER,
-                color=GREEN,
-                size=19,
-                height=34,
-                bold=True,
-            )
-        bar_top = hy + 184
-        bar_h = 30
+            delta_txt = f"7d {model.seven_day_pb_before}% -> {model.seven_day_pb_best}%"
+            bw_pb = _pill_width(delta_txt, 18, pad_x=12)
+            if pill_right - bw_pb > rx + 140:
+                _pill(
+                    draw,
+                    pill_right - bw_pb,
+                    bar_label_y,
+                    delta_txt,
+                    bg=GOLD_BG if model.completed else PILL_BG,
+                    border=GOLD_BORDER if model.completed else PILL_BORDER,
+                    color=GOLD_INK if model.completed else ACCENT_PINK,
+                    size=18,
+                    height=32,
+                    pad_x=12,
+                    bold=True,
+                )
+
+        bar_top = hy + 170
+        bar_h = 36
+        bar_cy = bar_top + bar_h // 2
         pb = model.normal_pb
-        pb_text = f"PB {pb}%"
-        pb_w = ceil(pr._font(32, True, False).getlength(pb_text)) + 6
-        bar_w = max(120, (r_right - rx) - pb_w - 22)
-        draw.rounded_rectangle((rx, bar_top, rx + bar_w, bar_top + bar_h), 15, TRACK_BG)
+        star_pad = 22 if model.completed else 0
+        bar_w = max(160, col_w - star_pad)
+        if model.is_full_fluke:
+            # Subtle warm golden outer glow around the bar for Classic Full Fluke
+            draw.rounded_rectangle(
+                (rx - 3, bar_top - 3, rx + bar_w + 3, bar_top + bar_h + 3),
+                21,
+                "#ffefc0",
+                "#f4d06f",
+                2,
+            )
+        draw.rounded_rectangle(
+            (rx, bar_top, rx + bar_w, bar_top + bar_h),
+            18,
+            TRACK_BG,
+            "#ebd6e1",
+            2,
+        )
         fill_w = round(bar_w * pb / 100)
         if fill_w > 0:
-            bar_color = GREEN if model.completed else FILL_PINK
+            bar_fill = GOLD_BAR if model.completed else FILL_PINK
+            bar_edge = GOLD_BAR_EDGE if model.completed else "#e26a96"
             draw.rounded_rectangle(
                 (rx, bar_top, rx + fill_w, bar_top + bar_h),
-                min(15, fill_w // 2),
-                bar_color,
+                min(18, fill_w // 2),
+                bar_fill,
+                bar_edge,
+                2,
             )
+        if model.is_full_fluke and fill_w > 0:
+            _draw_full_fluke_bar_effect(canvas, rx, bar_top, fill_w, bar_h)
+            draw = ImageDraw.Draw(canvas)
         if (
             model.seven_day_pb_raised
             and model.seven_day_pb_before is not None
             and 0 < model.seven_day_pb_before < pb
         ):
             prev_x = rx + round(bar_w * model.seven_day_pb_before / 100)
-            draw.line((prev_x, bar_top + 4, prev_x, bar_top + bar_h - 4), "#ffffff", 3)
-        _text(draw, r_right, bar_top + bar_h // 2, pb_text, 32, pb_w + 6, INK, "rm", display=True)
+            draw.line((prev_x, bar_top + 5, prev_x, bar_top + bar_h - 5), "#ffffff", 3)
+
+        _text(
+            draw,
+            rx + bar_w // 2,
+            bar_cy,
+            f"{pb}%",
+            26,
+            max(80, bar_w - 24),
+            "white",
+            "mm",
+            display=True,
+            outline=3,
+        )
+        if model.completed:
+            _draw_reward_badge(canvas, model.mode, rx + bar_w - 2, bar_cy, size=44)
+            if model.is_full_fluke:
+                draw = ImageDraw.Draw(canvas)
+                _draw_sparkle(draw, rx + bar_w - 28, bar_top - 4, 8.5, "#f0a91f")
+                _draw_sparkle(draw, rx + bar_w + 18, bar_top + 2, 6.5, "#f4b938")
+                _draw_sparkle(draw, rx + 24, bar_top + 7, 5.5, "#fff8dc")
     else:
-        banner_bg = GREEN_BG if model.completed else SOFT_PINK
-        banner_bd = GREEN_BORDER if model.completed else PILL_BORDER
-        banner_col = GREEN if model.completed else SUB_INK
+        banner_bg = GOLD_BG if model.completed else SOFT_PINK
+        banner_bd = GOLD_BORDER if model.completed else PILL_BORDER
+        banner_col = GOLD_INK if model.completed else SUB_INK
         banner_text = (
             "Cleared · Platformer"
             if model.completed and model.mode == "plat"
             else (
                 "Cleared"
                 if model.completed
-                else ("Excluded from clears" if model.excluded else "No percentage progress recorded")
+                else ("Excluded from clears" if model.excluded else "No progress recorded")
             )
         )
-        draw.rounded_rectangle((rx, hy + 162, r_right, hy + 214), 16, banner_bg, banner_bd, 2)
-        _text(draw, rx + 20, hy + 188, banner_text, 22, r_right - rx - 40, banner_col, bold=True)
+        draw.rounded_rectangle((rx, hy + 158, r_right, hy + 210), 18, banner_bg, banner_bd, 2)
+        text_pad_r = 60 if model.completed else 24
+        _text(draw, rx + 20, hy + 184, banner_text, 22, col_w - 20 - text_pad_r, banner_col, bold=True)
+        if model.completed:
+            _draw_reward_badge(canvas, model.mode, r_right - 26, hy + 184, size=38)
 
-    # Compact KPI row (2 or 3 tiles)
+    # Compact Metrics Row (NO redundant Status box — progress bar already communicates it!)
     kpis: list[tuple[str, str, str]] = []
     if model.total_attempts is not None:
         att_prefix = "≥" if model.attempts_is_lower_bound else ""
@@ -427,35 +698,41 @@ def render_single_level(
         kpis.append(("Total Attempts", "--", CAPTION))
     if model.seven_day_attempts is not None:
         att7_prefix = "≥" if model.seven_day_lower_bound else "+"
-        kpis.append(("Last 7 Days", f"{att7_prefix}{model.seven_day_attempts:,} Att", GREEN))
-    status_color = GREEN if model.completed else (pr.PINK if model.status_label == "In Progress" else SUB_INK)
-    kpis.append(("Status", model.status_label, status_color))
+        kpis.append(("Last 7 Days", f"{att7_prefix}{model.seven_day_attempts:,} Att", ACCENT_PINK))
+    if model.completed_date_label:
+        kpis.append(("Cleared On", model.completed_date_label, GOLD_INK))
 
-    ky = hy + 236
-    kh = 72
-    gap_k = 14
-    kw = (r_right - rx - gap_k * (len(kpis) - 1)) // len(kpis)
-    for idx, (cap, val, col) in enumerate(kpis):
-        kx = rx + idx * (kw + gap_k)
-        draw.rounded_rectangle((kx, ky, kx + kw, ky + kh), 18, SOFT_PINK, PILL_BORDER, 2)
-        _text(draw, kx + 18, ky + 22, cap, 17, kw - 28, CAPTION)
-        _text(draw, kx + 18, ky + 50, val, 26, kw - 28, col, display=True)
+    ky = hy + 234
+    kh = 70
+    if len(kpis) == 1:
+        cap, val, col = kpis[0]
+        draw.rounded_rectangle((rx, ky, r_right, ky + kh), 18, SOFT_PINK, PILL_BORDER, 2)
+        _text(draw, rx + 20, ky + kh // 2, cap, 20, 200, SUB_INK, "lm")
+        _text(draw, r_right - 20, ky + kh // 2, val, 28, col_w - 220, col, "rm", display=True)
+    else:
+        gap_k = 12
+        kw = (col_w - gap_k * (len(kpis) - 1)) // len(kpis)
+        for idx, (cap, val, col) in enumerate(kpis):
+            kx = rx + idx * (kw + gap_k)
+            draw.rounded_rectangle((kx, ky, kx + kw, ky + kh), 18, SOFT_PINK, PILL_BORDER, 2)
+            _text(draw, kx + 16, ky + 22, cap, 16, kw - 24, CAPTION)
+            _text(draw, kx + 16, ky + 49, val, 24, kw - 24, col, display=True)
 
     y = hy + hero_h
 
-    # 3. k88 New Best Progression Panel
+    # 3. New Best Progression Panel
     if model.show_progression and model.milestones:
         y += pr.GAP
-        pr._panel(draw, pr.MARGIN, y, pr.INNER, prog_h)
+        pr._panel(draw, pr.MARGIN, y, inner, prog_h)
         n = len(model.milestones)
-        _title(draw, y, "New Best Progression", f"{n} New Bests  ·  k88 Save History")
+        _title(draw, y, "New Best Progression", f"{n} New Bests", width=w)
 
-        px0, py0, px1, py1 = 116, y + 88, pr.WIDTH - 76, y + prog_h - 56
+        px0, py0, px1, py1 = 112, y + 84, w - 68, y + prog_h - 52
         for pct in (0, 25, 50, 75, 100):
             gy = round(py1 - (py1 - py0) * pct / 100)
             line_col = "#e6bdd0" if pct == 100 else GRID_LINE
             draw.line((px0, gy, px1, gy), line_col, 2)
-            _text(draw, px0 - 14, gy, f"{pct}%", 18, 60, CAPTION, "rm")
+            _text(draw, px0 - 12, gy, f"{pct}%", 18, 60, CAPTION, "rm")
 
         pts: list[tuple[int, int]] = []
         for idx, step in enumerate(model.milestones):
@@ -466,49 +743,54 @@ def render_single_level(
         if len(pts) >= 2:
             overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
             odraw = ImageDraw.Draw(overlay)
-            odraw.polygon([(pts[0][0], py1), *pts, (pts[-1][0], py1)], fill=(250, 118, 159, 42))
+            odraw.polygon([(pts[0][0], py1), *pts, (pts[-1][0], py1)], fill=(250, 118, 159, 40))
             canvas.paste(Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB"))
             draw = ImageDraw.Draw(canvas)
             for idx in range(len(pts) - 1):
                 draw.line((pts[idx], pts[idx + 1]), pr.PINK, 5)
 
-        # Thin labels cleanly when a level has >12 k88 milestones so text never collides.
-        label_stride = max(1, ceil(n / 10))
+        label_stride = max(1, ceil(n / 9))
         for idx, ((tx, ty), step) in enumerate(zip(pts, model.milestones, strict=True)):
             is_last = idx == n - 1
             r = 9 if is_last else 7
-            dot_col = GREEN if (step.is_recent or (is_last and model.completed)) else pr.PINK
+            is_highlight = step.is_recent or (is_last and model.completed)
+            dot_col = GOLD_DOT if is_highlight else pr.PINK
             draw.ellipse((tx - r - 3, ty - r - 3, tx + r + 3, ty + r + 3), "#ffffff")
             draw.ellipse((tx - r, ty - r, tx + r, ty + r), dot_col)
             show_lbl = is_last or idx == 0 or (idx % label_stride == 0 and (n - 1 - idx) >= label_stride)
             if show_lbl:
-                lbl_col = GREEN if (step.is_recent and is_last) else INK
-                _text(draw, tx, ty - 24, f"{step.percent}%", 19, 70, lbl_col, "mm", bold=True)
-                _text(draw, tx, py1 + 24, f"#{step.index} (+{step.delta})", 16, 108, CAPTION, "mm")
+                lbl_col = GOLD_INK if (is_last and model.completed) else INK
+                _text(draw, tx, ty - 22, f"{step.percent}%", 19, 70, lbl_col, "mm", bold=True)
+                bottom_lbl = (
+                    f"{step.achieved_date} (+{step.delta})"
+                    if step.achieved_date
+                    else f"#{step.index} (+{step.delta})"
+                )
+                _text(draw, tx, py1 + 22, bottom_lbl, 16, 120, CAPTION, "mm")
         y += prog_h
 
     # 4. Multi-Source Breakdown (auto-folded when only Normal exists)
     if model.show_sources and model.active_sources:
         y += pr.GAP
-        pr._panel(draw, pr.MARGIN, y, pr.INNER, sources_h)
+        pr._panel(draw, pr.MARGIN, y, inner, sources_h)
         count = len(model.active_sources)
-        _title(draw, y, "Entry Sources", f"{count} Active Sources")
-        ew = (pr.INNER - 72 - (count - 1) * 16) // count
-        ey = y + 68
+        _title(draw, y, "Entry Sources", f"{count} Active Sources", width=w)
+        ew = (inner - 64 - (count - 1) * 14) // count
+        ey = y + 66
         for idx, src in enumerate(model.active_sources):
-            ex = pr.MARGIN + 36 + idx * (ew + 16)
-            bg = GREEN_BG if src.completed else SOFT_PINK
-            bd = GREEN_BORDER if src.completed else PILL_BORDER
-            draw.rounded_rectangle((ex, ey, ex + ew, ey + 48), 16, bg, bd, 2)
-            _text(draw, ex + 20, ey + 24, src.label, 20, 140, INK, "lm", bold=True)
+            ex = pr.MARGIN + 32 + idx * (ew + 14)
+            bg = GOLD_BG if src.completed else SOFT_PINK
+            bd = GOLD_BORDER if src.completed else PILL_BORDER
+            draw.rounded_rectangle((ex, ey, ex + ew, ey + 46), 16, bg, bd, 2)
+            _text(draw, ex + 18, ey + 23, src.label, 20, 140, INK, "lm", bold=True)
             _text(
                 draw,
-                ex + ew - 20,
-                ey + 24,
+                ex + ew - 18,
+                ey + 23,
                 src.detail,
                 19,
                 max(60, ew - 160),
-                GREEN if src.completed else SUB_INK,
+                GOLD_INK if src.completed else SUB_INK,
                 "rm",
             )
 
@@ -517,7 +799,7 @@ def render_single_level(
 
 def render_weekly(
     model: WeeklyProgressModel,
-    images: Mapping[int, bytes | None] | None = None,
+    images: Mapping[tuple[str, int] | int, bytes | None] | None = None,
 ) -> bytes:
     """Render a no-arg 7-day *gdprogress digest PNG card (no k146 panel)."""
     thumbs = images or {}
@@ -582,7 +864,7 @@ def render_weekly(
     if model.macro_gains:
         y += pr.GAP
         pr._panel(draw, pr.MARGIN, y, pr.INNER, macro_h)
-        _title(draw, y, "7-Day Gains", "Verified rolling 168h deltas")
+        _title(draw, y, "7-Day Gains", "Last 7 Days")
         n = len(model.macro_gains)
         mw = (pr.INNER - 72 - (n - 1) * 14) // n
         tile_y = y + 72
@@ -619,7 +901,7 @@ def render_weekly(
         hint = (
             f"{model.total_clears} Confirmed Clears  ·  Top {shown_n}"
             if model.total_clears > shown_n
-            else f"{model.total_clears} Confirmed Clears  ·  Strict play_report"
+            else f"{model.total_clears} Confirmed Clears"
         )
         _title(draw, y, "Recent Clears", hint)
         cw = (pr.INNER - 72 - 20) // 2
@@ -630,13 +912,24 @@ def render_weekly(
             cx = pr.MARGIN + 36 + col * (cw + 20)
             cy_card = y + 76 + row * (ch + 16)
             draw.rounded_rectangle((cx, cy_card, cx + cw, cy_card + ch), 20, SOFT_PINK, PILL_BORDER, 2)
+            item_face = (
+                item.face_index
+                if item.face_index is not None
+                else _face_index(
+                    item.demon_difficulty,
+                    item.stars,
+                    namespace=item.namespace,
+                    level_id=item.level_id,
+                )
+            )
             _draw_cover(
                 canvas,
                 thumbs,
                 namespace=item.namespace,
                 level_id=item.level_id,
                 demon_difficulty=item.demon_difficulty,
-                face_index=item.face_index, stars=item.stars,
+                face_index=item_face,
+                stars=item.stars,
                 x=cx + 8,
                 y=cy_card + 8,
                 w=134,
@@ -645,7 +938,7 @@ def render_weekly(
             )
             pr._paste(
                 canvas,
-                pr._face(item.face_index or _face_index(item.demon_difficulty, item.stars)),
+                pr._face(item_face),
                 cx + 166,
                 cy_card + 46,
                 36,

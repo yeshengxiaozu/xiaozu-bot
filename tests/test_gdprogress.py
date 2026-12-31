@@ -211,7 +211,7 @@ def test_single_level_k88_autofold_and_render():
 
     png_folded = pgr.render_single_level(model, {})
     with Image.open(BytesIO(png_folded)) as im_folded:
-        assert im_folded.width == 1440
+        assert im_folded.width == pgr.SINGLE_WIDTH
         folded_h = im_folded.height
 
     # Multi-source expands Entry Sources and uses max single-source attempts lower bound.
@@ -570,3 +570,448 @@ async def test_gdprogress_weekly_warming_up_and_selection_guard(monkeypatch):
     monkeypatch.setattr(profile_command, "_query_cache", ps.QueryViewCache(max_entries=2))
     aborted = await progress_command.generate_weekly("owner1")
     assert isinstance(aborted, str) and "档案已切换" in aborted
+
+
+def test_single_level_coins_completion_date_and_live_events():
+    # Classic level with k88 + live pb_events dates + exact completedAt + coins.
+    lv = _level(
+        10565740,
+        normal_percent=100,
+        completed=True,
+        sources={
+            "normal": _source(
+                "normal",
+                completed=True,
+                normal_percent=100,
+                attempts=5000,
+                progress_deltas=(40, 35, 25),
+            )
+        },
+    )
+    lv = pm.replace(lv, collected_coins=2)
+    acc = _account([lv])
+    cat = pm.CatalogSnapshot()
+    events = [
+        {"order": 1, "before": 40, "after": 75, "achievedAt": "2026-12-28T16:30:00.000Z"},
+        {"order": 2, "before": 75, "after": 100, "achievedAt": "2026-12-30T14:00:00.000Z"},
+    ]
+    model = pgm.build_single_level_progress(
+        acc,
+        lv,
+        cat,
+        author="Riot",
+        completion_item={"completedAt": "2026-12-30T14:00:00.000Z"},
+        pb_events=events,
+        total_coins=3,
+        coin_kind="verified",
+    )
+    assert model.completed_date_label == "2026-12-30"
+    assert model.total_coins == 3
+    assert model.collected_coins == 2
+    assert model.progression_source == "k88+events"
+    assert [s.achieved_date for s in model.milestones] == [None, "12-29", "12-30"]
+    png = pgr.render_single_level(model)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # Plat level with NO k88 uses live pb_events for 1-99% progression.
+    plat_lv = _level(
+        111111,
+        length=5,
+        normal_percent=65,
+        completed=False,
+        sources={
+            "normal": _source(
+                "normal",
+                completed=False,
+                normal_percent=65,
+                attempts=120,
+                length=5,
+                progress_deltas=None,
+            )
+        },
+    )
+    plat_acc = _account([plat_lv])
+    plat_events = [
+        {"order": 1, "before": 0, "after": 32, "achievedAt": "2026-12-29T02:00:00.000Z"},
+        {"order": 2, "before": 32, "after": 65, "achievedAt": "2026-12-30T02:00:00.000Z"},
+    ]
+    plat_model = pgm.build_single_level_progress(
+        plat_acc,
+        plat_lv,
+        pm.CatalogSnapshot(),
+        pb_events=plat_events,
+        total_coins=0,
+    )
+    assert plat_model.show_progression is True
+    assert plat_model.progression_source == "events"
+    assert [(s.percent, s.achieved_date) for s in plat_model.milestones] == [
+        (32, "12-29"),
+        (65, "12-30"),
+    ]
+    assert plat_model.total_coins == 0
+    assert plat_model.completed_date_label is None
+
+    # Excluded level must suppress completion date, collected coins, and events above lowered PB.
+    excl_lv = pm.replace(lv, completed=False, excluded=True, normal_percent=50)
+    excl_acc = _account([excl_lv], excluded=frozenset({"online:10565740"}))
+    excl_acc = pm.replace(excl_acc, normal_corrections={"online:10565740": 50})
+    excl_model = pgm.build_single_level_progress(
+        excl_acc,
+        excl_lv,
+        cat,
+        completion_item={"completedAt": "2026-12-30T14:00:00.000Z"},
+        pb_events=events,
+        total_coins=3,
+    )
+    assert excl_model.completed_date_label is None
+    assert excl_model.collected_coins is None
+    assert all(s.percent <= 50 for s in excl_model.milestones)
+
+
+def test_load_bundle_sync_local_profile_with_corrections(tmp_path, monkeypatch):
+    from xiaozu_bot.plugins.gdaccount.storage import config_store, state
+
+    owner = "QQ:bot1:u_local"
+    local_store = state.AccountStore(tmp_path)
+    local_store.replace(
+        owner,
+        {
+            "account": {"username": "LocalUser", "account_id": 101},
+            "snapshot": {"imported_at": 1700000000},
+            "stats": {"stars": 10, "moons": 0, "demons": 1},
+            "levels": {
+                "online:55224007": {
+                    "completed": True,
+                    "normal_percent": 100,
+                    "practice_percent": 100,
+                    "coins": 2,
+                    "sources": {
+                        "normal": {
+                            "completed": True,
+                            "normal_percent": 100,
+                            "practice_percent": 100,
+                            "attempts": 50,
+                            "stars": 10,
+                            "length": 3,
+                            "coins": 2,
+                        }
+                    },
+                }
+            },
+        },
+        confirmed=True,
+    )
+    sel = remote.Selections(tmp_path / "selection.json")
+    monkeypatch.setattr(remote, "selected", sel)
+    monkeypatch.setattr(
+        remote, "resolve_selected", lambda o, passive=False: sel.lookup(o)
+    )
+    monkeypatch.setattr(progress_command, "store", local_store)
+    monkeypatch.setattr(
+        config_store,
+        "prefs_store",
+        config_store.PreferenceStore(tmp_path / "prefs.json"),
+    )
+
+    loaded = progress_command._load_bundle_sync(owner)
+    assert loaded is not None
+    profile_id, _, bundle = loaded
+    assert profile_id is None
+    assert bundle.account.username == "LocalUser"
+    assert bundle.account.levels["online:55224007"].collected_coins == 2
+
+
+def test_classic_full_fluke_and_non_normal_source_pb_fallback():
+    # Classic 0->100 single k88 step triggers Full Fluke and folds progression chart.
+    fluke_lv = _level(
+        152862257,
+        normal_percent=100,
+        completed=True,
+        sources={
+            "normal": _source(
+                "normal",
+                completed=True,
+                normal_percent=100,
+                attempts=1,
+                progress_deltas=(100,),
+            )
+        },
+    )
+    fluke_m = pgm.build_single_level_progress(
+        _account([fluke_lv]),
+        fluke_lv,
+        pm.CatalogSnapshot(),
+        total_coins=3,
+        coin_kind="verified",
+    )
+    assert fluke_m.is_full_fluke is True
+    assert fluke_m.show_progression is False
+    fluke_png = pgr.render_single_level(fluke_m)
+    normal_lv = _level(
+        152862257,
+        normal_percent=100,
+        completed=True,
+        sources={
+            "normal": _source(
+                "normal",
+                completed=True,
+                normal_percent=100,
+                attempts=1,
+                progress_deltas=None,
+            )
+        },
+    )
+    normal_m = pgm.build_single_level_progress(
+        _account([normal_lv]),
+        normal_lv,
+        pm.CatalogSnapshot(),
+        total_coins=3,
+        coin_kind="verified",
+    )
+    assert normal_m.is_full_fluke is False
+    assert fluke_png != pgr.render_single_level(normal_m)
+
+    # Plat 0->100 must NEVER trigger Full Fluke.
+    plat_lv = _level(
+        114697399,
+        length=5,
+        normal_percent=100,
+        completed=True,
+        sources={
+            "normal": _source(
+                "normal",
+                completed=True,
+                normal_percent=100,
+                length=5,
+                progress_deltas=(100,),
+            )
+        },
+    )
+    plat_m = pgm.build_single_level_progress(
+        _account([plat_lv]), plat_lv, pm.CatalogSnapshot()
+    )
+    assert plat_m.is_full_fluke is False
+
+    # Weekly-only uncompleted level falls back to Weekly PB instead of "No progress recorded".
+    weekly_lv = _level(
+        152862257,
+        normal_percent=None,
+        completed=False,
+        sources={
+            "weekly:100500": _source(
+                "weekly:100500",
+                completed=False,
+                normal_percent=73,
+                attempts=45,
+                progress_deltas=(30, 43),
+            )
+        },
+    )
+    weekly_m = pgm.build_single_level_progress(
+        _account([weekly_lv]), weekly_lv, pm.CatalogSnapshot()
+    )
+    assert weekly_m.normal_pb == 73
+    assert weekly_m.show_pb_bar is True
+    assert weekly_m.status_label == "In Progress"
+
+
+async def test_online_extras_fallback_and_weekly_error_guard(monkeypatch):
+    # Cache miss falls back to gdapi.get_level_by_id for coins and author.
+    lv = _level(999123, normal_percent=100, completed=True)
+    monkeypatch.setattr(
+        "xiaozu_bot.plugins.gdlevelsearch.api.cache.read_json",
+        lambda kind, key: None,
+    )
+    monkeypatch.setattr(
+        progress_command.gdapi,
+        "get_level_by_id",
+        lambda lid: SimpleNamespace(coins=3, verified_coins=True, creator_name="OnlineAuthor"),
+    )
+    _, _, total_coins, coin_kind, author = progress_command._fetch_single_level_extras_sync(
+        "owner1", None, lv
+    )
+    assert (total_coins, coin_kind, author) == (3, "verified", "OnlineAuthor")
+
+    # Missing local icons falls back to gdapi.get_user_by_name.
+    acc = pm.replace(_account([lv], username="AliceGD"), icons={})
+    monkeypatch.setattr(
+        progress_command.gdapi,
+        "get_user_by_name",
+        lambda name: SimpleNamespace(
+            user_name="AliceGD",
+            account_id=1001,
+            color=19,
+            color2=12,
+            color3=51,
+            acc_glow=True,
+            acc_icon=141,
+            acc_ship=1,
+            acc_ball=1,
+            acc_bird=1,
+            acc_dart=1,
+            acc_robot=1,
+            acc_spider=1,
+            acc_swing=1,
+            acc_jetpack=1,
+        ),
+    )
+    icons = progress_command._fetch_online_icons_sync(acc)
+    assert icons.get("cube") == 141 and icons.get("color1") == 19
+
+    # generate_weekly catches unexpected exceptions cleanly.
+    monkeypatch.setattr(
+        progress_command,
+        "_load_bundle_sync",
+        lambda owner, include_activity=False: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    msg = await progress_command.generate_weekly("owner1")
+    assert isinstance(msg, str) and "暂时无法生成" in msg
+
+
+def test_status_and_coins_end_to_end_local_and_service(tmp_path, monkeypatch):
+    from xiaozu_bot.plugins.gdaccount.storage import config_store, state
+
+    owner = "QQ:bot1:u_coins"
+    local_store = state.AccountStore(tmp_path)
+    local_store.replace(
+        owner,
+        {
+            "account": {"username": "CoinUser", "account_id": 7},
+            "snapshot": {"imported_at": 1700000000},
+            "stats": {"stars": 10, "moons": 0, "demons": 1},
+            "levels": {
+                "online:55224007": {
+                    "completed": True,
+                    "normal_percent": 100,
+                    "practice_percent": 100,
+                    "coins": 2,
+                    "sources": {"normal": {"coins": 2}},
+                }
+            },
+        },
+        confirmed=True,
+    )
+    sel = remote.Selections(tmp_path / "selection.json")
+    monkeypatch.setattr(remote, "selected", sel)
+    monkeypatch.setattr(
+        remote, "resolve_selected", lambda o, passive=False: sel.lookup(o)
+    )
+    monkeypatch.setattr(
+        config_store,
+        "prefs_store",
+        config_store.PreferenceStore(tmp_path / "prefs.json"),
+    )
+
+    # Local path
+    assert remote.read_status_and_coins(owner, local_store.status_and_coins, 55224007) == (100, 2)
+
+    # Synced path
+    pid = "a" * 32
+    sel.put(owner, pid)
+    monkeypatch.setattr(
+        remote,
+        "request",
+        lambda o, ep, **kw: {
+            "schemaVersion": 1,
+            "profile": pid,
+            "level": kw["level"],
+            "normal": 100,
+            "practice": 100,
+            "completed": True,
+            "excluded": False,
+            "collectedCoins": 3,
+        },
+    )
+    assert remote.read_status_and_coins(owner, local_store.status_and_coins, 55224007) == (100, 3)
+
+
+async def test_official_level_unified_mapping_face_and_cover(monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from xiaozu_bot.plugins.gdlevelsearch.api import official_levels, thumbnail
+
+    # Stereo Madness: 1 Star Easy -> face 2 (NOT Auto 1), thumb "1"
+    sm = official_levels.get_official_meta(1)
+    assert sm is not None
+    assert (sm.name, sm.stars, sm.difficulty, sm.face_index, sm.thumb_id) == (
+        "Stereo Madness",
+        1,
+        "Easy",
+        2,
+        "1",
+    )
+    assert official_levels.resolve_level_face_index(
+        namespace="official", level_id=1, stars=1
+    ) == 2
+    assert official_levels.resolve_difficulty_label(
+        namespace="official", level_id=1, stars=1
+    ) == "Easy"
+
+    # Clubstep / Deadlocked / The Secret Hollow
+    assert official_levels.resolve_level_face_index(
+        namespace="official", level_id=14, stars=14
+    ) == 10
+    assert official_levels.get_official_meta(5004).mode == "plat"
+    assert official_levels.official_thumbnail_id(5004) is None
+
+    # Online 1-star is still Auto (face 1)
+    assert official_levels.resolve_level_face_index(
+        namespace="online", level_id=123456, stars=1
+    ) == 1
+    assert official_levels.resolve_difficulty_label(
+        namespace="online", level_id=123456, stars=1
+    ) == "Auto"
+
+    # Single-level progress model for Stereo Madness uses official face=2 & RobTop & 3 secret coins
+    lv = pm.replace(
+        _level(
+            1,
+            namespace="official",
+            stars=1,
+            normal_percent=100,
+            completed=True,
+            sources={
+                "normal": _source(
+                    "normal",
+                    completed=True,
+                    normal_percent=100,
+                    attempts=1042,
+                    stars=1,
+                    progress_deltas=(1, 84, 4, 11),
+                )
+            },
+        ),
+        level_name="Stereo Madness",
+        collected_coins=3,
+    )
+    m = pgm.build_single_level_progress(_account([lv]), lv, pm.CatalogSnapshot())
+    assert m.face_index == 2
+    assert m.stars == 1
+    assert m.author == "RobTop"
+    assert (m.total_coins, m.collected_coins, m.coin_kind) == (3, 3, "secret")
+    assert "★" not in (m.primary_badge or "")
+
+    # _fetch_thumbnails dispatches official levels through fetch_main_level_thumbnail
+    buf = BytesIO()
+    Image.new("RGB", (64, 36), "#2255cc").save(buf, "PNG")
+    fake_cover = buf.getvalue()
+
+    called: list[int] = []
+
+    async def fake_main_thumb(num: int):
+        called.append(num)
+        return fake_cover
+
+    monkeypatch.setattr(thumbnail, "fetch_main_level_thumbnail", fake_main_thumb)
+    images = await progress_command._fetch_thumbnails([("official", 1)])
+    assert called == [1]
+    assert images[("official", 1)] == fake_cover
+
+    png = pgr.render_single_level(m, images)
+    with Image.open(BytesIO(png)) as img:
+        # Center of cover should carry the blue fetched thumbnail, not grey placeholder
+        px = img.getpixel((46 + 522 // 2, 134 + 18 + 294 // 2))
+        assert px[2] > px[0] + 80
+

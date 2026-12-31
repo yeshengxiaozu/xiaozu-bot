@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from nonebot import logger
 
-from ...gdlevelsearch.api import gdapi, gddl_store, thumbnail
+from ...gdlevelsearch.api import gdapi, gddl_store, official_levels, thumbnail
 from ...gdlevelsearch.api.aredlapi import Aredl
 from ...gdlevelsearch.render.icons import FORMS
 from ...gdlevelsearch.services.search import _coerce_level_id
@@ -77,12 +77,12 @@ async def covers(entries):
 
     async def fetch(entry):
         level_id = entry.level_id
+        namespace = getattr(entry, "namespace", None) or "online"
         async with _THUMB_SLOTS:
             try:
-                if getattr(entry, "namespace", None) == "official":
-                    images[("official", level_id)] = await thumbnail.fetch_main_level_thumbnail(level_id)
-                else:
-                    images[level_id] = await thumbnail.fetch_thumbnail(level_id)
+                images[official_levels.cover_key(namespace, level_id)] = (
+                    await thumbnail.fetch_level_thumbnail(namespace, level_id)
+                )
             except Exception as exc:
                 logger.debug(f"[gdb50] cover {level_id}: {type(exc).__name__}")
 
@@ -100,7 +100,7 @@ def profile(owner, session):
     """Read the header and clears for one selection under remote.run's owner lock."""
     if remote.selected.read_only:
         raise remote.ServiceError(remote.UNAVAILABLE)
-    key = remote.selected.lookup(owner)
+    key = remote.resolve_selected(owner)
     if key is None:
         local = None if store.profiles.read_only else store.profiles.lookup(owner)
         if not local:
