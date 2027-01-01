@@ -50,8 +50,8 @@ dev = [
     # 测试依赖与 CI 的 `pip install` 行保持一致（`==`）。pytest-asyncio 在
     # 小版本之间改过 fixture 与 ini 选项名（1.0 删了 event_loop），只写下限
     # 会让新贡献者拿到的版本与 CI 不同，本地红绿取决于运气。
-    "pytest==9.1.1",
-    "pytest-asyncio==1.4.0",
+    "pytest==9.2.0",
+    "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
 ]
 # mlx_audio 只能装在 Apple Silicon 上，放进必选依赖会让别的平台整个装不上。
