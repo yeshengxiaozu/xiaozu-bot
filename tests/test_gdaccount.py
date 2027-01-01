@@ -835,6 +835,8 @@ def test_deep_xml_rejected():
 
 @pytest.fixture
 def service(tmp_path, monkeypatch, stub_httpx):
+    monkeypatch.setattr(state, "store", state.AccountStore(tmp_path))
+    monkeypatch.setattr(ga, "store", state.store)
     monkeypatch.setattr(
         remote, "selected", remote.Selections(tmp_path / "selection.json")
     )
@@ -906,6 +908,8 @@ async def test_private_pair_review(service, monkeypatch):
     assert send.await_count == 3
     assert send.await_args.kwargs["msg_id"] == confirm.id
     assert "已确认" in send.await_args.kwargs["message"]
+    assert "*gdaccinfo" in send.await_args.kwargs["message"]
+    assert "*gdprofiles" in send.await_args.kwargs["message"]
     ga.pair_reply.finish.assert_not_awaited()
     assert not await ga.is_pair_reply(bot, confirm, {})
     remote.run(key, remote.pair, "确认")
@@ -1038,7 +1042,7 @@ def test_profiles_recycle_revoked_slots(service):
     assert lines[0].startswith("0. 本地")
     for n in (1, 2):
         assert lines[n].startswith(f"{n}. New") and f"#{n}" in lines[n]
-    assert len(lines) == 4
+    assert any("同步序号" in line and "Status" in line for line in lines[3:])
     remote.selected.put(key, "a" * 32)
     retained = remote.run(key, remote.profiles, "").splitlines()
     assert retained[1:3] == lines[1:3]
@@ -1231,9 +1235,7 @@ def test_switch_and_revoke(service):
     assert not service.requests
     listing = remote.run(key, remote.profiles, "")
     assert a not in listing
-    assert (
-        listing.splitlines()[0].startswith("0. 本地") and "✓" in listing.splitlines()[0]
-    )
+    assert "未导入" in listing.splitlines()[0] and "✓" not in listing.splitlines()[0]
     assert listing.splitlines()[1].startswith("1. Test")
     remote.run(key, remote.unlink, "1")
     hint = remote.run(key, remote.unlink, "0")
@@ -1311,6 +1313,26 @@ def test_loopback_only(service, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_account_guidance_while_waiting_for_device(service):
+    bot, ev = event("*gdaccinfo")
+    owner = ga.owner(bot, ev)
+    service.post("/v1/bot/profiles", json=[])
+    await ga.handle_gdaccinfo(bot, ev)
+    reply = ga.gdaccinfo.finish.await_args.args[0]
+    assert all(cmd in reply for cmd in ("*gdprofiles", "*gdlink", "*gdimport"))
+    assert "*gdprofile" in reply.split()
+
+    remote.selected.mark_pending_pair(owner, [])
+    await ga.handle_gdaccinfo(bot, ev)
+    reply = ga.gdaccinfo.finish.await_args.args[0]
+    assert "*gdprofiles" in reply and "*gdlink" not in reply
+    listing = remote.run(owner, remote.profiles, "")
+    assert "Status" in listing and "*gdlink" not in listing
+    assert state.store.replace(owner, save.parse(packed()))
+    assert "✓" in remote.run(owner, remote.profiles, "").splitlines()[0]
+
+
+@pytest.mark.asyncio
 async def test_late_sync_auto_selects_on_gdaccinfo_without_rebind(service, tmp_path, monkeypatch):
     """A device that finishes its first disk snapshot after pairing timeout auto-selects on query."""
     monkeypatch.setattr(ga, "store", state.AccountStore(tmp_path))
@@ -1353,6 +1375,8 @@ async def test_late_sync_auto_selects_on_gdaccinfo_without_rebind(service, tmp_p
     await ga.handle_gdaccinfo(bot, ev)
     reply = ga.gdaccinfo.finish.await_args.args[0]
     assert "BlueBeaker" in reply and "1899" in reply and "14980" in reply
+    assert reply.count("*gdprofiles") == 1
+    assert reply.split().index("*gdprofile") < reply.split().index("*gdprofiles")
     assert remote.selected.lookup(owner) == pid
     assert remote.Selections(remote.selected.file_path).lookup(owner) == pid
 
@@ -1625,6 +1649,9 @@ async def test_late_sync_preserves_local_import_while_progress_only_and_upgrades
     await ga.handle_gdaccinfo(bot, ev)
     assert remote.selected.lookup(owner) is None
     assert "Demo" in ga.gdaccinfo.finish.await_args.args[0]
+    local_reply = ga.gdaccinfo.finish.await_args.args[0]
+    assert "本地导入档" in local_reply and local_reply.count("*gdprofiles") == 1
+    assert "*gdprofile" in local_reply.split()
 
     # Once Mod uploads its snapshot, *gdaccinfo upgrades to the synced profile.
     summary_payload["stats"] = {"stars": 9999, "moons": 200, "demons": 500}

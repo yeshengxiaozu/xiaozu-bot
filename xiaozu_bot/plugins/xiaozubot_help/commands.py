@@ -87,11 +87,12 @@ COMMANDS: dict[str, Cmd] = {
         constraints="2 分钟不操作自动结束搜索",
     ),
     "gdlink": Cmd("*gdlink", "配对 GD 设备", "私聊领取配对码，游戏填码后核对私聊提示，回复确认或拒绝。未收到提示可发 *gdlink 查看。", "gd", aliases=("gdbind", "gdpair")),
-    "gdprofiles": Cmd("*gdprofiles", "列出个人档案", "私聊查看账号和设备编号。", "gd"),
-    "gduse": Cmd("*gduse", "选择档案", "私聊发送 *gduse 编号，或 *gduse 0 切回本地导入档。", "gd"),
-    "gdunlink": Cmd("*gdunlink", "解绑设备", "私聊发送 *gdunlink 编号，核对后用 *gdunlink 确认。", "gd"),
+    "gdprofile": Cmd("*gdprofile [GD用户名/QQ号/@用户]", "查看个人主页", "不带参数查看本人主页。群内可见昵称、外观和成绩。检查本人设备同步状态请私聊 *gdprofiles。", "gd"),
+    "gdprofiles": Cmd("*gdprofiles", "检查同步状态与管理设备", "私聊查看当前档案（✓）、设备和同步序号。保存后数据没更新，可再次查询序号是否增加。3 分钟内用 *gduse 行首编号 切换档案。", "gd"),
+    "gduse": Cmd("*gduse 编号", "选择档案", "私聊 *gdprofiles 查看编号，再发 *gduse 编号，或 *gduse 0 切回本地导入档。", "gd"),
+    "gdunlink": Cmd("*gdunlink 编号", "解绑设备", "私聊 *gdprofiles 查看设备行首编号，再发 *gdunlink 编号，核对后用 *gdunlink 确认。", "gd"),
     "gdimport": Cmd("*gdimport", "私聊导入 GD 存档", "QQ 好友私聊，阅读说明并同意后再发送 Windows 存档。", "gd"),
-    "gdaccinfo": Cmd("*gdaccinfo", "查看个人档案", "私聊查看当前档案统计。本地档另有导入时间及公开对账结果。", "gd"),
+    "gdaccinfo": Cmd("*gdaccinfo", "核对当前档案与统计", "私聊核对当前档案来源和统计。本地档另有导入时间及公开对账结果。用 *gdprofile 查看个人主页图，账号或数据不对时用 *gdprofiles 检查同步状态。", "gd"),
     "gdb50": Cmd("*gdb50", "Demon 娱乐成绩单", "按 AREDL 名次和 GDDL Tier 取本人通关的旧版 35 关和 2.2 起 15 关。版本按 ID 估算，群内可见昵称和成绩。", "gd"),
     "gdprogress": Cmd(
         usage="*gdprogress [关卡名或ID]",
@@ -105,12 +106,13 @@ COMMANDS: dict[str, Cmd] = {
         examples=("*gdprogress Bloodbath", "*gdprogress 10565740", "*gdprogress"),
     ),
     "gdconfig": Cmd(
-        usage="*gdconfig [mode|hardest|level|normal|completed|2p|help]",
+        usage="*gdconfig [mode|hardest|hide|level|normal|completed|2p|help]",
         summary="设置个人主页展示偏好",
         category="gd",
         detail=(
             "私聊配置本人当前档案在 *gdprofile 中的 Hardest / Top 展示偏好：\n"
             "*gdconfig — 查看展示模式、Hardest 和生效中的关卡调整\n"
+            "*gdconfig hide <on|off> — 隐藏或公开个人档案，隐藏后仍可按 GD 用户名查看公开资料\n"
             "*gdconfig mode <auto|classic|plat|both> — 设置展示模式\n"
             "*gdconfig hardest <关卡ID或关卡名> — 手动指定对应模式的 Hardest\n"
             "*gdconfig hardest classic auto / plat auto — 恢复单侧自动选择\n"

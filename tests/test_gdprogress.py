@@ -484,6 +484,7 @@ async def test_gdprogress_help_and_local_weekly_message(
     )
     text = only_text(fake_bot)
     assert "本地导入档" in text and "*gdprogress <关卡名或ID>" in text
+    assert "*gdprofiles" in text
 
 
 async def test_gdprogress_single_level_picker_and_cancel(monkeypatch):

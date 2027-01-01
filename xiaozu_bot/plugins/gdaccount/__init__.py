@@ -235,6 +235,17 @@ async def handle_gdimport(bot: Bot, event: Event):
     )
 
 
+def _account_info_reply(user: str, summary: str, *, local: bool = False) -> str:
+    lines = [summary, "", "发送 *gdprofile 查看个人主页图。"]
+    if "*gdprofiles" not in summary:
+        fallback = (
+            "已绑定 Mod 但仍显示本地档？用 *gdprofiles 检查同步状态。"
+            if local else remote.CHECK_PROFILES
+        )
+        lines.append(remote.unselected_hint(user) or fallback)
+    return "\n".join(lines)
+
+
 @gdaccinfo.handle()
 async def handle_gdaccinfo(bot: Bot, event: Event):
     if error := prepare_command(bot, event):
@@ -243,13 +254,12 @@ async def handle_gdaccinfo(bot: Bot, event: Event):
     user = owner(bot, event)
     reply = await asyncio.to_thread(remote.run, user, remote.summary)
     if reply is not None:
-        await gdaccinfo.finish(reply)
+        await gdaccinfo.finish(_account_info_reply(user, reply))
         return
     profile = await asyncio.to_thread(store.profiles.lookup, user)
     if not profile:
-        hint = remote.unselected_hint(user)
         await gdaccinfo.finish(
-            hint or "暂无档案，请先 *gdlink 绑定同步，或 *gdimport 导入存档。"
+            f"{remote.no_profile_hint(user)}\n档案就绪后，发送 *gdprofile 查看个人主页图。"
         )
         return
     stats = profile["stats"]
@@ -259,10 +269,11 @@ async def handle_gdaccinfo(bot: Bot, event: Event):
         .strftime("%Y-%m-%d %H:%M")
     )
     result = await asyncio.to_thread(network.compare, profile)
-    await gdaccinfo.finish(
-        f"{profile['account']['username'] or '未命名'} · {when}\n"
+    summary = (
+        f"{profile['account']['username'] or '未命名'} · 本地导入档\n导入时间 {when}\n"
         f"Stars {stats['stars']} / Moons {stats['moons']} / Demon {stats['demons']}\n和线上数据比对：{result}"
     )
+    await gdaccinfo.finish(_account_info_reply(user, summary, local=True))
 
 
 @gdlogout.handle()
@@ -393,10 +404,7 @@ async def handle_gdb50(bot: Bot, event: Event):
         await gdb50.finish(data)
         return
     if data is None:
-        hint = remote.unselected_hint(user)
-        await gdb50.finish(
-            hint or "当前档案不可用。请检查同步服务，或私聊 *gdlink 绑定、*gdimport 导入。"
-        )
+        await gdb50.finish(remote.no_profile_hint(user))
         return
     selection, version, payload = data
     result = await b50.generate(*payload)
@@ -488,7 +496,7 @@ async def commit(s, key, confirmed=False):
     if not current(s):
         return None
     close(s)
-    return "本地导入档已更新。"
+    return "本地导入档已更新。用 *gdaccinfo 核对当前档案，若仍显示同步档，可用 *gduse 0 切回本地档。"
 
 
 async def process_reply(s, key, event, text):

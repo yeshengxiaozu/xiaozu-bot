@@ -246,7 +246,7 @@ def _undo(commands):
 def _status_sync(owner: str) -> str:
     loaded = _load_active_bundle(owner)
     if loaded is None:
-        return f"暂无个人档案，请私聊 *gdlink 绑定。\n{HELP_HINT}"
+        return f"{remote.no_profile_hint(owner)}\n{HELP_HINT}"
     _profile_id, pref_key, _version, bundle = loaded
     prefs = config_store.prefs_store.get(pref_key)
     catalog = profile_model.load_local_catalog(include_level_cache=True)
@@ -304,7 +304,7 @@ def _set_mode_sync(owner: str, mode_arg: str) -> str:
         return "展示模式仅支持 auto / classic / plat / both，原设置未变更。"
     meta = _active_selection_meta(owner)
     if meta is None:
-        return "暂无个人档案，请私聊 *gdlink 绑定。"
+        return remote.no_profile_hint(owner)
     _profile_id, pref_key, _version = meta
     with config_store.prefs_store.lock:
         previous = config_store.prefs_store.get(pref_key).mode
@@ -316,7 +316,7 @@ def _set_mode_sync(owner: str, mode_arg: str) -> str:
 def _reset_hardest_sync(owner: str, side: str) -> str:
     meta = _active_selection_meta(owner)
     if meta is None:
-        return "暂无个人档案，请私聊 *gdlink 绑定。"
+        return remote.no_profile_hint(owner)
     _profile_id, pref_key, _version = meta
     _, undo = _update_pin(pref_key, side, None)
     return f"已恢复 {_MODE_LABELS[side]} Hardest 为自动选择。发送 *gdprofile 查看效果。{undo}"
@@ -519,7 +519,7 @@ def _selection_unchanged(
 def _prepare_hardest_sync(owner: str, query: str):
     loaded = _load_active_bundle(owner)
     if loaded is None:
-        return "message", "暂无个人档案，请私聊 *gdlink 绑定。"
+        return "message", remote.no_profile_hint(owner)
     profile_id, pref_key, version, bundle = loaded
     catalog = profile_model.load_local_catalog(include_level_cache=True)
     pool = _collect_hardest_candidates(bundle.account, catalog, query=query)
@@ -599,9 +599,7 @@ def _find_levels(owner, query):
     with remote._locks[hash(owner) % len(remote._locks)]:
         meta = _active_selection_meta(owner)
         if not meta:
-            raise remote.ServiceError(
-                "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入存档。"
-            )
+            raise remote.ServiceError(remote.no_profile_hint(owner))
         profile, pref, version, bundle = _load_active_bundle(owner)
     catalog = profile_model.load_local_catalog(include_level_cache=True)
     pool = _collect_hardest_candidates(

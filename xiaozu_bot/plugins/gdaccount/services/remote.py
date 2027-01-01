@@ -18,6 +18,7 @@ from ..models import read_model
 
 UNAVAILABLE = "同步档案暂不可用。请稍后重试，或用 *gduse 0 切回导入档。"
 REFRESH = "请先用 *gdprofiles 查看本人的账号和设备编号。"
+CHECK_PROFILES = "账号不对或数据没更新？私聊发送 *gdprofiles 查看当前选档和设备同步状态。"
 
 
 class Selections(PluginState):
@@ -334,9 +335,9 @@ def summary(owner):
     info = read_model.service_summary(view, profile)
     record_index(owner, profile, view)
     stats = info["stats"]
-    mode = "单设备资料" if view.get("device") else "综合档案（各项取最高）"
+    mode = "单设备同步档" if view.get("device") else "综合档案（各项取最高）"
     if not stats:
-        return f"{info['username']} · 等待设备同步统计"
+        return f"{info['username']} · {mode}\n等待设备同步统计"
     return (
         f"{info['username']} · {mode}\nStars {stats.get('stars', '—')} / "
         f"Moons {stats.get('moons', '—')} / Demon {stats.get('demons', '—')}"
@@ -403,7 +404,16 @@ def unselected_hint(owner: str) -> str | None:
         return "检测到多个已同步档案，请私聊 *gdprofiles 查看并用 *gduse 编号选用。"
     if reason == "awaiting_snapshot":
         return "已绑定同步设备，正在等待游戏内完成首次完整同步；请检查 Mod 同步状态或私聊 *gdprofiles 查看。"
+    if reason == "waiting_device":
+        return "配对已确认，正在等待新设备。请检查游戏内 Mod 的 Status，稍后私聊 *gdprofiles 查看。"
     return None
+
+
+def no_profile_hint(owner: str) -> str:
+    return unselected_hint(owner) or (
+        "暂无个人档案。已绑定请私聊 *gdprofiles 检查设备同步状态。\n"
+        "首次使用请私聊 *gdlink 配对，或用 *gdimport 导入存档。"
+    )
 
 
 def _service_configured() -> bool:
@@ -549,6 +559,8 @@ def resolve_selected(owner: str, *, passive: bool = False) -> str | None:
                 # The new device may not be visible yet. Never claim an old one.
                 if passive:
                     _set_auto_select_cooldown(owner)
+                else:
+                    _set_unselected_reason(owner, "waiting_device")
                 return current
 
         if current is not None or passive:
@@ -808,18 +820,25 @@ def pair(owner, session, arg):
     request(owner, "decide", pairing=session.pairing, approve=approve)
     session.pairing = ""
     return (
-        "已确认。首次同步后会选用该账号，保留手选模式，稍后用 *gdaccinfo 查看。"
+        "已确认配对。首次同步后会选用该账号，保留手选模式。\n"
+        f"稍后用 *gdaccinfo 核对当前档案。\n{CHECK_PROFILES}"
         if approve
         else "已拒绝。"
     )
 
 
 def profiles(owner, session, arg):
+    from ..storage.state import store
+
     session.revoke = None
     session.choices = ()
     current = selected.lookup(owner)
     local = "0. 本地导入档"
-    if current is None and not selected.read_only:
+    if store.profiles.read_only:
+        local += "（暂不可用）"
+    elif store.profiles.lookup(owner) is None:
+        local += "（未导入）"
+    elif current is None and not selected.read_only:
         local += " ✓"
     try:
         rows = request(owner, "profiles")
@@ -870,15 +889,24 @@ def profiles(owner, session, arg):
             lines.append(f"{len(choices)}. {label}")
     if retained:
         lines.append("当前仍显示已解绑设备的最后记录。")
+    pending = selected.pending_pair_devices(owner) if isinstance(selected, Selections) else None
+    waiting = pending is not None and not any(
+        d["id"] not in pending for row in rows for d in row["devices"]
+    )
+    if waiting:
+        lines.append("配对已确认，正在等待新设备。请检查游戏内 Mod 的 Status，稍后再查。")
     if not choices:
-        lines.append("用 *gduse 0 选择本地档。暂无绑定设备，请用 *gdlink 配对。")
+        if not waiting:
+            lines.append("暂无绑定设备，请用 *gdlink 配对。")
         return "\n".join(lines)
     session.choices = tuple(choices)
     session.listed_until = time.monotonic() + 180
     return "\n".join(
         [
             *lines,
-            "*gduse 编号 选资料，0 切回导入档。同一档案的设备共享 PB 和通关记录，游客档相互独立。*gdunlink 设备编号 解绑。",
+            "✓ 表示当前档案。同步序号增加表示收到新上传，若保存后一直不变，请检查 Mod 的 Status。",
+            "*gduse 行首编号 切换档案，0 切回本地档。*gdunlink 设备行首编号 解绑。编号 3 分钟内有效。",
+            "同一档案的设备共享 PB 和通关记录，游客档相互独立。",
         ]
     )
 

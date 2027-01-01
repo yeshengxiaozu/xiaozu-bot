@@ -13,6 +13,15 @@ def test_gdlink_aliases() -> None:
         assert helpmod.ALIASES[name] == "gdlink"
 
 
+def test_profile_help_distinguishes_device_list_from_card() -> None:
+    assert COMMANDS["gdprofile"].usage.split()[0] == "*gdprofile"
+    assert COMMANDS["gdprofiles"].usage == "*gdprofiles"
+    assert "*gdprofile" in COMMANDS["gdaccinfo"].detail.split()
+    for name in ("gdprofile", "gdaccinfo", "gduse", "gdunlink"):
+        assert "*gdprofiles" in COMMANDS[name].detail
+    assert "*gdconfig hide" in COMMANDS["gdconfig"].detail
+
+
 def test_registry_entries_are_well_formed() -> None:
     assert COMMANDS
     for name, command in COMMANDS.items():

@@ -877,8 +877,7 @@ async def generate(
             else:
                 loaded = await asyncio.to_thread(_load, owner)
                 if loaded is None:
-                    hint = remote.unselected_hint(owner)
-                    return hint or "暂无个人档案，请私聊 *gdlink 绑定或 *gdimport 导入。"
+                    return remote.no_profile_hint(owner)
 
             target_owner, selection, version, model = loaded
             entries = [

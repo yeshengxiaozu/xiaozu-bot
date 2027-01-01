@@ -851,7 +851,8 @@ async def test_correct_selection_cancel_local_and_namespace(monkeypatch):
     monkeypatch.setattr(ps, "service_request", request)
     monkeypatch.setattr(pm, "load_local_catalog", lambda **_: _make_catalog())
     monkeypatch.setattr(config_command, "_lookup_author", lambda *_: None)
-    assert "暂无个人档案" in await config_command.handle_command(key, owner, "level 1")
+    missing = await config_command.handle_command(key, owner, "level 1")
+    assert "暂无个人档案" in missing and "*gdprofiles" in missing
     assert not calls
     remote.selected.put(owner, PROFILE_A)
     assert "编号" in await config_command.handle_command(key, owner, "normal 0 1")

@@ -399,13 +399,13 @@ async def generate_weekly(owner: str) -> bytes | str:
                 _load_bundle_sync, owner, include_activity=True
             )
             if loaded is None:
-                hint = remote.unselected_hint(owner)
-                return hint or "暂无个人档案，请先私聊 *gdlink 绑定同步，或 *gdimport 导入存档。"
+                return remote.no_profile_hint(owner)
 
             profile_id, version, bundle = loaded
             if profile_id is None:
                 return (
                     "本地导入档暂不支持 7 日动态周报（仅同步档支持）。\n"
+                    "已绑定 Mod？私聊 *gdprofiles 检查当前选档和同步状态。\n"
                     "发送 *gdprogress <关卡名或ID> 可直接查看单关进度与破纪录曲线。"
                 )
 
@@ -430,6 +430,7 @@ async def generate_weekly(owner: str) -> bytes | str:
                 if model.gate.status == "awaiting_first_baseline":
                     return (
                         "档案尚未完成首次有效磁盘同步，完成一次游戏内正常保存同步后开始计时（满 8 天开放 7 日动态）。\n"
+                        "可私聊 *gdprofiles 检查设备同步状态。\n"
                         "期间可先发送 *gdprogress <关卡名或ID> 查看单关进度。"
                     )
                 return (
@@ -517,8 +518,7 @@ async def handle_command(
                 _load_bundle_sync, owner, include_activity=False
             )
             if loaded is None:
-                hint = remote.unselected_hint(owner)
-                return hint or "暂无个人档案，请先私聊 *gdlink 绑定同步，或 *gdimport 导入存档。"
+                return remote.no_profile_hint(owner)
 
             profile_id, version, bundle = loaded
             catalog = await asyncio.to_thread(
@@ -589,7 +589,7 @@ async def handle_reply(
                     _load_bundle_sync, session.owner, include_activity=False
                 )
                 if loaded is None:
-                    return "暂无个人档案，请先私聊 *gdlink 绑定同步，或 *gdimport 导入存档。"
+                    return remote.no_profile_hint(session.owner)
                 profile_id, version, bundle = loaded
                 if (
                     profile_id != session.profile_id
