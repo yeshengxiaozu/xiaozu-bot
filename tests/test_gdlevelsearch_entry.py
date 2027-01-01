@@ -44,6 +44,7 @@ from xiaozu_bot.plugins.gdlevelsearch.api.gddlapi import GDDLSearchEntry
 from xiaozu_bot.plugins.gdlevelsearch.api.nlwapi import Level as NlwLevel
 from xiaozu_bot.plugins.gdlevelsearch.api.platapi import PlatInfo
 from xiaozu_bot.plugins.gdlevelsearch.api.ratedplusapi import RatedplusLevel
+from xiaozu_bot.plugins.gdlevelsearch.api.recent_demons import RecentDemon
 from xiaozu_bot.plugins.gdlevelsearch.commands import (
     aredlrank as cmd_aredlrank,
 )
@@ -219,6 +220,18 @@ class FakeRatedplus:
     def getlevelbyname(self, name: str) -> list[RatedplusLevel]:
         self.names.append(name)
         return self.levels
+
+
+class FakeRecentDemons:
+    """Fake facade for ``api/recent_demons.py::RecentDemons``."""
+
+    def __init__(self, entries: list[tuple[int, RecentDemon]] | None = None) -> None:
+        self.entries = entries or []
+        self.names: list[str] = []
+
+    def getlevelbyname(self, name: str) -> list[tuple[int, RecentDemon]]:
+        self.names.append(name)
+        return self.entries
 
 
 class FakeGdServer:
@@ -432,15 +445,39 @@ class TestAddSearchResult:
 # ==========================================================================
 # search_by_name
 # ==========================================================================
+def _recent_demon(
+    level_id: int,
+    name: str,
+    *,
+    mode: str = "classic",
+    difficulty: str = "Easy",
+    creator_name: str = "matty2003",
+) -> tuple[int, RecentDemon]:
+    return (
+        level_id,
+        RecentDemon(
+            name=name,
+            mode=mode,
+            stars=10,
+            face=11,
+            difficulty=difficulty,
+            first_seen_at="2026-12-31T12:15:00Z",
+            last_verified_at="2026-12-31T12:15:00Z",
+            creator_name=creator_name,
+        ),
+    )
+
+
 @pytest.fixture
 def sources(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """一次把五个数据源门面都换掉，返回它们方便断言"""
+    """Patch all search source facades and return them for assertions."""
 
     def _install(
         gddl: list[GDDLSearchEntry] | None = None,
         nlw: list[NlwLevel] | None = None,
         plat: PlatInfo | None = None,
         ratedplus: list[RatedplusLevel] | None = None,
+        recent_demons: list[tuple[int, RecentDemon]] | None = None,
         gd: list[GDLevel] | None = None,
     ) -> SimpleNamespace:
         fake_gddl = FakeGddl(gddl)
@@ -448,11 +485,13 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> Any:
         fake_nlw = FakeNlw(nlw)
         fake_plat = FakePlatapi(plat)
         fake_rated = FakeRatedplus(ratedplus)
+        fake_recent = FakeRecentDemons(recent_demons)
         fake_gd = FakeGdServer(gd)
         monkeypatch.setattr(svc_search, "Gddl", fake_gddl)
         monkeypatch.setattr(svc_search, "Nlw", fake_nlw)
         monkeypatch.setattr(svc_search, "Platapi", fake_plat)
         monkeypatch.setattr(svc_search, "Ratedplus", fake_rated)
+        monkeypatch.setattr(svc_search, "RecentDemons", fake_recent)
         monkeypatch.setattr(svc_search, "search_levels_by_name", fake_gd)
         # The production default is off; the aggregator cases below cover the
         # enabled branch, and the tests that assert the off behavior flip it
@@ -463,6 +502,7 @@ def sources(monkeypatch: pytest.MonkeyPatch) -> Any:
             nlw=fake_nlw,
             plat=fake_plat,
             ratedplus=fake_rated,
+            recent_demons=fake_recent,
             gd=fake_gd,
         )
 
@@ -586,6 +626,7 @@ class TestSearchByName:
         monkeypatch.setattr(installed.nlw, "getlevelbyname", _broken)
         monkeypatch.setattr(installed.plat, "getlevelbyname", _broken)
         monkeypatch.setattr(installed.ratedplus, "getlevelbyname", _broken)
+        monkeypatch.setattr(installed.recent_demons, "getlevelbyname", _broken)
         monkeypatch.setattr(svc_search, "search_levels_by_name", _broken)
 
         got = svc_search.search_by_name("Nope")
@@ -748,6 +789,89 @@ class TestSearchByName:
         assert [item.tier for item in got] == [None, None]
         assert [item.difficulty for item in got] == [None, None]
 
+    def test_recent_demons_classic_and_plat_results(self, sources: Any) -> None:
+        sources(
+            recent_demons=[
+                _recent_demon(154515655, "Retail Rush", mode="classic", difficulty="Easy", creator_name="matty2003"),
+                _recent_demon(154515656, "Retail Rush", mode="plat", difficulty="Medium", creator_name=""),
+                _recent_demon(0, "Retail Rush", mode="classic", difficulty="Easy", creator_name="Ghost"),
+            ]
+        )
+        got = svc_search.search_by_name("retail rush")
+        assert [(r.id, r.name, r.creator, r.tier, r.difficulty) for r in got] == [
+            (154515655, "Retail Rush", "matty2003", None, "Easy Demon"),
+            (154515656, "Retail Rush", None, None, "Medium Pemon"),
+        ]
+
+    def test_recent_demons_fills_gaps_without_overwriting_higher_priority_sources(
+        self, sources: Any
+    ) -> None:
+        sources(
+            gddl=[gddl_level(154515655, "Retail Rush", rating=3.2, difficulty="Easy", publisher=None)],
+            nlw=[nlw_level("100", "NoDiff", creator="Someone")],
+            recent_demons=[
+                _recent_demon(154515655, "Retail Rush", mode="classic", difficulty="Medium", creator_name="matty2003"),
+                _recent_demon(100, "NoDiff", mode="classic", difficulty="Extreme", creator_name="Other"),
+            ],
+        )
+        got = {r.id: r for r in svc_search.search_by_name("Retail Rush")}
+        assert got[154515655].creator == "matty2003"
+        assert got[154515655].tier == "3.2"
+        assert got[154515655].difficulty == "Easy Demon"
+        assert got[100].creator == "Someone"
+        assert got[100].difficulty == "Extreme Demon"
+
+    def test_recent_demons_failure_does_not_hide_other_matches(
+        self, sources: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sources(nlw=[nlw_level("42", "Fallback", creator="Cached")])
+
+        def _broken(_name: str) -> Any:
+            raise RuntimeError("recent demons outage")
+
+        monkeypatch.setattr(svc_search.RecentDemons, "getlevelbyname", _broken)
+        got = svc_search.search_by_name("Fallback")
+        assert [(item.id, item.name) for item in got] == [(42, "Fallback")]
+
+    def test_recent_demons_facade_reload_and_exact_lookup(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from xiaozu_bot.plugins.gdlevelsearch.api import recent_demons as rd_api
+
+        payload = {
+            "meta": {"fetched_at": "2026-12-31T12:15:00Z"},
+            "levels": [
+                {
+                    "id": 154515655,
+                    "name": "Retail Rush",
+                    "creator_name": "matty2003",
+                    "creator_id": 4956672,
+                    "account_id": 225954,
+                    "mode": "classic",
+                    "stars": 10,
+                    "face": 11,
+                    "difficulty": "Easy",
+                    "first_seen_at": "2026-12-31T12:15:00Z",
+                    "last_verified_at": "2026-12-31T12:15:00Z",
+                }
+            ],
+        }
+        (tmp_path / rd_api.FILE).write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(rd_api, "DATA_DIR", tmp_path)
+        orig_by_id, orig_by_name, orig_meta = rd_api.by_id, rd_api.by_name, rd_api.meta
+        try:
+            rd_api.reload()
+            hits = rd_api.RecentDemons.getlevelbyname("  retail rush  ")
+            assert len(hits) == 1
+            assert hits[0][0] == 154515655
+            assert hits[0][1].name == "Retail Rush"
+            assert rd_api.RecentDemons.getlevelbyname("Retail") == []
+            assert rd_api.RecentDemons.getlevelbyname("   ") == []
+        finally:
+            rd_api.by_id = orig_by_id
+            rd_api.by_name = orig_by_name
+            rd_api.meta = orig_meta
+
     def test_gd_server_keeps_only_exact_demon_names(self, sources: Any) -> None:
         """GD 服务器是模糊搜索：非 demon 和名字对不上的都丢掉"""
         sources(
@@ -837,13 +961,14 @@ class TestSearchByName:
         assert got[0].difficulty == "Extreme Demon"
 
     def test_every_source_gets_the_raw_name(self, sources: Any) -> None:
-        """五个源拿到的都是原始入参，不是 normalized 之后的"""
+        """All sources receive the raw input rather than the normalized key."""
         installed = sources()
         svc_search.search_by_name("  MiXeD  ")
         assert installed.gddl.names == ["  MiXeD  "]
         assert installed.nlw.names == ["  MiXeD  "]
         assert installed.plat.names == ["  MiXeD  "]
         assert installed.ratedplus.names == ["  MiXeD  "]
+        assert installed.recent_demons.names == ["  MiXeD  "]
         assert installed.gd.names == ["  MiXeD  "]
 
     def test_result_order_follows_insertion(self, sources: Any) -> None:
@@ -856,9 +981,10 @@ class TestSearchByName:
             nlw=[nlw_level("2", "N")],
             plat=plat_info("3", "N"),
             ratedplus=[ratedplus_level(4, "N")],
-            gd=[gd_level(level_id=5, level_name="N", is_demon=1, stars=10)],
+            recent_demons=[_recent_demon(5, "N")],
+            gd=[gd_level(level_id=6, level_name="N", is_demon=1, stars=10)],
         )
-        assert [r.id for r in svc_search.search_by_name("N")] == [1, 2, 3, 4, 5]
+        assert [r.id for r in svc_search.search_by_name("N")] == [1, 2, 3, 4, 5, 6]
 
     def test_nlw_log_line_says_unknown_tier_when_there_is_no_tier(
         self, sources: Any, monkeypatch: pytest.MonkeyPatch

@@ -31,9 +31,15 @@ def test_local_prediction_rejects_conflicts_and_tombstones(monkeypatch):
     monkeypatch.setattr(search.Platapi, "getlevelbyname", lambda _: None)
     monkeypatch.setattr(search.UnratedLevels, "getlevelbyname", lambda _: None)
     monkeypatch.setattr(search.Ratedplus, "getlevelbyname", lambda _: [])
+    monkeypatch.setattr(search.RecentDemons, "getlevelbyname", lambda _: [])
     assert search.unique_local_id("one") == 42
     monkeypatch.setattr(search.Ratedplus, "getlevelbyname", lambda _: [SimpleNamespace(id=7)])
     assert search.unique_local_id("one") is None
+    monkeypatch.setattr(search.Ratedplus, "getlevelbyname", lambda _: [])
+    monkeypatch.setattr(search.RecentDemons, "getlevelbyname", lambda _: [(99, SimpleNamespace())])
+    assert search.unique_local_id("one") is None
+    monkeypatch.setattr(gddlapi.Gddl, "snapshot_by_name", lambda _: [])
+    assert search.unique_local_id("one") == 99
 
 
 async def test_prefetch_only_reuses_confirmed_id(monkeypatch):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime
 from typing import NamedTuple
 
@@ -30,7 +31,22 @@ class RecentDemon(NamedTuple):
 
 
 by_id: dict[int, RecentDemon] = {}
+by_name: dict[str, list[tuple[int, RecentDemon]]] = {}
 meta: dict = {}
+
+# Reload runs on updater worker threads while searches read the name index.
+_lock = threading.RLock()
+
+
+def _build_name_index(
+    catalog: dict[int, RecentDemon],
+) -> dict[str, list[tuple[int, RecentDemon]]]:
+    index: dict[str, list[tuple[int, RecentDemon]]] = {}
+    for level_id, entry in catalog.items():
+        key = entry.name.strip().lower()
+        if key:
+            index.setdefault(key, []).append((level_id, entry))
+    return index
 
 
 def _valid_iso(value: object) -> bool:
@@ -96,7 +112,7 @@ def parse(data: dict) -> tuple[dict[int, RecentDemon], dict]:
 
 
 def reload() -> None:
-    global by_id, meta
+    global by_id, by_name, meta
     try:
         parsed, parsed_meta = parse(
             json.loads((DATA_DIR / FILE).read_text(encoding="utf-8"))
@@ -106,8 +122,24 @@ def reload() -> None:
     except (ValueError, KeyError, TypeError, OSError) as exc:
         logger.warning(f"[recent_demons] Keeping previous catalog: {exc}")
         return
-    by_id = parsed
-    meta = parsed_meta
+    fresh_by_name = _build_name_index(parsed)
+    with _lock:
+        by_id = parsed
+        by_name = fresh_by_name
+        meta = parsed_meta
+
+
+class RecentDemons:
+    """Facade used by ``services/search.py`` (mirrors Ratedplus / UnratedLevels)."""
+
+    @staticmethod
+    def getlevelbyname(name: str) -> list[tuple[int, RecentDemon]]:
+        """Return recent demons whose name matches exactly, ignoring case."""
+        key = (name or "").strip().lower()
+        if not key:
+            return []
+        with _lock:
+            return list(by_name.get(key, ()))
 
 
 reload()

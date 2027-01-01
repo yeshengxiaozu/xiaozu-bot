@@ -25,6 +25,7 @@ from ..api.gddlapi import Gddl, GDDLSearchEntry
 from ..api.nlwapi import Nlw
 from ..api.platapi import Platapi
 from ..api.ratedplusapi import Ratedplus
+from ..api.recent_demons import RecentDemons
 from ..api.unratedlevels import UnratedLevels
 from ..constants import (
     SEARCH_INDEX_WORKERS,
@@ -231,6 +232,7 @@ def _lookup_sources(name: str) -> dict[str, object | None]:
         "nlw": _INDEX_EXECUTOR.submit(Nlw.getlevelbyname, name),
         "plat": _INDEX_EXECUTOR.submit(Platapi.getlevelbyname, name),
         "ratedplus": _INDEX_EXECUTOR.submit(Ratedplus.getlevelbyname, name),
+        "recent_demons": _INDEX_EXECUTOR.submit(RecentDemons.getlevelbyname, name),
     }
     if GDAPI_NAME_SEARCH_ENABLED:
         futures["gd"] = _NETWORK_EXECUTOR.submit(_search_gd_by_name, name)
@@ -280,6 +282,10 @@ def unique_local_id(name: str) -> int | None:
             Platapi.getlevelbyname(name), UnratedLevels.getlevelbyname(name),
         ]
         ids.update(_coerce_level_id(row.id) for row in others if row is not None)
+        ids.update(
+            _coerce_level_id(level_id)
+            for level_id, _entry in RecentDemons.getlevelbyname(name)
+        )
     except Exception as exc:
         logger.debug(f"[gdsearch] local prediction skipped: {type(exc).__name__}")
         return None
@@ -376,6 +382,28 @@ def search_by_name(name: str) -> SearchResults:
         position = getattr(level, "position", None) or "?"
         mark = "" if getattr(level, "rated", True) else " (unrated)"
         logger.info(f"Find a result in RATEDPLUS: #{position}{mark}")
+
+    # Recently awarded demons from the local Boomlings snapshot cover newly
+    # rated levels before GDDL or the chart indexes pick them up.
+    for level_id, entry in source_values.get("recent_demons") or []:
+        source_id = _coerce_level_id(level_id)
+        if source_id is None:
+            continue
+        difficulty_text = _text(getattr(entry, "difficulty", "")).strip()
+        suffix = " Pemon" if getattr(entry, "mode", None) == "plat" else " Demon"
+        difficulty = f"{difficulty_text}{suffix}" if difficulty_text else None
+        creator = _text(getattr(entry, "creator_name", "")).strip() or None
+        _add_search_result(
+            results,
+            source_id,
+            entry.name,
+            creator,
+            None,
+            difficulty,
+        )
+        logger.info(
+            f"Find a result in RECENT_DEMONS: {difficulty or 'Unknown'} ({source_id})"
+        )
 
     # some randomly decided unrated level whitelist
     unrated_result = UnratedLevels.getlevelbyname(name)
