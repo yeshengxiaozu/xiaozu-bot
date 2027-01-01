@@ -545,8 +545,10 @@ def resolve_selected(owner: str, *, passive: bool = False) -> str | None:
                     pass
                 if current is not None:
                     return current
-            elif passive:
-                _set_auto_select_cooldown(owner)
+            else:
+                # The new device may not be visible yet. Never claim an old one.
+                if passive:
+                    _set_auto_select_cooldown(owner)
                 return current
 
         if current is not None or passive:

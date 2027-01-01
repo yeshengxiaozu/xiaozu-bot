@@ -1466,3 +1466,15 @@ async def test_gdconfig_hide_blocks_others_and_falls_back_to_public(
     assert config_store.prefs_store.is_hidden(alice) is False
     loaded_bob_again, _ = profile_command._load_target(bob, "AliceGD")
     assert loaded_bob_again is not None and loaded_bob_again[0] == alice
+
+    async def hide_during_fetch(entries):
+        await config_command.handle_command(key, alice, "hide on")
+        return {}
+
+    monkeypatch.setattr(profile_command.b50, "covers", hide_during_fetch)
+    monkeypatch.setattr(profile_command, "_should_fetch_online", lambda header: False)
+    result = await profile_command.generate(bob, "u_alice", is_mention=True)
+    assert config_store.prefs_store.is_hidden(alice)
+    assert isinstance(result, str)
+    own = await profile_command.generate(alice, "u_alice", is_mention=True)
+    assert isinstance(own, bytes)

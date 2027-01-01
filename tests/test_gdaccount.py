@@ -1440,6 +1440,35 @@ def test_manual_local_opt_out_persists_and_blocks_auto_select(service):
     assert not service.requests
 
 
+def test_pending_pair_waits_for_new_device_on_active_read(service, tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setattr(remote, "index", remote.RemoteIndex(tmp_path / "index.json"))
+    owner = "QQ:bot:waiting"
+    remote.run(owner, remote.choose, "0")
+    session = remote._sessions[owner]
+    session.switching = "pair"
+    session.previous_devices = frozenset({"old"})
+    remote.selected.mark_pending_pair(owner, session.previous_devices)
+    rows = [{
+        "id": "a" * 32, "displayDevice": None,
+        "devices": [{"id": "old", "diskKnown": True}],
+    }]
+    service.post("/v1/bot/profiles", lambda _: httpx.Response(200, json=rows))
+    assert remote.resolve_selected(owner) is None
+    assert remote.selected.lookup(owner) is None
+    assert remote.selected.pending_pair_devices(owner) == frozenset({"old"})
+    assert session.switching == "pair"
+
+    rows.append({
+        "id": "b" * 32, "displayDevice": None,
+        "devices": [{"id": "new", "diskKnown": True}],
+    })
+    assert remote.resolve_selected(owner) == "b" * 32
+    assert remote.selected.pending_pair_devices(owner) is None
+    assert not session.switching
+
+
 def test_pending_pair_survives_restart_and_resolves_on_passive_read(service):
     from collections import OrderedDict
 

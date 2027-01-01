@@ -914,6 +914,8 @@ async def generate(
             image = await asyncio.to_thread(profile_render.render, model, images)
             if not await asyncio.to_thread(_unchanged, target_owner, selection, version):
                 return "当前档案已切换，请重新发送 *gdprofile。"
+            if await asyncio.to_thread(_is_hidden_from, owner, target_owner):
+                return "该档案已隐藏，无法查看。"
             return image
         except remote.ServiceError as exc:
             return str(exc)

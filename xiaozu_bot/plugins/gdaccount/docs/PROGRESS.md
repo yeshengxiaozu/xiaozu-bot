@@ -24,6 +24,7 @@
    - 本地导入（`save.py` 的 `progress_deltas`）与同步档（`read_model.py` 的 `k88`）统一归一化至 `NormalizedSource.progress_deltas`；同步档同时查询 `/v1/bot/progress` 的 `events` 与 `completions` 补齐达成日期与实录节点，不在图上展示 `k88 Save History` / `Live PB Events` 等内部来源文案。
    - 累加还原每次破纪录节点并按间距智能选标（首尾优先、大跃升优先、最小间距 56 px、最多 10 个标签，取消 X 轴刻字）；若关卡已排除或存在 `normal` 下调修正，里程碑严格按有效 PB 上限截断（已排除且 PB 为空时整块隐藏），绝不通过 `k88` 泄露原 100%。
    - Classic 单关 `0% -> 100%`（Full Fluke）改用独立的暖金渐变横幅面板（`FLUKE_H = 176`，与折线面板互斥）：左侧为纯净无射线/无光晕星星图标与 `FULL FLUKE` 标题（含尝试次数副标题），右侧为 2 倍超采样的 `0% -> 100%` 迷你贝塞尔曲线。Plat 不启用 Full Fluke 特效。
+   - 优先使用原生 `k88`。回退到实时事件时，保留已知的起始 PB。例如首条事件为 75% → 100% 时，曲线从 75% 开始，增量为 25 个百分点。只有明确记录 `before=0`、`after=100` 的单步通关才可由事件判定为 Full Fluke，起点缺失或无效时不判定。
    - 无 `k88`/事件记录或 Plat 仅含 0/100 节点时，自动折叠折线面板。
 3. **官方关映射、硬币与多来源自动折叠**：
    - 官方主线 `1–22` 与 The Tower `5001–5004` 统一走 `gdlevelsearch/api/official_levels.py` 与 `thumbnail.py::fetch_level_thumbnail(namespace, level_id)`，徽章使用真实难度脸与星/月 PNG（避免 macOS 字体缺字豆腐块）。

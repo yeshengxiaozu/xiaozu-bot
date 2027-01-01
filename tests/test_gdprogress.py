@@ -721,6 +721,25 @@ def test_load_bundle_sync_local_profile_with_corrections(tmp_path, monkeypatch):
     assert bundle.account.levels["online:55224007"].collected_coins == 2
 
 
+@pytest.mark.parametrize("before", [75, None, False, 0])
+def test_event_fluke_requires_explicit_zero(before):
+    lv = _level(
+        152862257, completed=True, normal_percent=100,
+        sources={"normal": _source(completed=True, normal_percent=100)},
+    )
+    event = {"after": 100}
+    if before is not None:
+        event["before"] = before
+    model = pgm.build_single_level_progress(
+        _account([lv]), lv, pm.CatalogSnapshot(), pb_events=[event],
+    )
+    assert model.is_full_fluke is (type(before) is int and before == 0)
+    if before == 75:
+        assert [step.percent for step in model.milestones] == [75, 100]
+        assert model.milestones[-1].delta == 25
+        assert model.show_progression
+
+
 def test_classic_full_fluke_and_non_normal_source_pb_fallback():
     # Classic 0->100 single k88 step triggers Full Fluke and folds progression chart.
     fluke_lv = _level(

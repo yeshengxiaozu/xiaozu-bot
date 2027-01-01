@@ -53,7 +53,7 @@ MAX_WEEKLY_FOCUS_CARDS = 4
 class ProgressionStep:
     index: int  # 1-based milestone index
     percent: int  # cumulative PB percentage (1..100)
-    delta: int  # positive step gain from previous milestone
+    delta: int  # Zero denotes an unknown prior PB.
     is_recent: bool = False
     achieved_date: str | None = None  # MM-DD in UTC+8 from live pb_events when known
 
@@ -203,7 +203,22 @@ def _build_event_milestones(
         after = profile_model._extract_int_field(row.get("after"), minimum=1, maximum=100)
         if after is None or after > cap or after <= running:
             continue
-        delta = after - running
+        before = profile_model._extract_int_field(row.get("before"), maximum=99)
+        if before is not None and before >= after:
+            continue
+        # A partial event history can start at an existing PB or skip records.
+        if before is not None and before > running:
+            steps.append(
+                ProgressionStep(
+                    index=len(steps) + 1,
+                    percent=before,
+                    delta=0,
+                    is_recent=seven_day_pb_before is not None and before > seven_day_pb_before,
+                )
+            )
+            running = before
+        # Only an explicit zero proves a first-event 0-to-100 clear.
+        delta = after - running if running or before == 0 else 0
         running = after
         is_recent = seven_day_pb_before is not None and running > seven_day_pb_before
         steps.append(
