@@ -24,15 +24,10 @@ def _flag_gd_forbidden(event: ForbiddenEvent) -> None:
 # The HTTP layer calls this from worker threads; it only enqueues.
 register_forbidden_listener("boomlings.com", _flag_gd_forbidden)
 
-# GDDL 是独立于主 updater 的后台更新任务。
-#
-# 主 updater 通常约 5 分钟完成，而 GDDL 通常需要约 20 分钟。
-# 因此两者在每天 03:00 同时启动，互不等待。
-#
-# 保存 Task 引用，避免后台任务成为没有强引用的悬空任务。
+# Hold strong references to background tasks (e.g., forbidden watcher) until completion.
 _background_tasks: set[asyncio.Task] = set()
 
-# 防止某一次 GDDL 更新异常延长后，与下一次定时任务同时运行。
+# Serialize scheduled 10:00 GDDL refreshes and manual *gdsearch_store_update runs.
 _gddl_lock = asyncio.Lock()
 
 DAILY_UPDATE_JOB_ID = "gdlevelsearch.daily_update"
@@ -59,58 +54,6 @@ def setup_updater() -> None:
     # certifi), and mutating stdlib SSL state at import time leaks into
     # unrelated adapters and plugins.
     logger.info("[UPDATER] initialized")
-
-
-async def gddl_update_job() -> None:
-    """
-    独立的 GDDL 更新任务。
-
-    GDDL 不属于主 updater 流水线。
-    即使 GDDL 更新失败，也不会影响主 updater。
-
-    同一时间只允许存在一个 GDDL 更新任务。
-    """
-    if _gddl_lock.locked():
-        logger.warning(
-            "[GDDL] 上一次 GDDL 更新仍在运行，"
-            "跳过本次更新"
-        )
-        return
-
-    async with _gddl_lock:
-        logger.info("[GDDL] 开始更新")
-
-        try:
-            # gddl.fetch() 是同步函数，并且内部使用 requests。
-            # 不能直接在事件循环中执行。
-            from .jobs import gddl
-
-            await asyncio.to_thread(gddl.fetch)
-
-        except Exception as e:
-            logger.exception("[GDDL] 更新失败")
-
-            from .notify import report_error
-
-            try:
-                await report_error(
-                    title="GDDL 更新失败",
-                    err=e,
-                    context={
-                        "job": "gddl",
-                        "stage": "gddl",
-                    },
-                )
-            except Exception:
-                # 通知本身失败不能继续向外抛，
-                # 否则会产生一个未处理的后台 Task 异常。
-                logger.exception(
-                    "[GDDL] 发送错误通知失败"
-                )
-
-            return
-
-        logger.info("[GDDL] 更新完成")
 
 
 async def gddl_store_update_job() -> bool:
@@ -145,7 +88,7 @@ async def gddl_store_update_job() -> bool:
 
 
 async def gddl_snapshot_refresh_job() -> None:
-    """Refresh the GDDL snapshot at 07:00 without blocking the event loop."""
+    """Refresh the GDDL snapshot at 10:00 without blocking the event loop."""
     if _gddl_lock.locked():
         logger.warning("[GDDL] snapshot refresh skipped: another update is running")
         return
@@ -217,32 +160,13 @@ async def _report_partial_failure(result: dict) -> None:
 
 
 async def daily_update_job() -> None:
-    """
-    每日自动更新入口。
+    """Run the 03:00 main updater pipeline and reload in-memory caches.
 
-    03:00 时同时启动：
-
-        1. 主 updater
-        2. GDDL updater
-
-    主 updater 通常约 5 分钟。
-    GDDL 通常约 20 分钟。
-
-    两者完全独立：
-        - GDDL 失败不会导致主 updater 失败
-        - 主 updater 失败不会取消 GDDL
-        - 无论主 updater 是全部成功还是部分失败，都要执行 reload_all()
-        - 不需要等待 GDDL 完成
+    GDDL runs on its own 10:00 schedule (``gddl_snapshot_refresh_job``) so it
+    does not overlap with the main pipeline or scan before daily rates settle.
+    ``reload_all()`` always runs in ``finally`` even on partial or total failure.
     """
     logger.info("[UPDATER] 开始执行每日数据更新")
-
-    # GDDL 独立后台运行。
-    #
-    # 不 await。
-    # 主 updater 不需要等待 GDDL。
-    _create_background_task(
-        gddl_update_job()
-    )
 
     result: dict | None = None
     try:
@@ -330,9 +254,9 @@ def register_daily_update_job() -> bool:
 
 
 def register_gddl_snapshot_refresh_job() -> bool:
-    """Register the 07:00 GDDL snapshot refresh job."""
+    """Register the 10:00 GDDL snapshot refresh job."""
     return _register_cron(
-        GDDL_SNAPSHOT_REFRESH_JOB_ID, 7, gddl_snapshot_refresh_job, "GDDL snapshot refresh"
+        GDDL_SNAPSHOT_REFRESH_JOB_ID, 10, gddl_snapshot_refresh_job, "GDDL snapshot refresh"
     )
 
 

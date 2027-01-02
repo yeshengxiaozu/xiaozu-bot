@@ -470,8 +470,8 @@ def _save(
     if extra_fields:
         payload.update(extra_fields)
     payload["levels"] = stored_levels
-    # 走公共的原子写：临时文件名带随机后缀，03:00 的后台抓取和 07:00 的
-    # 快照刷新各写各的，不会互相截断同一个 .tmp 再把它 replace 成坏文件。
+    # Use atomic write with a unique temp filename so concurrent manual or
+    # scheduled refreshes never truncate each other's temp file.
     write_json_atomic(path, payload, indent=None)
     return stamp
 

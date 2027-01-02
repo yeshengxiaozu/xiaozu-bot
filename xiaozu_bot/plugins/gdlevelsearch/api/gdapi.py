@@ -201,11 +201,17 @@ class GDLevel:
 
     @property
     def song_id(self) -> int | None:
-        """Return custom_song_id for custom songs or -official_song for official."""
+        """Return custom_song_id for custom songs or -(official_song + 1) for official.
+
+        Boomlings field 12 is 0-based (0 = Stereo Madness, 13 = Clubstep,
+        -1 = Practice). Shifting by +1 before negating maps main levels to
+        their negative 1-based numbers (-1..-22) and Practice to 0, avoiding
+        collisions with positive Newgrounds song IDs.
+        """
         if self.custom_song_id and self.custom_song_id != 0:
             return self.custom_song_id
         if self.official_song is not None:
-            return -self.official_song
+            return -(self.official_song + 1)
         return None
 
     @property

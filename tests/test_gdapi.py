@@ -474,17 +474,18 @@ SONG_TABLE: list[tuple[Any, Any, Any, Any, str, str]] = [
     ),
     # 有自定义歌曲 ID 但没拿到歌曲信息
     (None, None, 467339, 467339, "Unknown", "Unknown"),
-    # 官方歌曲：song_id 取负，跟 NG 的自定义 ID 区分开
-    (None, 13, 0, -13, "Clubstep", "DJ-Nate"),
-    # Stereo Madness（官方 0 号）取负还是 0，跟「没有歌曲」不好区分
-    (None, 0, 0, 0, "Stereo Madness", "Foreverbound"),
-    # custom_song_id 是 None 时退回官方歌曲
-    (None, 21, None, -21, "Dash", "MDK"),
-    # 什么都没有
+    # Official songs map to -(official_song + 1): main levels become negative
+    # 1-based level numbers (-1..-22) and Practice (-1) becomes 0.
+    (None, 13, 0, -14, "Clubstep", "DJ-Nate"),
+    (None, 0, 0, -1, "Stereo Madness", "Foreverbound"),
+    (None, -1, 0, 0, "Practice: Stay Inside Me", "OcularNebula"),
+    # custom_song_id is None: fall back to official song.
+    (None, 21, None, -22, "Dash", "MDK"),
+    # Missing both custom and official song.
     (None, None, None, None, "Unknown", "Unknown"),
-    # 官方歌曲表里没有的编号：名字兜底成 Unknown，展示串直接没有
-    (None, 999, 0, -999, "Unknown", "Unknown"),
-    (None, -2, 0, 2, "Unknown", "Unknown"),
+    # Unknown official song numbers fall back to Unknown name/author.
+    (None, 999, 0, -1000, "Unknown", "Unknown"),
+    (None, -2, 0, 1, "Unknown", "Unknown"),
 ]
 
 

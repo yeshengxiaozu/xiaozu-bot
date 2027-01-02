@@ -3315,7 +3315,7 @@ def test_b1_recent_demons_precedence_and_b2_classic_fallback():
 
 
 def test_b1_plat_easy_full_278_id_fixture():
-    """Offline regression fixture mirroring NEW_RATE.md B1.5 (278 Plat Easy IDs)."""
+    """Offline regression fixture for full 278 Plat Easy ID coverage."""
     from xiaozu_bot.plugins.gdlevelsearch.api.rated_plat import RatedPlat
 
     rows = {100000 + i: RatedPlat(f"PlatEasy{i}", "Easy") for i in range(278)}

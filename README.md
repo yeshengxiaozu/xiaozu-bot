@@ -11,9 +11,9 @@
 ## 功能
 
 - **GD 关卡检索（`gdlevelsearch`）**：把 AREDL / GDDL / NLW / IDS / LW / HDS / plat chart /
-  pointercrate（rated+）几个榜单合一建索引，本地查不到就直连 GD 官方服务器兜底，结果渲染成
-  一张图发出去；缓存落盘、每天自动更新。
-- **AI 聊天（`ai`）**：接本地 OpenAI 兼容接口（默认 `http://127.0.0.1:1234`），多轮上下文。
+  pointercrate（rated+）等榜单合一建索引；按 ID 查不到时直连 GD 官方服务器兜底（名称搜索默认只查本地榜单与 GDDL，是否直连官方服务器由 `GDAPI_NAME_SEARCH_ENABLED` 控制），结果渲染成一张图发出去；缓存落盘并定时自动更新。
+- **GD 个人档案（`gdaccount`）**：支持 QQ 好友私聊导入 `CCGameManager.dat` 或本机 Mod 同步，提供个人主页（`*gdprofile`）、单关进度与周报（`*gdprogress`）、Demon B50（`*gdb50`）、搜关进度与硬币标注及推关排重；详见 [gdaccount/README.md](xiaozu_bot/plugins/gdaccount/README.md)。
+- **AI 聊天（`ai`）**：接本地 OpenAI 兼容接口（默认 `http://127.0.0.1:1234`），按群/私聊隔离的多轮上下文。
 - **语音（`say`）**：`mlx_audio` 合成语音，只支持 Apple Silicon；模型按需加载，空闲 20 分钟自动卸载回收内存。
 - **猜图（`guess`）**、**抓图（`zhua`）**、**每日人品（`jrrp`）**、**杂项（`joy`）**、
   **帮助（`xiaozubot_help`）**。
@@ -30,7 +30,7 @@ python -m pip install -e .
 python -m pip install -e ".[tts]"      # say 用的 mlx_audio，仅 Apple Silicon
 ```
 
-各插件用独立的标准 JSON 数据模型，运行时无需 Redis。状态文件为各插件的 `data/state.json`，旧格式不再自动导入。上线与回退见 [维护手册](MAINTAINING.md#插件状态升级)。
+各插件用独立的标准 JSON 数据模型，运行时无需 Redis。状态文件为各插件的 `data/state.json`（`gdaccount` 另有分片与选档/偏好文件），旧格式不再自动导入。备份与状态说明见 [维护手册](MAINTAINING.md#插件状态与备份)。
 
 ## 配置
 
@@ -42,8 +42,9 @@ python -m pip install -e ".[tts]"      # say 用的 mlx_audio，仅 Apple Silico
 | `GOOGLE_SHEETS_API_KEY` | 榜单表格抓取直接报错，`run_updater.py` 里 `nlw` / `ids` / `lw` / `hds` / `platdiff`（及其下游 `platbatch`）会失败，其它任务照常发布 |
 | `GDAPI_NAME_SEARCH_ENABLED` | **可以不配**：默认为 `False`（名称搜索和候选难度补全不请求官方 GD 服务器）。设成 `true` / `1` / `yes` / `on` 才启用，按 ID 查询不受此开关影响 |
 | `PROHIBITED_GROUPS` | **可以不配**：不配时沿用默认的那一个禁用群（`ai` / `joy` / `say` 共用）。写成 JSON 数组，值必须是 QQ `group_openid`：`PROHIBITED_GROUPS=["81E7771CC0429DD4FE726EC2B0234D0E"]`。写 `[]` 才会全部解禁 |
+| `GD_PROFILE_URL` / `GD_BOT_TOKEN` | **可以不配**：`gdaccount` 连接同步档案服务时才需要，详见 [gdaccount/README.md](xiaozu_bot/plugins/gdaccount/README.md) |
 
-两个 key 都只在运行时从环境变量读，源码里没有任何回退值。
+`GDDL_API_KEY`、`GOOGLE_SHEETS_API_KEY` 与 `GD_BOT_TOKEN` 均只在运行时从环境变量读，源码里没有任何回退值。
 
 **注意优先级**：真实环境变量优先于 `.env`（dotenv 不覆盖已存在的变量）。系统里
 已经用 `setx` 设过同名变量时，改 `.env` 是不生效的 —— 要改就改系统那份，或者先
@@ -65,23 +66,27 @@ python bot.py
 | --- | --- |
 | `ai <文本>` | 和本地 LLM 聊 |
 | `say <文本>` | 文本转语音发出去 |
-| `gdimport` / `gdaccinfo` / `gdlogout` / `gdlink`（`gdbind`、`gdpair`） / `gdprofiles` / `gduse` / `gdunlink` | [GD 个人档案](xiaozu_bot/plugins/gdaccount/README.md)（QQ 好友私聊导入或本机 Mod 同步），搜关显示进度，随机推关可加 `-u` 排除已通关 |
+| `gdprofile` / `gdprogress` / `gdconfig` / `gdimport` / `gdaccinfo` / `gdlogout` / `gdlink`（`gdbind`、`gdpair`） / `gdprofiles` / `gduse` / `gdunlink` | [GD 个人档案](xiaozu_bot/plugins/gdaccount/README.md)（QQ 好友私聊导入或本机 Mod 同步），支持个人主页、进度卡/周报、展示配置、搜关进度标注与 `*gd随机推关 -u` 排除已通关 |
 | `gdb50` | 本人 Demon 成绩单，旧版 B35 + 2.2 起 B15，按 AREDL 名次与 GDDL Tier 排序 |
-| `gdsearch <id/name>` | 查关卡（本地榜单 + GD 官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
+| `gdsearch <id/name>` | 查关卡（本地榜单 + GDDL，按 ID 直连官方服务器）；纯数字会同时按 ID 和名称查，两边都命中就都显示 |
 | `gdfullsearch <关键词> [-a] [-d 难度] [-u 难度]` | 直连 GD 服务器搜；`-a` 连未评级，`-d` 只搜 demon，`-u` 只搜非 demon |
-| `gdratings <名或id> [-s 排序] [-asc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment。数字既是 ID 又是另一关的名字时会列出候选，用 `id:关卡ID` 指定按 ID 查 |
+| `gdratings <名或id> [-s 排序] [-asc\|-desc] [-v]` | 看这关在 GDDL 上各人提交的 tier / enjoyment。数字既是 ID 又是另一关的名字时会列出候选，用 `id:关卡ID` 指定按 ID 查 |
+| `gd随机推关 <最低tier> [最高tier] [最低enj] [最高enj] [-d 难度] [-u]` / `plat随机推关 [tier]` | 按条件随机推关；`*gd随机推关` 加 `-u` 排除当前档案已通关的关卡 |
 | `aredlrank <排名>` / `aredlrank <边界1> <边界2>` | 直接出 AREDL 上该排名的关卡图；给两个数字则在两者之间随机抽一个排名（顺序不限） |
+| `dailydemon` / `gduser` / `gdicon` / `gdsong` / `references` | 今日关卡、GD 玩家资料/图标、歌曲使用情况与各难度表参考线 |
 | `guess_start` / `guess_giveup` | 猜图小游戏 |
-| `zhua` | 随机抓图 |
+| `zhua` / `show` | 随机抓图 / 按名查看 |
 | `jrrp` | 今日人品 |
 
-`gdfullsearch` / `gdratings` 结果分页：回复序号选中（仅 `gdfullsearch`），翻页发 `n`/`下一页` 或 `p`/`上一页`，退出发 `结束`/`取消`。
+完整公开命令、参数取值与冷却说明以机器人内 `*help`（源码见 [xiaozubot_help/commands.py](xiaozu_bot/plugins/xiaozubot_help/commands.py)）为准。
+
+选择器与分页：`gdsearch` 多候选（30 秒超时）及 `gdfullsearch` 结果均支持回复序号选中；`gdfullsearch` / `gdratings`（2 分钟超时）翻页发 `n`/`下一页` 或 `p`/`上一页`，退出发 `结束`/`取消`。
 
 ## 配置与外部依赖
 
-- 本地 LLM 地址、各插件开关走环境变量 / 配置文件；密钥别明文提交。
+- `ai` 插件的本地接口地址与模型名定义在 `xiaozu_bot/plugins/ai/__init__.py`（默认 `http://127.0.0.1:1234/v1/chat/completions`）；其余跨插件与鉴权配置走 `.env`（密钥别明文提交）。
 - OneBot V11 与 QQ 两个适配器都注册了，图片、音频等媒体发送统一走
-  `xiaozu_bot/utils/adapter_compat.py`。
+  `xiaozu_bot/utils/adapter_compat.py`。部分能力限定适配器（如 `gdimport` 仅限 QQ 好友私聊、`PROHIBITED_GROUPS` 仅匹配 QQ `group_openid`）。
 - GD 图片使用 Pillow 渲染。
 
 ## 目录

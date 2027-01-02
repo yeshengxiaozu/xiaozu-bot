@@ -4618,16 +4618,16 @@ class TestNotify:
 # ==========================================================================
 # updater/__init__.py —— 每日任务入口
 # ==========================================================================
-class TestGddlUpdateJob:
-    """gddl 拆出主流水线之后的后台任务，独立于 runner"""
+class TestGddlSnapshotRefreshJob:
+    """Scheduled 10:00 GDDL snapshot refresh job, independent of runner."""
 
     async def test_成功时不上报也不抛(self, monkeypatch: pytest.MonkeyPatch) -> None:
         reported: list = []
         monkeypatch.setattr(updater_pkg, "_gddl_lock", asyncio.Lock())
-        monkeypatch.setattr(gddl, "fetch", lambda: None)
+        monkeypatch.setattr(gddl.gddl_store, "refresh", lambda: True)
         monkeypatch.setattr(notify, "report_error", lambda **kw: reported.append(kw))
 
-        await updater_pkg.gddl_update_job()
+        await updater_pkg.gddl_snapshot_refresh_job()
 
         assert reported == []
 
@@ -4637,28 +4637,31 @@ class TestGddlUpdateJob:
         async def fake_report(title: str, err: Exception, context: Any = None) -> None:
             reported.update({"title": title, "err": err, "context": context})
 
-        def boom() -> None:
+        def boom() -> bool:
             raise RuntimeError("GDDL 暂时不可用")
 
         monkeypatch.setattr(updater_pkg, "_gddl_lock", asyncio.Lock())
-        monkeypatch.setattr(gddl, "fetch", boom)
+        monkeypatch.setattr(gddl.gddl_store, "refresh", boom)
         monkeypatch.setattr(notify, "report_error", fake_report)
 
-        await updater_pkg.gddl_update_job()  # 不该往外抛
+        await updater_pkg.gddl_snapshot_refresh_job()  # must not propagate
 
-        assert reported["title"] == "GDDL 更新失败"
+        assert reported["title"] == "GDDL snapshot refresh failed"
         assert isinstance(reported["err"], RuntimeError)
-        assert reported["context"] == {"job": "gddl", "stage": "gddl"}
+        assert reported["context"] == {
+            "job": updater_pkg.GDDL_SNAPSHOT_REFRESH_JOB_ID,
+            "stage": "refresh",
+        }
 
     async def test_上一次还在跑时直接跳过(self, monkeypatch: pytest.MonkeyPatch) -> None:
         called: list = []
         lock = asyncio.Lock()
         monkeypatch.setattr(updater_pkg, "_gddl_lock", lock)
-        monkeypatch.setattr(gddl, "fetch", lambda: called.append("fetch"))
+        monkeypatch.setattr(gddl.gddl_store, "refresh", lambda: called.append("refresh") or True)
 
         await lock.acquire()
         try:
-            await updater_pkg.gddl_update_job()
+            await updater_pkg.gddl_snapshot_refresh_job()
         finally:
             lock.release()
 
@@ -4667,11 +4670,7 @@ class TestGddlUpdateJob:
     def test_fetch_直接写正式快照并重载索引(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """03:00 的 GDDL 抓取比主流水线慢十几分钟，走 staging 永远发不出去。
-
-        必须默认写到 data/ 并顺手 reload，否则这 20 分钟白跑、内存索引还是
-        前一天的数据。
-        """
+        """GDDL writes directly to data/ and reloads in-memory indexes."""
         calls: list[tuple[tuple, dict]] = []
 
         def fake_refresh(*args: Any, **kwargs: Any) -> bool:
@@ -4692,15 +4691,6 @@ class TestGddlUpdateJob:
 
 
 class TestDailyUpdateJob:
-    @pytest.fixture(autouse=True)
-    def _no_gddl(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Silence the independent GDDL background job in these assertions."""
-
-        async def noop() -> None:
-            return None
-
-        monkeypatch.setattr(updater_pkg, "gddl_update_job", noop)
-
     async def test_跑完之后重载内存缓存(self, monkeypatch: pytest.MonkeyPatch) -> None:
         order: list[str] = []
 
@@ -4708,8 +4698,12 @@ class TestDailyUpdateJob:
             order.append("run")
             return {"success": ["nlw"], "failed": [], "published": ["nlw_levels.json"]}
 
+        def fail_gddl() -> bool:
+            raise AssertionError("03:00 daily update must not trigger GDDL refresh")
+
         monkeypatch.setattr(updater_pkg, "run_all_async", fake_run_all_async)
         monkeypatch.setattr(gdlevelsearch, "reload_all", lambda: order.append("reload"))
+        monkeypatch.setattr(gddl.gddl_store, "refresh", fail_gddl)
 
         await updater_pkg.daily_update_job()
 
