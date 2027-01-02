@@ -38,7 +38,7 @@
 | --- | --- | --- | --- |
 | 官方主线恶魔（Classic） | `1 / 2 / 3` | Clubstep / Theory of Everything 2 / Deadlocked | GD 主线全列表 1-based 编号其实是 `14 / 18 / 20`（`1/2/3` 原指非恶魔主线关），但 **`GDDL` 仅把这 3 个官方恶魔编成了 `1 / 2 / 3`**。本插件沿用 `1 / 2 / 3` 以便与 GDDL 关联；拉取封面时由 `api/thumbnail.py::_thumbnail_id_for()` 映射回 `14 / 18 / 20`。 |
 | 官方平台关（The Tower） | `5004` | The Secret Hollow | GDDL 不收录，实际游戏内部 ID 为 `5004`（The Tower 系列为 `5001–5004`），由 `updater/jobs/platbatch.py::ID_FIX`（`"Main Level": "5004"`）统一映射。仅查 `gdapi.OFFICIAL_LEVELS` 与 plat 数据，不请求 Boomlings；`levelthumbs.prevter.me` 可正常按 `5001–5004` 拉取封面。 |
-| 墓碑 / 占位 | `0` / `None` / `""` / `"---"` / `See "X"` | 不存在或待继承 ID 的表格行 | 详见根目录 `AGENTS.md`「关卡 id 有四种状态」；`0` 为墓碑需在查询侧排除，`See "X"` 由 `platbatch.resolve_see_id_references()` 解析。 |
+| 墓碑 / 占位 | `0` / `None` / `""` / `"---"` / `See "X"` | 不存在或待继承 ID 的表格行 | 详见根目录 `AGENTS.md`「关卡 ID 状态」；`0` 为墓碑需在查询侧排除，`See "X"` 由 `platbatch.resolve_see_id_references()` 解析。 |
 
 - **官方原声曲目**：Boomlings 响应字段 `12`（`official_song`）为 0-based（Clubstep 为 `13`），定义在 `api/gdapi.py::OFFICIAL_SONG_MAP`（含 `-1` 练习模式曲目）；`GDLevel.song_id` 在无自定义曲目时返回 `-official_song`。正整数 `custom_song_id` 中，`> 10_000_000` 为 GD 2.2 官方内置无版权曲库（Music Library），`< 10_000_000` 为 Newgrounds 曲目。
 
