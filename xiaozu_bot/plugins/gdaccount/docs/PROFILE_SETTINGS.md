@@ -1,6 +1,6 @@
 # GDAccount 展示偏好与档案修正
 
-[Mac Bot](HANDOFF.md) 已接入 Server v0.13.3（对应 `gdaccount-server` 仓库的 `docs/BOT_CORRECTIONS.md`）。
+[Mac Bot](HANDOFF.md) 接入档案修正时的 Server 版本为 v0.13.3（对应 `gdaccount-server` 仓库的 `docs/BOT_CORRECTIONS.md`）。
 
 ## 展示偏好
 
@@ -49,7 +49,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 ## 展示偏好存储决策
 
-- 展示模式、Classic 手选 Hardest 和 Plat 手选 Hardest 均由 Bot 通过插件内独立的 `PluginState` 持久化。`*gdconfig` 只在 Bot 端写入偏好，不调用 Server 的 `bot/hardest` 接口。
+- 展示模式、Classic 手选 Hardest 和 Plat 手选 Hardest 均由 Bot 通过插件内独立的 `PluginState` 持久化。`*gdconfig` 只在 Bot 端写入偏好，Server 已移除 `bot/hardest`，当前查询不下发 `manualHardest`。
 - Bot 使用 Server 现有接口读取有效通关和排除记录来校验手选资格。全量快照和增量更新均不得覆盖 Bot 已保存的展示偏好。
 - 未来若有独立网页，可自行提供快捷设置面板。一期不要求跨客户端同步展示偏好。
 
@@ -57,7 +57,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 - 设置跟随被查询的档案。综合视图和单设备视图共享配置。本地导入档独立保存，替换为其他玩家的存档时不继承。公开资料回退维持现状。
 - 只接受档案内有效通关且模式可判定的关卡。保留 Unrated 手选，2P 改按下文的通关方式展示。手选占第一位，其余条目按原算法补齐并去重。无候选的一侧不画空榜，指定单侧无成绩时复用空状态。
-- 此前未向用户开放手选入口，不导入或回退到远端 `manualHardest`。无 Bot 配置时默认展示模式为 `auto`，两侧 Hardest 均自动选择。
+- 手选只读取 Bot 本地偏好，忽略旧响应中的 `manualHardest`。无 Bot 配置时默认展示模式为 `auto`，两侧 Hardest 均自动选择。
 - 确认通关被排除时清除对应手选，网络失败或数据暂缺时保留设置。
 
 ## 档案修正（同步档 / 本地导入档）
@@ -97,7 +97,7 @@ Classic 和 Plat 各自独立选择自动或手动 Hardest。显式展示模式�
 
 ### 展示和推荐
 
-- 排除项退出 Top 5、手选 Hardest、B50、Collection、Demon Split、GDDL Tier Split 和近期通关，允许重新推荐。不得用线上汇总补回排除项。实际游玩活动和原生总数保留，Activity 继续关闭。
+- 排除项退出 Top 5、手选 Hardest、B50、Collection、Demon Split、GDDL Tier Split 和近期通关，允许重新推荐。不得用线上汇总补回排除项。实际游玩活动和原生总数保留，个人主页 Activity 模块继续关闭。
 - Profile 和 B50 按选定通关方式排序。用 `models/profile_model.py` 的分模式目录判断：
   - **Classic**：仅用 `AREDL` 2P 榜单（`aredl_two_player_dict`）与 `GDDL` 完整 2P 快照（`data/gddl_two_player_ids.json`，复用主快照管线保存完整 2P 行及兼容 `levelIds`），不混入 `AREPL` 或 `Plat` 的 2P 标记。
   - **Plat（焊死判据）**：**仅以 `PLAT_TWO_PLAYER_IDS` 手写白名单为准**（`114697399 Ambidexter`、`151848388 Tethered`、`99076862 Ice Climbers`、`115368094 ENTANGLEMENT`），**严禁**采信 `AREPL` 的 `two_player` 标志（如 `127617498 YOU` 并非 2P，系上游误标），也不按 GDDL 2P 快照或 `plat_combined.json` 派生名自动推断 Plat 2P。其中 `Ambidexter`（`114697399`）在默认 Duo 下特判使用 `Ambidexter (2P)` 的派生分档（`5 - TOUGH`），不借用 Solo 的 AREPL / Pemonlist / TPL 排名；其余白名单 Plat 2P 关在 Duo 下不借用 Solo 排名。

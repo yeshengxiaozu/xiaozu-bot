@@ -2,7 +2,7 @@
 
 [命令说明](../README.md) · [配置与修正](PROFILE_SETTINGS.md) · [主页与活动规则](PROFILE.md) · [进度卡与周报](PROGRESS.md) · [功能 TODO](TODO.md)
 
-当前跨仓对齐基线：**Mod v1.3.0 / Server v0.13.3（SQLite 013）**；对应跨仓文档分别位于 `gdaccount-mod/docs/HANDOFF.md` 与 `gdaccount-server/docs/PROGRESS.md`。
+字段核对基线为主线 Mod `v1.3.1` 与 Server `v0.13.5`（SQLite 013）。Mod 通道与兼容版本见 `gdaccount-mod` 仓库 `docs/HANDOFF.md`，线上版本以 `gdaccount-server` 仓库 `docs/PROGRESS.md` 为准。
 
 ## 模块结构
 
@@ -31,9 +31,14 @@
 | `collectedCoins`（`GS_3`/`GS_4`/`GS_8`/`GS_value`） | 均采集 | `live` / `disk` 及 `bot/level` | `*gdsearch` 与 `*gdprogress` | 已覆盖 |
 | `unresolvedSlots` | 均采集 | 随快照存储并返回 | `read_model.py` / `profile_model.py`（核验标记） | 已覆盖 |
 | `pbEvents` / `achievedAt` / `completedAt` / `completionRef` / `completionEvidence` | `observe.cpp` 实时钩子 | `/v1/bot/progress` 的 `events`/`sources`/`completions` | `progress_command.py` 查 `events` 与 `completions` | 已覆盖 |
-| `historicalWinFacts`（`k133..k146`） | 仅完整磁盘快照 | `historical.py` | 有意不接入（历史推定报告已放弃） | 有意排除 |
+| `historicalWinFacts`（`k133..k146`） | 协商 `historicalWinFactsV1` 后仅采集磁盘快照的有效完成行，含 `partial=true`；超限时优先移除整组摘要 | `historical.py` | 有意不接入（历史推定报告已放弃） | 有意排除 |
 | `k20`（`practice`） | 未采集 | 协议保留字段 | 仅本地 `save.py` 读取，UI 不展示练习 PB | 已知差异 |
 | `k25` / `k76`（demon 标记/子难度） | 忽略/未采集 | 协议无此字段 | 仅本地 `save.py` 读取作线上分类缺失兜底 | 已知差异 |
+
+## 待评估（未实施）
+
+- **周报是否预检**：无参 `*gdprogress` 目前直接请求 `activity`。若出现重型读竞争，先核对未满 8 天的请求占比、耗时和 503 记录，再比较 `summary` 预检节省的重型读取与已达门槛用户多一次请求的成本。保留未建基线、剩余等待时间及满 192 小时的边界行为。
+- **兼容字段清理**：后续调整读模型或设备就绪判断时，再检查旧响应、缓存与测试对 `manualHardest`、`hasSnapshot` 的依赖。确认可删后再清理，回归本地手选、仅内存同步及跨仓契约。
 
 ## 回归与部署要点
 
@@ -43,5 +48,5 @@
   python -m pytest tests/test_gdconfig.py tests/test_gdprofile_model.py tests/test_gdaccount.py tests/test_gdaccount_model.py tests/test_gdb50.py tests/test_gdprogress.py tests/test_help.py -q
   ruff check .
   ```
-- **仅内存同步设备**：`services/remote.py::ready()` 认可任意已确认上传（`diskKnown`、`hasSnapshot` 或 `seq > 0`），避免大存档回退内存同步时被锁死在「等待首次同步」；`diskKnown` 仅约束 7 日活动基线。
+- **仅内存同步设备**：`services/remote.py::ready()` 认可任意已确认上传（`diskKnown` 或 `seq > 0`，另兼容 `hasSnapshot`，当前 Server 的 `devices` 不下发该键），避免大存档回退内存同步时被锁死在「等待首次同步」；`diskKnown` 仅约束 7 日活动基线。
 - **发布顺序与生产更新**：涉及协议变更时先部署 Server，再更新 Bot，最后发布 Mod。部署生产前先备份 `gdaccount/data/` 运行时文件并检查工作树是否干净，更新重启后核对 QQ `READY` 与用户选档完整性。

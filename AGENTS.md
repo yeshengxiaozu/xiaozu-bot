@@ -9,7 +9,7 @@
 - `scripts/`：不依赖 QQ 连接的本地更新、搜图和审计脚本（必须从仓库根目录运行）。
 - `tests/`：使用 NoneBot `~none` driver 的离线单元测试（脚手架见 `tests/README.md`）。
 - 配套文档：测试、CI 与线上排障手册见 `MAINTAINING.md`。
-- **外部下游契约**：`gdlevelsearch/data/*.json`（尤其 `gddl_levels.json`、`plat_combined.json`、`nlw/ids/lw/hds_levels.json`、`idl/hdl/mdl/edl.json`、`ratedplus.json`、`nong_index.json`）同时作为下游网站 `gd-search` 的数据上游；修改这些快照的文件名、顶层结构或字段拼写（如 `gddl_levels.json` 必须以游戏内数值 `id` 为键）前须确认下游兼容。
+- **外部下游契约**：`gdlevelsearch/data/*.json`（尤其 `gddl_levels.json`、`plat_combined.json`、`nlw/ids/lw/hds_levels.json`、`idl/hdl/mdl/edl.json`、`ratedplus.json`、`nong_index.json`）同时作为下游网站 `gd-search` 的数据上游；修改这些快照的文件名、顶层结构或字段拼写（如 `gddl_levels.json` 的 `levels` 数组每行用 `id` 存游戏内数值 ID，详见 `xiaozu_bot/plugins/gdlevelsearch/DOMAIN.md` 第 5 节）前须确认下游兼容。
 
 ## 架构脉络
 
@@ -113,6 +113,12 @@ ruff check .                             # CI 阻塞门禁（自动修用 --fix�
 - **按条目单一事实源**：不同专题允许拥有各自权威文档；代码或配置本身已是权威定义时（如 `xiaozubot_help/commands.py`、`PLUGIN_ENV_KEYS`），文档优先引用并解释语义，避免重复维护完整清单，其余文档只留简短摘要与链接。
 - **变更即消歧**：新增文档前先检查现有归属；规则变更时同步清理被取代的旧描述与失效引用，禁止只追加更正而保留相互冲突的现行规则。
 - **维护范围匹配**：文档更新范围与当次实际改动匹配，避免小修演变为全仓文档整理。
+
+### 跨仓库一致性
+
+- 变更共享接口、字段语义、领域定义或 Bot 对外部数据的使用方式时，识别受影响的生产方与消费方。按条目确认权威来源，同步更新本仓负责的文档和相关测试。
+- 引用外仓规则时，注明仓库名与相对路径，重点说明 Bot 如何使用该规则。若为独立开发保留外仓规则摘要，标明最后核对的版本或提交；发现差异时，分别说明上游定义和 Bot 当前行为。
+- 需要跨仓同步时，在交付报告中按仓库列出变动、权威出处和待核对或待修改项。无法访问外仓或跳过契约测试时明确标注未验证的范围，不将本仓通过视为跨仓已同步。未经用户授权不修改其他仓库。
 
 ## 注释规范
 

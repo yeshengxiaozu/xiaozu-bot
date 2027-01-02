@@ -96,4 +96,6 @@
 
 ## 5. 对下游网站（`gd-search`）的数据契约提醒
 
-`gdlevelsearch/data/*.json`（尤其 `gddl_levels.json`、`plat_combined.json`、`nlw/ids/lw/hds_levels.json`、`idl/hdl/mdl/edl.json`、`ratedplus.json`、`nong_index.json`）不仅供本机器人读取，还作为独立网站项目 `gd-search` 的上游快照数据源。改动快照文件名、顶层包装或已有字段拼写（例如 `gddl_levels.json` 须保持以游戏内数值 `id` 为键、不混入 2P 条目）前，必须同步确认 `gd-search` 兼容。
+`gdlevelsearch/data/*.json`（尤其 `gddl_levels.json`、`plat_combined.json`、`nlw/ids/lw/hds_levels.json`、`idl/hdl/mdl/edl.json`、`ratedplus.json`、`nong_index.json`）不仅供本机器人读取，还作为独立网站项目 `gd-search` 的上游快照数据源。改动快照文件名、顶层包装或已有字段拼写（例如 `gddl_levels.json` 是含 `levels` 数组的对象，每行 `id` 为游戏内数值 ID，主快照不混入 2P 条目）前，必须同步确认 `gd-search` 兼容。
+
+`updater/paths.py` 的 `PUBLISHED_FILES` 只界定 Bot 的暂存发布范围。AREDL、AREPL 由 `api/aredlapi.py` 独立校验并原子写入，`recent_demons.json` 是网站近期关卡索引的可选输入。网站实际读取的源、字段校验与摘要投影以 `gd-search` 仓库 `scripts/export_snapshots.py` 的 `SOURCES`、`read_snapshot` 和 `GDDL_FIELDS` 为准（核对提交 `cb7f5ce`）。变更快照格式时用该导出器验证受影响的源。

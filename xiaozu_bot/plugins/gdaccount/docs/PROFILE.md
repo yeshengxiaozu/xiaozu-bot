@@ -53,7 +53,7 @@
 | A4 缺采样 | 满八天但 `no_disk_sample` 时返回 `confirmed_zero` | 模型拆四态：`hidden_gate`、`insufficient_evidence`、`partial_confirmed`、`confirmed_zero`（与 `shown`）；缺采样或仅有非严格赢局时无新增记 `insufficient_evidence`，绝不冒充零；图上对 `insufficient_evidence` 静默，对 `partial_confirmed` 照常显示已证实的 `+N` |
 | A5 Plat PB | 当前全部隐藏 Plat 进度条，早期方案仅缺有效 PB 时隐藏 | 按百分比语义处理：仅当 `1 <= normal_pb <= 99`（Mod v1.0.1+ 已支持协商采集，真实样本待观察）时与 Classic 一样画进度条；`None`、`0` 和 `100` 均隐藏进度条（`100` 退回原本 Plat 已通关语义） |
 
-**后续上线顺序**：Bot 侧 Activity A1–A5 规则已落代码与离线单测，Activity 仍保持默认关闭。`gdaccount-server` 已部署至 v0.13.3 / SQLite 013。开启前须核实实际活动基线覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）。生产变更需另行确认范围。
+**后续上线顺序**：Bot 侧 Activity A1–A5 规则已落代码与离线单测，个人主页 Activity 仍默认关闭，无参 `*gdprogress` 周报独立开放。跨仓基线见 [HANDOFF.md](HANDOFF.md)。开启前须核实实际活动基线覆盖率与真实采样缺口分布，并基于真实样本校准阈值（非魔 `> 25`、攻坚 `>= 100 Att / >= 20%` 等）。生产变更需另行确认范围。
 
 ## 保留的设计基线（自原方案迁移）
 
