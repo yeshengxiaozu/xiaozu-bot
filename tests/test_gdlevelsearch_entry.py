@@ -718,12 +718,12 @@ class TestSearchByName:
         got = svc_search.search_by_name("whatever")
         assert got == []
 
-    def test_official_plat_id_is_kept_as_a_negative_id(self, sources: Any) -> None:
-        """官方关没有实体 id，约定写成负数：它仍然要能出现在结果里."""
-        sources(plat=plat_info("-4", "The Secret Hollow (All Coins)"))
+    def test_official_plat_id_is_kept(self, sources: Any) -> None:
+        """The Secret Hollow 使用实际内部 id 5004：它仍然要能出现在结果里."""
+        sources(plat=plat_info("5004", "The Secret Hollow (All Coins)"))
         got = svc_search.search_by_name("The Secret Hollow (All Coins)")
         assert [(item.id, item.name) for item in got] == [
-            (-4, "The Secret Hollow (All Coins)")
+            (5004, "The Secret Hollow (All Coins)")
         ]
 
     def test_tombstone_plat_id_is_dropped(self, sources: Any) -> None:

@@ -1619,8 +1619,8 @@ class TestCleanLevelData:
             ("Pending Removal", "0"),
             # 还没出的占位行统一打成 0（不存在），最后被 batch_process 丢掉
             ("---", "0"),
-            # 官方关没有实体 id：负数是约定，绝对值是官方序号
-            ("Main Level", "-4"),
+            # 官方关 The Secret Hollow 的实际内部 id 为 5004
+            ("Main Level", "5004"),
             ("999", "999"),
             (None, None),
         ],

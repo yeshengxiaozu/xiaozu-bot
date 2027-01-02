@@ -491,11 +491,11 @@ OFFICIAL_LEVELS = {
     ),
 }
 
-# Synthetic handle for The Secret Hollow (platformer official level, no GD id).
-OFFICIAL_LEVELS[-4] = GDLevel.from_server_response(
-    "1:-4:2:The Secret Hollow:3:VGhlIGxhc3QgbGV2ZWwgb2YgdG93ZXIsIGZlYXR1cmVzIGEgbm90IHdlbGwgcmVjZWl2ZWQgYm9zc2ZpZ2h0IGF0IHRoZSBlbmQu:15:5:17:0:18:7:"
+# Official internal id for The Secret Hollow (The Tower platformer level).
+OFFICIAL_LEVELS[5004] = GDLevel.from_server_response(
+    "1:5004:2:The Secret Hollow:3:VGhlIGxhc3QgbGV2ZWwgb2YgdG93ZXIsIGZlYXR1cmVzIGEgbm90IHdlbGwgcmVjZWl2ZWQgYm9zc2ZpZ2h0IGF0IHRoZSBlbmQu:15:5:17:0:18:7:"
 )
-OFFICIAL_LEVELS[-4].creator_name = "RobTop"
+OFFICIAL_LEVELS[5004].creator_name = "RobTop"
 
 
 def _store_level_cache(level: GDLevel) -> None:

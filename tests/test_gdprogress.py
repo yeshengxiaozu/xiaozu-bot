@@ -974,7 +974,7 @@ async def test_official_level_unified_mapping_face_and_cover(monkeypatch):
         namespace="official", level_id=14, stars=14
     ) == 10
     assert official_levels.get_official_meta(5004).mode == "plat"
-    assert official_levels.official_thumbnail_id(5004) is None
+    assert official_levels.official_thumbnail_id(5004) == "5004"
 
     # Online 1-star is still Auto (face 1)
     assert official_levels.resolve_level_face_index(

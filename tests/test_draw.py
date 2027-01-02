@@ -126,9 +126,22 @@ class TestThumbnailIdFor:
 
 
 class TestFetchThumbnailOfficialLevel:
-    async def test_negative_id_is_skipped_without_a_request(self) -> None:
-        """官方关在 levelthumbs 上没有对应 id，别白打两次 404."""
-        assert await fetch_thumbnail(-4) is None
+    async def test_official_plat_fetches_its_internal_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The Secret Hollow 使用实际内部 id 5004，levelthumbs 上有对应封面."""
+        called: list[str] = []
+
+        async def fake_fetch(tid: str) -> bytes | None:
+            called.append(tid)
+            return b"thumb"
+
+        monkeypatch.setattr(
+            "xiaozu_bot.plugins.gdlevelsearch.api.thumbnail._fetch_by_id",
+            fake_fetch,
+        )
+        assert await fetch_thumbnail(5004) == b"thumb"
+        assert called == ["5004"]
 
 
 # ==========================================================================
@@ -1646,7 +1659,7 @@ class TestLevelPassthrough:
         monkeypatch.setattr(draw.Platapi, "getlevelbyid", lambda _id: None)
         monkeypatch.setattr(draw.Lists, "search_level", lambda _id: None)
 
-        official_plat = await draw._fetch_all_data(-4)
+        official_plat = await draw._fetch_all_data(5004)
         assert official_plat.gddl_info is None
         assert level_calls == []
         assert tag_calls == []
@@ -1952,15 +1965,14 @@ class TestCardIconLoop:
 # ==========================================================================
 # 官方关的 id 行
 #
-# 负数 id 是 gdapi.OFFICIAL_LEVELS 给"没有实体 GD id 的官方关"留的合成句柄
-# （-4 = The Secret Hollow）。卡片上印 "Level ID: -4" 看着像数据坏了。
+# 非 GDDL 官方关（5004 = The Secret Hollow）在卡片上印 "官方关"。
 # ==========================================================================
 class TestOfficialIdLine:
-    def test_negative_id_prints_the_official_label(self) -> None:
-        id_line = viewmodel._build_render_data(_fetched(level_id=-4)).id_line
+    def test_official_plat_id_prints_the_official_label(self) -> None:
+        id_line = viewmodel._build_render_data(_fetched(level_id=5004)).id_line
 
         assert id_line.startswith("官方关")
-        assert "-4" not in id_line
+        assert "5004" not in id_line
 
     def test_positive_id_is_printed_as_before(self) -> None:
         id_line = viewmodel._build_render_data(_fetched(level_id=26681070)).id_line
@@ -1968,7 +1980,7 @@ class TestOfficialIdLine:
         assert id_line == "Level ID: 26681070"
 
     def test_length_still_rides_along_for_official_levels(self) -> None:
-        data = _fetched(level_id=-4, gdlevel=_gd_with_song(length=2))
+        data = _fetched(level_id=5004, gdlevel=_gd_with_song(length=2))
 
         id_line = viewmodel._build_render_data(data).id_line
 
@@ -1976,8 +1988,8 @@ class TestOfficialIdLine:
         assert id_line.endswith("(Medium)")
 
     def test_the_real_official_record_renders_the_label(self) -> None:
-        """gdapi 里 -4 那条手搓记录是这条约定的真实样本"""
-        data = _fetched(level_id=-4, gdlevel=draw.get_level_by_id(-4))
+        """gdapi 里 5004 那条手搓记录是这条约定的真实样本"""
+        data = _fetched(level_id=5004, gdlevel=draw.get_level_by_id(5004))
         assert data.gdlevel is not None
 
         id_line = viewmodel._build_render_data(data).id_line

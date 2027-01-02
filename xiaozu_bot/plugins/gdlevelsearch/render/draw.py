@@ -17,7 +17,7 @@ from nonebot import logger
 from PIL import Image, ImageDraw, ImageFont
 
 from ..api.aredlapi import Aredl
-from ..api.gdapi import DEMON_STARS, GDLevel, get_level_by_id
+from ..api.gdapi import DEMON_STARS, OFFICIAL_LEVELS, GDLevel, get_level_by_id
 from ..api.gddl_store import get_by_id
 from ..api.gddlapi import Gddl, GDDLLevel, GDDLSearchEntry
 from ..api.listsapi import Lists
@@ -699,6 +699,10 @@ async def _immediate(value: T) -> T:
     return value
 
 
+def _is_non_gddl_official(level_id: int) -> bool:
+    return level_id in OFFICIAL_LEVELS and level_id not in (1, 2, 3)
+
+
 def _should_skip_gddl(level_id: int, gdlevel: GDLevel | None) -> bool:
     """Return True when remote GDDL calls cannot match this level.
 
@@ -708,7 +712,7 @@ def _should_skip_gddl(level_id: int, gdlevel: GDLevel | None) -> bool:
     and partial GDBrowser fallback payloads (where missing ``stars`` defaults
     to ``0``) still query GDDL normally.
     """
-    if level_id < 0:
+    if _is_non_gddl_official(level_id):
         return True
     if gdlevel is None or level_id in (1, 2, 3):
         return False
@@ -805,7 +809,7 @@ async def _fetch_all_data(level_id: int, gdlevel: GDLevel | None = None) -> Fetc
 
     nlw_info = Nlw.getlevelbyid(level_id)
     plat_info = Platapi.getlevelbyid(level_id)
-    if gddl_info is None and level_id > 0:
+    if gddl_info is None and level_id > 0 and not _is_non_gddl_official(level_id):
         cached_info = get_by_id(level_id)
         if cached_info is not None:
             gddl_info = GDDLSearchEntry(cached_info)

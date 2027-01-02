@@ -238,19 +238,12 @@ def reload() -> None:
 
 
 def _plat_id(value: object) -> int | None:
-    """Parse a plat chart id, or None when the cell is not a usable id.
-
-    Negative ids are official levels (no GD level id of their own), positive
-    ids are real levels, and 0 means "this level does not exist".
-    """
+    """Parse a positive plat chart id, or None when the cell is not usable."""
     text = str(value).strip() if value is not None else ""
-    if not text:
-        return None
-    body = text.removeprefix("-")
-    if not (body.isascii() and body.isdigit() and len(body) <= 12):
+    if not (text.isascii() and text.isdigit() and len(text) <= 12):
         return None
     number = int(text)
-    return number if number != 0 else None
+    return number if number > 0 else None
 
 
 class Platapi:

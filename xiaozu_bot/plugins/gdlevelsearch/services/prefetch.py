@@ -5,7 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from threading import BoundedSemaphore
 
-from ..api.gdapi import GDLevel, get_level_by_id
+from ..api.gdapi import OFFICIAL_LEVELS, GDLevel, get_level_by_id
 from .performance import measure
 
 _pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="gd-preview")
@@ -14,7 +14,12 @@ current: ContextVar[tuple[int, Future] | None] = ContextVar("gd_preview", defaul
 
 
 def start(level_id: int | None):
-    if not level_id or level_id < 0 or not _slots.acquire(blocking=False):
+    if (
+        level_id is None
+        or level_id <= 0
+        or level_id in OFFICIAL_LEVELS
+        or not _slots.acquire(blocking=False)
+    ):
         return None
     try:
         future = _pool.submit(get_level_by_id, level_id)

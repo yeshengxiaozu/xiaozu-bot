@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..api.difficulty import face_index
+from ..api.gdapi import OFFICIAL_LEVELS
 from ..api.gddlapi import GDDLLevel, GDDLSearchEntry
 from ..api.platapi import Platapi
 from ..paths import RES_DIR
@@ -177,8 +178,12 @@ def _resolve_basic_info(data: FetchedData) -> tuple[str, str, str]:
         if length is not None and length != 5 and 0 <= length < 5:
             length_text = f"({['Tiny', 'Short', 'Medium', 'Long', 'XL'][length]})"
 
-    # Negative ids are synthetic handles for official levels (gdapi.OFFICIAL_LEVELS).
-    id_label = "官方关" if data.level_id < 0 else f"Level ID: {data.level_id}"
+    # Non-GDDL official levels (e.g. The Secret Hollow, id 5004) print the
+    # official label instead of the internal id.
+    is_non_gddl_official = (
+        data.level_id in OFFICIAL_LEVELS and data.level_id not in (1, 2, 3)
+    )
+    id_label = "官方关" if is_non_gddl_official else f"Level ID: {data.level_id}"
     id_line = " ".join(part for part in (id_label, length_text) if part)
     return level_line, creator_line, id_line
 

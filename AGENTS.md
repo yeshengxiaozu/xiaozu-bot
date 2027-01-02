@@ -73,7 +73,7 @@ ruff check .                             # CI 阻塞门禁（自动修用 --fix�
 
 ## 核心约束与踩坑
 
-- **关卡 ID 四种状态**：`> 0` 为真实 ID；`0` 为墓碑（快照**保留**，搜索/查询**必须排除**）；`< 0` 为官方关（如 `-4` = The Secret Hollow，仅查 `gdapi.OFFICIAL_LEVELS`，不请求 Boomlings，缩略图直接返回 `None`）；`None` / `""` / `"---"` / `See "X"` 为表格占位（不参与查询）。所有新查询入口一律先过 `services/search.py::_coerce_level_id`（或 `platapi._plat_id` / `nlwapi._usable_id`），禁止裸 `int()`。
+- **关卡 ID 状态**：`> 0` 为真实 ID（含官方关 `1/2/3` 及 The Secret Hollow 实际内部 ID `5004`）；`0` 为墓碑（快照**保留**，搜索/查询**必须排除**）；`None` / `""` / `"---"` / `See "X"` 为表格占位（负数与非正整数同样被拒绝）。所有新查询入口一律先过 `services/search.py::_coerce_level_id`（或 `platapi._plat_id` / `nlwapi._usable_id`），禁止裸 `int()`。
 - **上游 Sheets 表格**：`updater/jobs/{nlw,ids,lw,hds}.py` 共享 `sheet_table.py`，空行必须 `continue`（不能 `break`），改规则改 `SheetSpec`。5 张表格统一走 `SheetAPI.get_sheets_grid()`（每文档 1 次 `spreadsheets.get`，过滤隐藏行，按 `properties.title` 对齐而非入参顺序）。
 - **并发与异步边界**：
   - `on_command` 默认 `block=False`，会话型命令须用会话代际号 + 超时任务身份校验（`timeout_tasks.get(key) is asyncio.current_task()`）。

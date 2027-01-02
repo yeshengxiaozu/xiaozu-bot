@@ -4171,7 +4171,8 @@ class TestUnratedLevelLoading:
         assert platapi._plat_id("0") is None
         assert platapi._plat_id("") is None
         assert platapi._plat_id('See "X"') is None
-        assert platapi._plat_id("-4") == -4
+        assert platapi._plat_id("-4") is None
+        assert platapi._plat_id("5004") == 5004
         assert platapi._plat_id("123") == 123
 
     def test_getlevelbyname_ignores_case_and_spaces(

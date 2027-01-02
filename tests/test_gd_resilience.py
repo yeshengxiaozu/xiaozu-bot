@@ -207,15 +207,19 @@ class TestThumbnailCache:
 
         assert await thumb.fetch_thumbnail(114502561) is None
 
-    async def test_official_levels_skip_cache(
+    async def test_official_plat_uses_internal_thumbnail_id(
         self, cache_root: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        async def fail(_tid: str) -> bytes | None:
-            raise AssertionError("官方关不该发请求")
+        called: list[str] = []
 
-        monkeypatch.setattr(thumb, "_fetch_thumbnail", fail)
+        async def fake_fetch(tid: str) -> bytes | None:
+            called.append(tid)
+            return None
 
-        assert await thumb.fetch_thumbnail(-4) is None
+        monkeypatch.setattr(thumb, "_fetch_thumbnail", fake_fetch)
+
+        assert await thumb.fetch_thumbnail(5004) is None
+        assert called == ["5004"]
 
 
 def _level(level_id: int) -> GDLevel:

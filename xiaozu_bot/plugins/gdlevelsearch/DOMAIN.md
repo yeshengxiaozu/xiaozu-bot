@@ -30,14 +30,14 @@
 - **`Unrated`**：未获官方作者 RobTop 加星（不计入官方恶魔计数），但可以是极高难度的社区自制关——Pointercrate **`Rated+`** 与 **`TPL`** 均专门收录高质量 Unrated 关；本插件还维护了一份入库的 `data/unrated_levels.json`（`api/unratedlevels.py`）。
 - **`Rated` → `Featured` → `Epic` → `Legendary` → `Mythic`**：代表官方加星后的推荐/装饰等级（对应 `feature_score` 与 `epic` 字段 `0–3`），只体现质量/装饰评级，不代表难度高低。
 
-## 2. 官方关卡 ID（正数 `1–3` 与负数并存的现状）
+## 2. 官方关卡 ID（`1–3` 与 `5004`）
 
-`gdlevelsearch` 里官方关卡的 ID 是按来源 **case-by-case 混用正数与负数**，定义集中在 `api/gdapi.py::OFFICIAL_LEVELS`：
+`gdlevelsearch` 里官方关卡均使用正数 ID，定义集中在 `api/gdapi.py::OFFICIAL_LEVELS`：
 
 | 类别 | 插件内 ID | 对应关卡 | 历史原因与处理方式 |
 | --- | --- | --- | --- |
 | 官方主线恶魔（Classic） | `1 / 2 / 3` | Clubstep / Theory of Everything 2 / Deadlocked | GD 主线全列表 1-based 编号其实是 `14 / 18 / 20`（`1/2/3` 原指非恶魔主线关），但 **`GDDL` 仅把这 3 个官方恶魔编成了 `1 / 2 / 3`**。本插件沿用 `1 / 2 / 3` 以便与 GDDL 关联；拉取封面时由 `api/thumbnail.py::_thumbnail_id_for()` 映射回 `14 / 18 / 20`。 |
-| 官方平台关（The Tower） | 负数（当前为 `-4`） | The Secret Hollow | GDDL 不收录，没有实体 GD ID，由 `updater/jobs/platbatch.py::ID_FIX`（`"Main Level": "-4"`）统一映射为负数占位。仅查 `gdapi.OFFICIAL_LEVELS` 与 plat 数据，不请求 Boomlings；`api/thumbnail.py::fetch_thumbnail()` 对负 ID 直接跳过请求返回 `None`。 |
+| 官方平台关（The Tower） | `5004` | The Secret Hollow | GDDL 不收录，实际游戏内部 ID 为 `5004`（The Tower 系列为 `5001–5004`），由 `updater/jobs/platbatch.py::ID_FIX`（`"Main Level": "5004"`）统一映射。仅查 `gdapi.OFFICIAL_LEVELS` 与 plat 数据，不请求 Boomlings；`levelthumbs.prevter.me` 可正常按 `5001–5004` 拉取封面。 |
 | 墓碑 / 占位 | `0` / `None` / `""` / `"---"` / `See "X"` | 不存在或待继承 ID 的表格行 | 详见根目录 `AGENTS.md`「关卡 id 有四种状态」；`0` 为墓碑需在查询侧排除，`See "X"` 由 `platbatch.resolve_see_id_references()` 解析。 |
 
 - **官方原声曲目**：Boomlings 响应字段 `12`（`official_song`）为 0-based（Clubstep 为 `13`），定义在 `api/gdapi.py::OFFICIAL_SONG_MAP`（含 `-1` 练习模式曲目）；`GDLevel.song_id` 在无自定义曲目时返回 `-official_song`。正整数 `custom_song_id` 中，`> 10_000_000` 为 GD 2.2 官方内置无版权曲库（Music Library），`< 10_000_000` 为 Newgrounds 曲目。
@@ -50,8 +50,8 @@
 | --- | --- | --- | --- |
 | **Boomlings** | GD 官方游戏服务器协议 | 拉取实时关卡、用户与曲目信息 | `api/boomlings.py` + `api/gdapi.py`；作为首选实时源。 |
 | **GDBrowser** | `gdbrowser.com` 社区镜像 | Boomlings 被 WAF 拦截或不可用时的降级兜底 | `api/gdbrowserapi.py`；`gdapi.get_level_by_id()` 链路为 `OFFICIAL_LEVELS → Boomlings → GDBrowser → 本地磁盘缓存`。 |
-| **GDDL** | *Geometry Dash Demon Ladder* (`gdladder.com`) | 全 Demon 社区众包天梯；提供 **`Tier 1–39`**、**`Enj`**（好玩度）、`Solo/2P` 拆分、`Tags` 与提交评分 | `api/gddlapi.py` + `api/gddl_store.py` + `updater/jobs/gddl.py`；在线优先，失败时回退到 `data/gddl_levels.json`（Solo 主快照）与 `data/gddl_two_player_ids.json`（复用同一扫描/合并管线的完整 2P 快照，保留兼容字段 `levelIds`），07:00 独立刷新。渲染侧对官方负 ID 及已确认正星级非恶魔（`0 < stars < 10` 且排除 `1/2/3`）跳过 GDDL 远端请求，保留正 ID 本地快照兜底。 |
-| **Levelthumbs** | `levelthumbs.prevter.me` | 社区维护的关卡封面缩略图服务 | `api/thumbnail.py`；按 `/medium → 原图 → /small` 降级（含坏字节回退），完整解码校验并预缩放到 `480x270` 后落本地 `.webp` 缓存；`1/2/3` 映射为 `14/18/20`，负 ID 直接返回 `None`。 |
+| **GDDL** | *Geometry Dash Demon Ladder* (`gdladder.com`) | 全 Demon 社区众包天梯；提供 **`Tier 1–39`**、**`Enj`**（好玩度）、`Solo/2P` 拆分、`Tags` 与提交评分 | `api/gddlapi.py` + `api/gddl_store.py` + `updater/jobs/gddl.py`；在线优先，失败时回退到 `data/gddl_levels.json`（Solo 主快照）与 `data/gddl_two_player_ids.json`（复用同一扫描/合并管线的完整 2P 快照，保留兼容字段 `levelIds`），07:00 独立刷新。渲染侧对非 GDDL 官方关（如 `5004`）及已确认正星级非恶魔（`0 < stars < 10` 且排除 `1/2/3`）跳过 GDDL 远端与本地快照查询。 |
+| **Levelthumbs** | `levelthumbs.prevter.me` | 社区维护的关卡封面缩略图服务 | `api/thumbnail.py`；按 `/medium → 原图 → /small` 降级（含坏字节回退），完整解码校验并预缩放到 `480x270` 后落本地 `.webp` 缓存；`1/2/3` 映射为 `14/18/20`，`5001–5004` 直接按内部 ID 请求。 |
 
 ### Classic 线性排行与表格流
 

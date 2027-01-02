@@ -22,10 +22,9 @@ except ImportError:
 
 # Manual id repairs for cells the sheet maintainer cannot express as a number.
 #
-# Three id states are in use, and every consumer relies on them:
+# Two numeric id states are in use, and every consumer relies on them:
 #   0        -- the level does not exist (tombstone; dropped before publishing)
-#   negative -- an official level, which has no GD level id of its own
-#   positive -- a real GD level id
+#   positive -- a real GD level id (including official internal id 5004)
 ID_FIX = {
     # 标记错误的id手动修复
     "112363390": "112603907",
@@ -35,9 +34,9 @@ ID_FIX = {
     "Pending Removal": "0",
     # 还没出的占位行：id / creator / tags 三列都是 "---"
     "---": "0",
-    # 官方关：没有实体 id，用负数表示（-4 = 官方关第 4 关）。
-    # 卡片会直接用 plat 数据渲染，不会去 boomlings 查这个 id。
-    "Main Level": "-4",
+    # 官方关：The Secret Hollow 的实际内部 id 是 5004（The Tower: 5001-5004）。
+    # 卡片会直接用 OFFICIAL_LEVELS[5004] 与 plat 数据渲染，不会去 boomlings 查这个 id。
+    "Main Level": "5004",
 }
 
 # platdiff 用 id 列当指针：写成 See "Third Axis" 时指向主词条。
@@ -115,19 +114,12 @@ def _variant_base_name(name: str, raw_id: Any = None) -> str | None:
 
 
 def _id_number(value: object) -> int | None:
-    """Parse a usable level id, or None for placeholders and tombstones.
-
-    Accepts negative ids (official levels) and positive ids (real levels);
-    0, empty text, None and pointers such as See "X" are all unusable.
-    """
+    """Parse a positive level id, or None for placeholders and tombstones."""
     text = str(value).strip() if value is not None else ""
-    if not text:
-        return None
-    body = text.removeprefix("-")
-    if not (body.isascii() and body.isdigit() and len(body) <= 12):
+    if not (text.isascii() and text.isdigit() and len(text) <= 12):
         return None
     number = int(text)
-    return number if number != 0 else None
+    return number if number > 0 else None
 
 
 @dataclass

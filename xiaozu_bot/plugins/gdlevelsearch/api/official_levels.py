@@ -96,10 +96,10 @@ _OFFICIAL_ENTRIES: tuple[OfficialLevelMeta, ...] = (
     OfficialLevelMeta(21, "Fingerdash", "classic", 12, "Insane", 8, thumb_id="21"),
     OfficialLevelMeta(22, "Dash", "classic", 12, "Insane", 8, thumb_id="22"),
     # The Tower Platformer Official Levels (5001..5004)
-    OfficialLevelMeta(5001, "The Tower", "plat", 5, "Normal", 3),
-    OfficialLevelMeta(5002, "The Sewers", "plat", 6, "Hard", 4),
-    OfficialLevelMeta(5003, "The Cellar", "plat", 7, "Harder", 6),
-    OfficialLevelMeta(5004, "The Secret Hollow", "plat", 7, "Harder", 6),
+    OfficialLevelMeta(5001, "The Tower", "plat", 5, "Normal", 3, thumb_id="5001"),
+    OfficialLevelMeta(5002, "The Sewers", "plat", 6, "Hard", 4, thumb_id="5002"),
+    OfficialLevelMeta(5003, "The Cellar", "plat", 7, "Harder", 6, thumb_id="5003"),
+    OfficialLevelMeta(5004, "The Secret Hollow", "plat", 7, "Harder", 6, thumb_id="5004"),
 )
 
 OFFICIAL_LEVEL_META: dict[int, OfficialLevelMeta] = {

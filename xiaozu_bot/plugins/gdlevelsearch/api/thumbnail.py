@@ -64,9 +64,7 @@ def _thumbnail_id_for(level_id: int | None) -> str:
     Theory of Everything 2 / Deadlocked, which GD stores as 14 / 18 / 20.
     Slot 0 has no official level behind it and is kept only for the legacy
     table; it is the tombstone id, so search never reaches it any more.
-    Everything else is passed through unchanged, including the negative ids
-    used for official levels that GDDL does not carry (those have no
-    thumbnail at all, so fetch_thumbnail() skips the request entirely).
+    Everything else is passed through unchanged.
     """
     if level_id is None:
         return ""
@@ -224,15 +222,7 @@ def _prepare_and_cache_thumbnail(
 
 
 async def fetch_thumbnail(level_id: int | str) -> bytes | None:
-    numeric = int(level_id)
-    # Official levels are stored with negative ids and have no entry in the
-    # thumbnail service, so skip the two doomed requests instead of paying a
-    # 404 round trip for every official level that gets rendered.
-    if numeric < 0:
-        logger.info(f"[thumbnail] official level, no thumbnail: {numeric}")
-        return None
-
-    return await _fetch_by_id(_thumbnail_id_for(numeric))
+    return await _fetch_by_id(_thumbnail_id_for(int(level_id)))
 
 
 async def fetch_main_level_thumbnail(number: int) -> bytes | None:
